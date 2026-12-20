@@ -1,0 +1,2 @@
+# Optional client for legacy plugins using the redis section of data/config.yml.
+redis==7.4.1

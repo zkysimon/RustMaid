@@ -1,0 +1,4 @@
+*.sh text eol=lf
+**/utils/run text eol=lf
+**/utils/pagermaid text eol=lf
+**/assets/pagermaid text eol=lf

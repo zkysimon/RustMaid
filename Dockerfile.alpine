@@ -1,0 +1,35 @@
+FROM astral/uv:0.11 AS uv
+FROM python:3.12-alpine3.22 AS base
+
+ENV PAGERMAID_DIR=/pagermaid \
+    VIRTUAL_ENV=/opt/pagermaid-venv \
+    PYTHONUNBUFFERED=1 \
+    SHELL=/bin/bash \
+    TZ=Asia/Shanghai
+ENV PATH="/opt/pagermaid-venv/bin:${PATH}"
+COPY --from=uv /uv /usr/local/bin/uv
+
+FROM base AS dependencies
+RUN apk add --no-cache build-base cargo git linux-headers libffi-dev openssl-dev \
+        jpeg-dev zlib-dev openjpeg-dev tiff-dev freetype-dev lcms2-dev libwebp-dev \
+    && python -m venv "$VIRTUAL_ENV"
+WORKDIR /tmp/dependencies
+COPY pyproject.toml uv.lock ./
+RUN UV_PROJECT_ENVIRONMENT="$VIRTUAL_ENV" uv sync --locked --inexact --no-cache
+
+WORKDIR /tmp/pagermaid-source
+COPY . .
+RUN python build.py --output /opt/pagermaid-release
+
+FROM base
+RUN apk add --no-cache bash ca-certificates curl fastfetch ffmpeg figlet fortune g++ git \
+        imagemagick iputils libmagic libzbar openssl redis sudo tesseract-ocr \
+        tesseract-ocr-data-chi_sim tesseract-ocr-data-eng tini tzdata wget \
+    && ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+    && addgroup -g 10001 -S pagermaid \
+    && adduser -D -u 10001 -G pagermaid -h /pagermaid -s /bin/bash pagermaid \
+    && mkdir -p /pagermaid/workdir && chown pagermaid:pagermaid /pagermaid/workdir
+COPY --from=dependencies --chown=pagermaid:pagermaid /opt/pagermaid-venv /opt/pagermaid-venv
+WORKDIR /pagermaid/workdir
+COPY --from=dependencies --chown=pagermaid:pagermaid /opt/pagermaid-release/ ./
+ENTRYPOINT ["tini", "--", "bash", "utils/docker-config.sh"]
