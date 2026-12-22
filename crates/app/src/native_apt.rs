@@ -334,7 +334,9 @@ fn present(dir: &Dir, name: &str) -> io::Result<bool> {
 }
 
 fn bundle_directory() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
+    // Resolve the launcher's own alias before locating the release examples.
+    // Package members below that directory still use no-follow opens.
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     Some(exe.parent()?.parent()?.join("examples"))
 }
 
