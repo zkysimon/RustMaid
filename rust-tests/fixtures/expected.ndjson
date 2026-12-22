@@ -1,0 +1,5 @@
+{"action":{"chat_id":0,"extra":{"tl":"SKWRDRXEtRwBAAAAP7HB9w=="},"op":"raw","text":""},"type":"action"}
+{"action":{"chat_id":0,"extra":{"tl":"bOYGsQgIAABMpejdygAAAAAAAADKAAAAAAAAAAEAAABN5L2g55qE6Ieq5a6a5LmJIGVtb2ppIOeKtuaAgeaYryDwn5SlIO+8iOacieaViOacn+iHs++8mjIwMjQtMDEtMDEgMDg6MDA6MDDvvIkAABXEtRwBAAAA+AXPyBAAAAACAAAAEQAAAAAAAAA="},"op":"raw","text":""},"type":"action"}
+{"action":{"chat_id":0,"extra":{"tl":"bOYGsQoIAABMpejdygAAAAAAAADKAAAAAAAAAAIAAAAS5q2j5Zyo55Sf5oiQIC4gLiAuABXEtRwAAAAA"},"op":"raw","text":""},"type":"action"}
+{"action":{"chat_id":0,"extra":{"tl":"bOYGsQoIAABMpejdygAAAAAAAADKAAAAAAAAAAIAAAAV44Wk44Wk44Wk44Wk44Wk44Wk44WkAAAVxLUcAQAAACfTpnYAAAAABwAAAB9odHRwczovL2V4YW1wbGUuaW52YWxpZC9jYXRhbG9n"},"op":"raw","text":""},"type":"action"}
+{"action":{"chat_id":-1000000000901,"extra":{"topic_id":17},"message_id":4,"op":"reply","text":"pong"},"type":"action"}

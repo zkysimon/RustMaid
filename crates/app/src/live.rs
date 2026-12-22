@@ -1,0 +1,222 @@
+#[cfg(test)]
+mod backup_tests;
+
+use std::{collections::VecDeque, fs::File, path::Path, sync::Arc, time::Duration};
+
+use anyhow::{bail, Context, Result};
+use pagermaid_model::{Action, Event};
+use tokio::{
+    sync::mpsc,
+    task::{JoinError, JoinSet},
+    time,
+};
+
+use crate::{
+    account::Account,
+    application::{backup::Restore, Runtime},
+    instance::Instance,
+    transport::Transport,
+};
+
+const CALLBACKS: usize = 32;
+const COMMAND_RESERVE: usize = 4;
+const QUEUED: usize = 256;
+
+enum Exit {
+    Stop,
+    Restart,
+    Restore(Restore, File),
+}
+
+pub fn run(instance: Instance, worker: Option<&Path>) -> Result<()> {
+    supervise(instance, |instance, notice| cycle(instance, worker, notice))
+}
+
+// The instance lock outlives every account cycle and its entire executor.
+fn supervise<F: std::future::Future<Output = Result<Exit>>>(
+    instance: Instance,
+    mut account_cycle: impl FnMut(Arc<Instance>, Option<(i64, Action)>) -> F,
+) -> Result<()> {
+    let instance = Arc::new(instance);
+    let mut notice = None;
+    loop {
+        // Dropping the cycle's executor also joins cancelled spawn_blocking work.
+        // HTTP requests, retired callbacks and journal writes must all finish
+        // before a verified archive can replace live files.
+        let exit = tokio::runtime::Runtime::new()?
+            .block_on(account_cycle(instance.clone(), notice.take()))?;
+        match exit {
+            Exit::Stop => return Ok(()),
+            Exit::Restart => {}
+            Exit::Restore(request, session_lease) => {
+                let mut response = request.notice;
+                if let Err(error) = request.archive.restore() {
+                    eprintln!("Local recovery failed: {error:#}");
+                    pagermaid_backup::command::require_clean(&instance.root)
+                        .context("verify rollback before restarting")?;
+                    response.text = "Local recovery failed. RustMaid restarted. Check the supervisor's error output before using offline restore.".into();
+                }
+                drop(session_lease);
+                notice = Some((request.owner, response));
+            }
+        }
+    }
+}
+
+async fn cycle(
+    instance: Arc<Instance>,
+    worker: Option<&Path>,
+    notice: Option<(i64, Action)>,
+) -> Result<Exit> {
+    let journal = Arc::new(crate::journal::Journal::open(&instance.root)?);
+    let (account, events) = Account::connect(&instance.root).await?;
+    let runtime = Runtime::open_with_journal(instance, worker, account.clone(), Some(journal))?;
+    let admin_runtime = runtime.clone();
+    let login = account.clone();
+    let mut web = tokio::spawn(async move {
+        crate::admin_http::serve(admin_runtime.root(), admin_runtime.clone(), login).await?;
+        // The disabled listener also waits here until this account cycle ends.
+        admin_runtime.stopping().await;
+        Ok::<(), anyhow::Error>(())
+    });
+    let work = async {
+        account.authorize().await?;
+        let owner = account.active_owner()?;
+        runtime
+            .start_plugins()
+            .await
+            .context("load plugin registrations")?;
+        let pending = runtime.pending_restarts(owner).await?;
+        runtime.record("Account authorized; plugin dispatcher ready");
+        if let Some((owner, response)) = notice {
+            if let Err(error) = account.invoke_as_owner(owner, response).await {
+                runtime.record(format!("Delivering recovery result: {error:#}"));
+            }
+        }
+        let dispatch = async {
+            tokio::select! {
+                result = consume(runtime.clone(),events) => result,
+                () = runtime.timers() => anyhow::bail!("native plugin timer runner exited"),
+            }
+        };
+        tokio::try_join!(dispatch, runtime.complete_restarts(owner, pending))?;
+        Ok(())
+    };
+    let mut web_done = false;
+    let result: Result<bool> = tokio::select! {
+        result = work => result.map(|()| false),
+        () = account.track_connection(&runtime.health) => Err(anyhow::anyhow!("account health monitor stopped")),
+        result = &mut web => {
+            web_done = true;
+            result.context("Web interface task").and_then(|r| r.context("Web interface")).map(|()| false)
+        }
+        () = runtime.restarting() => Ok(true),
+        result = shutdown_signal() => result.map(|()| false),
+    };
+    runtime.health.set_connected(false);
+    runtime.stop_web();
+    let web_closed = if web_done {
+        Ok(())
+    } else {
+        match time::timeout(Duration::from_secs(5), &mut web).await {
+            Ok(done) => done.context("stop Web console").and_then(|r| r),
+            Err(_) => {
+                web.abort();
+                let _ = web.await;
+                Err(anyhow::anyhow!("Web console did not drain before recovery"))
+            }
+        }
+    };
+    // The IPC client reaps each child, including retired generations.
+    let plugins = runtime.close_plugins().await;
+    let restore = if matches!(result, Ok(true)) {
+        runtime.take_restore().await
+    } else {
+        None
+    };
+    if let Some(request) = restore {
+        let lease = time::timeout(
+            Duration::from_secs(15),
+            account.close_for_restore(request.owner),
+        )
+        .await
+        .context("Telegram shutdown timed out before recovery")??;
+        web_closed?;
+        plugins?;
+        return Ok(Exit::Restore(request, lease));
+    }
+    let closed = time::timeout(Duration::from_secs(15), account.close())
+        .await
+        .context("Telegram connection shutdown timed out")
+        .and_then(|r| r);
+    let restart = result?;
+    plugins?;
+    closed?;
+    Ok(if restart {
+        runtime.record("Restarting account, plugins and Web interface");
+        Exit::Restart
+    } else {
+        Exit::Stop
+    })
+}
+
+async fn consume(runtime: Arc<Runtime>, mut updates: mpsc::Receiver<Event>) -> Result<()> {
+    let mut active = JoinSet::new();
+    let mut priority: VecDeque<Event> = VecDeque::new();
+    let mut ordinary: VecDeque<Event> = VecDeque::new();
+    let mut monitor = time::interval(Duration::from_secs(10));
+    monitor.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut recovery = JoinSet::new();
+    loop {
+        while active.len() < CALLBACKS {
+            let event = priority.pop_front().or_else(|| {
+                (active.len() < CALLBACKS - COMMAND_RESERVE)
+                    .then(|| ordinary.pop_front())
+                    .flatten()
+            });
+            let Some(event) = event else {
+                break;
+            };
+            let app = runtime.clone();
+            active.spawn(async move { app.dispatch(event).await });
+        }
+        tokio::select! {
+            update = updates.recv(), if ordinary.len() + priority.len() < QUEUED => {
+                let Some(event) = update else { bail!("Telegram update stream closed"); };
+                if event.outgoing || event.text.starts_with('/') { priority.push_back(event); }
+                else { ordinary.push_back(event); }
+            }
+            Some(done) = active.join_next(), if !active.is_empty() => report(&runtime, "dispatch", done),
+            Some(done) = recovery.join_next(), if !recovery.is_empty() => report(&runtime, "plugin recovery", done),
+            _ = monitor.tick(), if recovery.is_empty() => {
+                let app = runtime.clone();
+                recovery.spawn(async move { app.recover_worker().await });
+            }
+        }
+    }
+}
+
+fn report(runtime: &Runtime, operation: &str, result: Result<Result<()>, JoinError>) {
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => runtime.record(format!("{operation}: {error:#}")),
+        Err(error) => runtime.record(format!("{operation}: {error}")),
+    }
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() -> Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result?,
+        _ = term.recv() => (),
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() -> Result<()> {
+    tokio::signal::ctrl_c().await?;
+    Ok(())
+}

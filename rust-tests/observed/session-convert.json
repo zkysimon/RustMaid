@@ -1,0 +1,392 @@
+{
+  "milestone": "SessionConvert",
+  "baseline": "load-all.json",
+  "baseline_product_sha256": "136ef839f95f2dd7d6e6cd8df8e9f53263934911be5802447e47caac9d1cacb9",
+  "product_sha256": "005021d9b1e7bfdac33fe69b24f01787b854f83b6a6b5dc84febecdd3e7a473f",
+  "verified_source_paths": 262,
+  "cargo_lock_sha256": "f58b65ebcfc39d11524ec58a14e87abfe05a2bc18723678a224567505d29afb9",
+  "first_party_runtime_python": {
+    "files": 3,
+    "nonblank_noncomment_lines": 298,
+    "files_changed": 0
+  },
+  "coverage": {
+    "import_paths": [
+      "pagermaid.utils",
+      "pagermaid.utils._session_manager"
+    ],
+    "class": "SessionConvert",
+    "members": [
+      "__init__",
+      "is_pyrogram_file",
+      "is_telethon_file",
+      "from_pyrogram_file",
+      "from_telethon_file",
+      "pyrogram_file",
+      "telethon_file"
+    ],
+    "dialects": [
+      "pyro",
+      "modify"
+    ],
+    "distinct_missing_rows_restored": 32,
+    "fixture": "crates/app/tests/legacy_session_convert.rs",
+    "fixture_sha256": "64d6d4ca4205e5159f0a47d0551150a50f0be62276ecb964b53b41feb9b8f3a0",
+    "reference_source_sha256": {
+      "Pyro-v1.5.14": "b1271953e3da686c5509058d3f9e2161551da29bf08be2ef5287ffe8f03b7103",
+      "Modify-v1.5.14": "956ee935e375f7c4b5b1cfee94f22af384205c77b2c8f27de490d1c12e6ba4ce",
+      "12727dc2ca29": "5d79cc4494686e1dcfc6e45a55f3b718c013099b15d7c318fa5b6cd09bcd91d2"
+    },
+    "surface_oracle": {
+      "git_commit": "12727dc2ca29df4e5285cf7760dfc30bf6e02c86",
+      "git_blob": "1a7b771a38b28558ddf5815986e72a9d7938c606",
+      "path": "tests/compat/legacy_api.py"
+    },
+    "matched_signatures": {
+      "SessionConvert": {
+        "kind": "class",
+        "parameters": [
+          "session"
+        ]
+      },
+      "__init__": {
+        "kind": "method",
+        "parameters": [
+          "self",
+          "session"
+        ]
+      },
+      "is_pyrogram_file": {
+        "kind": "staticmethod",
+        "parameters": [
+          "file"
+        ]
+      },
+      "is_telethon_file": {
+        "kind": "staticmethod",
+        "parameters": [
+          "file"
+        ]
+      },
+      "from_pyrogram_file": {
+        "kind": "classmethod",
+        "parameters": [
+          "cls",
+          "file"
+        ]
+      },
+      "from_telethon_file": {
+        "kind": "classmethod",
+        "parameters": [
+          "cls",
+          "file"
+        ]
+      },
+      "pyrogram_file": {
+        "kind": "method",
+        "parameters": [
+          "self",
+          "file",
+          "**kwargs"
+        ]
+      },
+      "telethon_file": {
+        "kind": "method",
+        "parameters": [
+          "self",
+          "file"
+        ]
+      }
+    }
+  },
+  "platforms": {
+    "linux-x86_64": {
+      "environment": {
+        "python": "3.10.22",
+        "pyrogram": "2.0.155.dev10",
+        "telethon": "1.45.0"
+      },
+      "binaries_sha256": {
+        "pagermaid": "de05e3a5e7ca0b0f1f3ac34f8e83f9d2822560c59b476b2b5d5deb527eef9d34",
+        "pagermaid-legacy-host": "302c511a81a0047036553271e49b1a3dd390a23f665114882783bbd66e49e1ce",
+        "pagermaid-compat-audit": "df37391ed95a02ccb083eebb9fb43defb3be4a4302ba9297f265654708c144be"
+      },
+      "raw_directory": "build/verification-session-convert/linux/final",
+      "session_roundtrip": {
+        "test": "legacy_session_convert_reopens_both_sdk_formats_offline",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0,
+        "sdk_scopes": [
+          "pyro",
+          "modify"
+        ],
+        "external_socket_attempts": 0,
+        "replay_actions": 0,
+        "log_sha256": "a3eb55b5c97ce64c1baec79a171ae795cc90931bf565f85393e832efa4ca9290"
+      },
+      "strict_audit": {
+        "exit": 1,
+        "raw_sha256": "656d53ec6e4d0fbc5276de9b583d33c4e71a6c2feedc78e1fd969ffec3741fd5",
+        "previous_raw_sha256": "e7f4ccfcbfeb6f5bfa70b5dbe6ed0ffce109050d4f66759bf3f4b5d2a5f3e1ed",
+        "by_dialect": {
+          "pyro": {
+            "before": {
+              "total": 525,
+              "resolved": 366,
+              "matched": 343,
+              "changed": 23,
+              "missing": 159
+            },
+            "after": {
+              "total": 525,
+              "resolved": 382,
+              "matched": 359,
+              "changed": 23,
+              "missing": 143
+            }
+          },
+          "modify": {
+            "before": {
+              "total": 427,
+              "resolved": 292,
+              "matched": 279,
+              "changed": 13,
+              "missing": 135
+            },
+            "after": {
+              "total": 427,
+              "resolved": 308,
+              "matched": 295,
+              "changed": 13,
+              "missing": 119
+            }
+          }
+        },
+        "combined": {
+          "before": {
+            "total": 952,
+            "resolved": 658,
+            "matched": 622,
+            "changed": 36,
+            "missing": 294
+          },
+          "after": {
+            "total": 952,
+            "resolved": 690,
+            "matched": 654,
+            "changed": 36,
+            "missing": 262
+          }
+        },
+        "new_matches_per_dialect": 16,
+        "load_all_still_matches": true,
+        "unrelated_rows_changed": 0
+      },
+      "archived_declarations": {
+        "exit": 0,
+        "raw_sha256": "3c35d3f9cb23c3ad64c1649dabf4cc0ad83fdf2e4184438a8ea0024d42f9f7ac",
+        "by_dialect": {
+          "pyro": {
+            "total": 186,
+            "bound": 186,
+            "changed": 0
+          },
+          "modify": {
+            "total": 335,
+            "bound": 335,
+            "changed": 0
+          }
+        }
+      },
+      "full_workspace": {
+        "passed": 223,
+        "failed": 0,
+        "ignored": 0,
+        "log_sha256": "3a4766c8631cb12d660822cc6fab7aae24b31d4227102abaa4102a81a86c66cc"
+      },
+      "scoped_session_service_tests": {
+        "passed": 11,
+        "in_workspace": true
+      },
+      "linked_python_libraries": {
+        "pagermaid": [],
+        "pagermaid-legacy-host": [
+          "libpython3.10.so.1.0"
+        ]
+      },
+      "native_only_replay": {
+        "empty_path": true,
+        "legacy_host_available": false,
+        "reply": "pong",
+        "receipt_sha256": "65c7d1b10591462c90f7a13dad6fb600ab80dddbccdfba395f05cfe3ac128662"
+      },
+      "new_export_file_permissions": {
+        "parent_mode": "0777",
+        "process_umask": "000",
+        "output_mode": "0600",
+        "files": 2,
+        "probe_sha256": "f1b16cf19f4c1254b5666e721734535aee66dbbe22e0041a03a95c1fe35b1aaf"
+      },
+      "previous_pair_failed_both_imports": true,
+      "python_introspection": {
+        "file_operations_before_reflection": true,
+        "resolved_forward_annotations": [
+          "pathlib.Path",
+          "SessionConvert"
+        ],
+        "baseline_for_actual_type_hints_sha256": "87d2bf823076b16a195118fc9119dfe72753e769cb913fb634622f297709e0d0"
+      },
+      "old_writer_interop": {
+        "routes": 4,
+        "source_formats": [
+          "historical Pyrogram v3",
+          "historical Telethon v7"
+        ],
+        "plugin_scopes": [
+          "pyro",
+          "modify"
+        ],
+        "log_sha256": "ac8b010f73c2dd4768c0007cc5893ba0d2cea10069fb683d8ee58d1328f7196e"
+      },
+      "reference_tests": {
+        "passed": 4,
+        "public_api_and_caches_sha256": "ad703a358935ed42774caf33515fbcf353770cef2b4d717cbd7bf88de4fa020f",
+        "numeric_overrides_sha256": "1002b304030cee6cc04660a10ee196eb4f7180d10ace65ecac497d733ff95f02",
+        "resolved_type_hints_sha256": "87d2bf823076b16a195118fc9119dfe72753e769cb913fb634622f297709e0d0"
+      },
+      "unchanged_published_plugin_replay_actions": 5
+    },
+    "windows-x86_64-msvc": {
+      "environment": {
+        "python": "3.13.15",
+        "pyrogram": "2.0.155.dev10",
+        "telethon": "1.45.0"
+      },
+      "binaries_sha256": {
+        "pagermaid.exe": "76c87da5cc091ad40e2ccfb15aaed2a1196f07fdb33074bb8ae745ba265ef424",
+        "pagermaid-legacy-host.exe": "43042775b6de221a5031e0c9f645cd48c2c3e57c5e442852a40ddc3a712a5d64",
+        "pagermaid-compat-audit.exe": "eec42a479ecf3d55bf41be0e2a041a4746f57f23716fe927872d589229c91e7b"
+      },
+      "raw_directory": "build/verification-session-convert/windows/final",
+      "session_roundtrip": {
+        "test": "legacy_session_convert_reopens_both_sdk_formats_offline",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0,
+        "sdk_scopes": [
+          "pyro",
+          "modify"
+        ],
+        "external_socket_attempts": 0,
+        "replay_actions": 0,
+        "log_sha256": "63b395cc2783025397ae87ebeed3bf883b44deb54ddfc88d380669b33a239ee9"
+      },
+      "strict_audit": {
+        "exit": 1,
+        "raw_sha256": "8b236ff8ffe2badb6594cafb0e4c86e72b0c6c1a73a00b86cc7ac04c3c6aa7c1",
+        "previous_raw_sha256": "820196ffcb60ed6074d886444e13fa636cc1c22f75e8c6b13699b6bc761a8fa5",
+        "by_dialect": {
+          "pyro": {
+            "before": {
+              "total": 525,
+              "resolved": 366,
+              "matched": 339,
+              "changed": 27,
+              "missing": 159
+            },
+            "after": {
+              "total": 525,
+              "resolved": 382,
+              "matched": 355,
+              "changed": 27,
+              "missing": 143
+            }
+          },
+          "modify": {
+            "before": {
+              "total": 427,
+              "resolved": 292,
+              "matched": 275,
+              "changed": 17,
+              "missing": 135
+            },
+            "after": {
+              "total": 427,
+              "resolved": 308,
+              "matched": 291,
+              "changed": 17,
+              "missing": 119
+            }
+          }
+        },
+        "combined": {
+          "before": {
+            "total": 952,
+            "resolved": 658,
+            "matched": 614,
+            "changed": 44,
+            "missing": 294
+          },
+          "after": {
+            "total": 952,
+            "resolved": 690,
+            "matched": 646,
+            "changed": 44,
+            "missing": 262
+          }
+        },
+        "new_matches_per_dialect": 16,
+        "load_all_still_matches": true,
+        "unrelated_rows_changed": 0
+      },
+      "archived_declarations": {
+        "exit": 0,
+        "raw_sha256": "7ec82e4a4866faf501c2bbfc67eaf11bd89a0bb6f4e6a131760fba2ceecc6d1e",
+        "by_dialect": {
+          "pyro": {
+            "total": 186,
+            "bound": 186,
+            "changed": 0
+          },
+          "modify": {
+            "total": 335,
+            "bound": 335,
+            "changed": 0
+          }
+        }
+      },
+      "scoped_session_service_tests": {
+        "passed": 11,
+        "failed": 0,
+        "ignored": 0,
+        "log_sha256": "65f12a66a292950d25a70ce3761e0453793035046e2a3a81fb4c7e26fb9e50a0"
+      },
+      "reference_tests": {
+        "passed": 2,
+        "public_api_and_cache_sha256": "6e99e15ac08ecf2df8df767f99837b09216166cb87d0d15010f345e1989d5295"
+      },
+      "old_writer_interop": {
+        "routes": 4,
+        "source_formats": [
+          "historical Pyrogram v3",
+          "historical Telethon v7"
+        ],
+        "plugin_scopes": [
+          "pyro",
+          "modify"
+        ],
+        "log_sha256": "ac8b010f73c2dd4768c0007cc5893ba0d2cea10069fb683d8ee58d1328f7196e"
+      },
+      "new_export_file_permissions": {
+        "parent_grants_read_to_local_users": true,
+        "previous_outputs_granted_group_read": 2,
+        "current_outputs_granting_group_read": 0,
+        "file_count": 2,
+        "before_sha256": "610a217ac1cf3711660317090ee1d9bbdc50f7fffcc99799e843368d5fc97a8e",
+        "after_sha256": "eef04c828008b99bb7c8b7755c2ba75a98b72f7fc015e2e5c863dbedc50242a0",
+        "stdlib_control_sha256": "18b1ea44a66b7441ba3b7ffc7908945759216eb4189fb60a7e7bd9c6ffa739d8"
+      }
+    }
+  }
+}

@@ -1,0 +1,395 @@
+{
+  "milestone": "WebLogin",
+  "baseline": "session-convert.json",
+  "baseline_product_sha256": "005021d9b1e7bfdac33fe69b24f01787b854f83b6a6b5dc84febecdd3e7a473f",
+  "product_sha256": "af9ae337c054dad7a9e152f38b1bb276054ef54659e4a48ce5ef6365e7294b25",
+  "verified_source_paths": 264,
+  "cargo_lock_sha256": "f58b65ebcfc39d11524ec58a14e87abfe05a2bc18723678a224567505d29afb9",
+  "first_party_runtime_python": {
+    "files": 3,
+    "nonblank_noncomment_lines": 300
+  },
+  "coverage": {
+    "public_module": "pagermaid.web.api.web_login",
+    "merged_reference_commit": "12727dc2ca29df4e5285cf7760dfc30bf6e02c86",
+    "shared_across_dialects": [
+      "module",
+      "class",
+      "singleton",
+      "managed Pyrogram client"
+    ],
+    "regression": "crates/app/tests/legacy_web_login.rs",
+    "regression_sha256": "dde9e2a03b1b31ea59b593d0bfa553a76e64fa97918584262b921d943dd0ddbb",
+    "restored_declared_symbols": 13,
+    "restored_module_rows": 2,
+    "neighboring_missing_symbols": [
+      "UserModel",
+      "get_web_login",
+      "html_route",
+      "route",
+      "web_login_password",
+      "web_login_qrcode"
+    ],
+    "remaining_neighbor_diagnostic": "AttributeError on the restored module",
+    "comparison_cases": [
+      "falsey cached user",
+      "connect error preserves cache",
+      "unauthorized fetch resets auth",
+      "failed plugin load retains retry hint",
+      "queued cancellation keeps lock",
+      "guarded init",
+      "explicit finish repeats startup and clears hint"
+    ],
+    "merged_reference_files_sha256": {
+      "pagermaid/web/api/web_login.py": "fa51f574313fed7548f09fa797f7782cff78b787ccad1edeac627da81ff3eae8",
+      "pagermaid/web/_client.py": "96ac6f104d164ab17837fcc182d321889f56cce2cedb9fbd651caeb5a742ed77",
+      "pagermaid_compat/modify/_shared.py": "fcd64ef159b952a79364b7dda9d0b4c079dc22c9d6fb46edd736cc2e38e1b06c"
+    },
+    "standalone_class_sources": {
+      "pyro": {
+        "commit": "35fff9bd735c0bc07f524133e19029cea6821058",
+        "path": "pagermaid/web/api/web_login.py",
+        "source_sha256": "0cf4fabbe93dc81db288711f06fb5b68111bfedc97df6734279d4934bb821336",
+        "public_signatures": {
+          "WebLogin": {
+            "signature": "()",
+            "kind": "class"
+          },
+          "__init__": {
+            "signature": "(self)",
+            "kind": "method",
+            "execution": "sync"
+          },
+          "connect": {
+            "signature": "(self)",
+            "kind": "method",
+            "execution": "async"
+          },
+          "initialize": {
+            "signature": "()",
+            "kind": "staticmethod",
+            "execution": "async"
+          },
+          "has_login": {
+            "signature": "()",
+            "kind": "staticmethod",
+            "execution": "sync"
+          },
+          "init_bot": {
+            "signature": "()",
+            "kind": "staticmethod",
+            "execution": "async"
+          },
+          "init": {
+            "signature": "(self)",
+            "kind": "method",
+            "execution": "async"
+          }
+        }
+      },
+      "modify": {
+        "commit": "96b7e623bb036e7f193debd30c85d6c8b2a8aaf0",
+        "path": "pagermaid/web/api/web_login.py",
+        "source_sha256": "4a2f97e37db3b6176cb1ed22c1e5770b900e661b61740302e57d71263456df58",
+        "public_signatures": {
+          "WebLogin": {
+            "signature": "()",
+            "kind": "class"
+          },
+          "__init__": {
+            "signature": "(self)",
+            "kind": "method",
+            "execution": "sync"
+          },
+          "connect": {
+            "signature": "(self)",
+            "kind": "method",
+            "execution": "async"
+          },
+          "has_login": {
+            "signature": "()",
+            "kind": "staticmethod",
+            "execution": "sync"
+          },
+          "init_bot": {
+            "signature": "()",
+            "kind": "staticmethod",
+            "execution": "async"
+          },
+          "init": {
+            "signature": "(self)",
+            "kind": "method",
+            "execution": "async"
+          }
+        }
+      }
+    }
+  },
+  "platforms": {
+    "linux-x86_64": {
+      "environment": {
+        "python": "3.10.22",
+        "pyrogram": "2.0.155.dev10",
+        "telethon": "1.45.0"
+      },
+      "verified_binaries_sha256": {
+        "pagermaid": "de05e3a5e7ca0b0f1f3ac34f8e83f9d2822560c59b476b2b5d5deb527eef9d34",
+        "pagermaid-legacy-host": "0a61669efa52d857b3ea6db0fab5eff480013de2f9cdc9f62ab879bceca8086b",
+        "pagermaid-compat-audit": "df37391ed95a02ccb083eebb9fb43defb3be4a4302ba9297f265654708c144be"
+      },
+      "raw_directory": "build/verification-web-login/linux/final",
+      "surface": {
+        "exit": 1,
+        "worker_exit": 0,
+        "previous_sha256": "656d53ec6e4d0fbc5276de9b583d33c4e71a6c2feedc78e1fd969ffec3741fd5",
+        "report_sha256": "1d6e6aad1e1a6b4ff43e3c896f6863c60e060bfacf7b3f376a38cc35c3a8d827",
+        "measured_rows": 3018,
+        "dialects": {
+          "pyro": {
+            "newly_matched_symbols": [
+              "WebLogin",
+              "WebLogin.__init__",
+              "WebLogin.connect",
+              "WebLogin.has_login",
+              "WebLogin.init",
+              "WebLogin.init_bot",
+              "WebLogin.initialize"
+            ],
+            "module_import_matched": true,
+            "declared_symbols": {
+              "before": {
+                "total": 525,
+                "resolved": 382,
+                "matched": 359,
+                "changed": 23,
+                "missing": 143
+              },
+              "after": {
+                "total": 525,
+                "resolved": 389,
+                "matched": 366,
+                "changed": 23,
+                "missing": 136
+              }
+            }
+          },
+          "modify": {
+            "newly_matched_symbols": [
+              "WebLogin",
+              "WebLogin.__init__",
+              "WebLogin.connect",
+              "WebLogin.has_login",
+              "WebLogin.init",
+              "WebLogin.init_bot"
+            ],
+            "module_import_matched": true,
+            "declared_symbols": {
+              "before": {
+                "total": 427,
+                "resolved": 308,
+                "matched": 295,
+                "changed": 13,
+                "missing": 119
+              },
+              "after": {
+                "total": 427,
+                "resolved": 314,
+                "matched": 301,
+                "changed": 13,
+                "missing": 113
+              }
+            }
+          }
+        },
+        "combined_declared_symbols": {
+          "before": {
+            "total": 952,
+            "resolved": 690,
+            "matched": 654,
+            "changed": 36,
+            "missing": 262
+          },
+          "after": {
+            "total": 952,
+            "resolved": 703,
+            "matched": 667,
+            "changed": 36,
+            "missing": 249
+          }
+        },
+        "lost_matches": 0,
+        "unrelated_changed_statuses": 0,
+        "previously_matched_bot_initialize": true
+      },
+      "declarations": {
+        "exit": 0,
+        "worker_exit": 0,
+        "bound": {
+          "pyro": 186,
+          "modify": 335
+        },
+        "total": 521,
+        "report_sha256": "17cd12921075f26be7d2e0d6a3b8be71d15f2d39f953dc34c277669a5f872116"
+      },
+      "replay": {
+        "test": "legacy_web_login_retries_and_serializes_real_plugin_startup",
+        "result": "passed",
+        "scripted_actions": 26,
+        "external_socket_attempts": 0,
+        "log_sha256": "3021a65d5bd23c893f9fad3dd3ce99a220a15e7bf09e7d5f77a125154363d1dd"
+      },
+      "initialize": {
+        "test": "pyrogram_initialize_requires_an_acknowledged_parent_start",
+        "result": "passed",
+        "log_sha256": "ecafa044acb7a17019bbc02353a16fa3f570bd48958fd92d6b0c6446c5daefef"
+      },
+      "original_class_comparison": {
+        "identical_events": 28,
+        "case_count": 7,
+        "report_sha256": "e0b9490d93fd00df823c02f5ba8fddd6ab5011757a5770ac8d9603a4182791d3"
+      },
+      "mixed_wasm_pyro_modify_replay": {
+        "ordered_actions": 5,
+        "log_sha256": "6a69b2a9080769e58390f4dedec2b08498b37c3912777390c24f5fadb3dac0dc"
+      },
+      "workspace": {
+        "passed": 225,
+        "failed": 0,
+        "ignored": 0,
+        "log_sha256": "7f04826e9006810659c3be1a5f8fe0a6499ec45e5166a2c17dc607d54d1f79ad"
+      },
+      "old_pair_import_failure": {
+        "dialects": 2,
+        "scripted_actions": 0,
+        "log_sha256": "d882415ae1df7a5d2dbda3b66c5b5829b2e2cb849df810fdbc2011f96715ffc3"
+      }
+    },
+    "windows-x86_64-msvc": {
+      "environment": {
+        "python": "3.13.15",
+        "pyrogram": "2.0.155.dev10",
+        "telethon": "1.45.0"
+      },
+      "verified_binaries_sha256": {
+        "pagermaid.exe": "942b66a9ff137431368654dc963bc6f7501d5f26ef143c7e3c6139f378c40d1f",
+        "pagermaid-legacy-host.exe": "4dca856f80ee5ea07045ab10c9d5076b6219f5c713b9dd7f9fc41fda3d435acb",
+        "pagermaid-compat-audit.exe": "f993b5167d94766895abfcda76106fc4e4a4137b6af2933a6a768b02227f736f"
+      },
+      "raw_directory": "build/verification-web-login/windows/final",
+      "surface": {
+        "exit": 1,
+        "worker_exit": 0,
+        "previous_sha256": "8b236ff8ffe2badb6594cafb0e4c86e72b0c6c1a73a00b86cc7ac04c3c6aa7c1",
+        "report_sha256": "50635edc9ab10329957c875169f9e160025441964a4964cc957922554216d9e2",
+        "measured_rows": 3018,
+        "dialects": {
+          "pyro": {
+            "newly_matched_symbols": [
+              "WebLogin",
+              "WebLogin.__init__",
+              "WebLogin.connect",
+              "WebLogin.has_login",
+              "WebLogin.init",
+              "WebLogin.init_bot",
+              "WebLogin.initialize"
+            ],
+            "module_import_matched": true,
+            "declared_symbols": {
+              "before": {
+                "total": 525,
+                "resolved": 382,
+                "matched": 355,
+                "changed": 27,
+                "missing": 143
+              },
+              "after": {
+                "total": 525,
+                "resolved": 389,
+                "matched": 362,
+                "changed": 27,
+                "missing": 136
+              }
+            }
+          },
+          "modify": {
+            "newly_matched_symbols": [
+              "WebLogin",
+              "WebLogin.__init__",
+              "WebLogin.connect",
+              "WebLogin.has_login",
+              "WebLogin.init",
+              "WebLogin.init_bot"
+            ],
+            "module_import_matched": true,
+            "declared_symbols": {
+              "before": {
+                "total": 427,
+                "resolved": 308,
+                "matched": 291,
+                "changed": 17,
+                "missing": 119
+              },
+              "after": {
+                "total": 427,
+                "resolved": 314,
+                "matched": 297,
+                "changed": 17,
+                "missing": 113
+              }
+            }
+          }
+        },
+        "combined_declared_symbols": {
+          "before": {
+            "total": 952,
+            "resolved": 690,
+            "matched": 646,
+            "changed": 44,
+            "missing": 262
+          },
+          "after": {
+            "total": 952,
+            "resolved": 703,
+            "matched": 659,
+            "changed": 44,
+            "missing": 249
+          }
+        },
+        "lost_matches": 0,
+        "unrelated_changed_statuses": 0,
+        "previously_matched_bot_initialize": true
+      },
+      "declarations": {
+        "exit": 0,
+        "worker_exit": 0,
+        "bound": {
+          "pyro": 186,
+          "modify": 335
+        },
+        "total": 521,
+        "report_sha256": "6fc25517e99906bc46f6600f27fccd23098a71b074e38e6b587405b0a693a114"
+      },
+      "replay": {
+        "test": "legacy_web_login_retries_and_serializes_real_plugin_startup",
+        "result": "passed",
+        "scripted_actions": 26,
+        "external_socket_attempts": 0,
+        "log_sha256": "ea116eacaecfd58008f146e711e8f9b5e6167686cf792581d335b2ec386bfbb5"
+      },
+      "initialize": {
+        "test": "pyrogram_initialize_requires_an_acknowledged_parent_start",
+        "result": "passed",
+        "log_sha256": "03c9e2de0d1081fd8241c1417d40cef10336f098c664ab174ca222c88e565994"
+      },
+      "original_class_comparison": {
+        "identical_events": 28,
+        "case_count": 7,
+        "report_sha256": "59faa82ab436ded281313f147cf115621720f05f7e3a34a7212a581d3f777a17"
+      },
+      "mixed_wasm_pyro_modify_replay": {
+        "ordered_actions": 5,
+        "log_sha256": "b0d5297ac13b703c071f5b859f9a8d572a16093db16985d9b690ffccc579db2d"
+      }
+    }
+  }
+}

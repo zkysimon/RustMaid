@@ -1,0 +1,239 @@
+{
+  "platform": "Windows x64",
+  "rustc": "1.100.1",
+  "profile": "release",
+  "target": "x86_64-pc-windows-msvc",
+  "product_sha256": "cb1a3cb85675956643728f516e34061303346348d1e7a13b691047aedc72541b",
+  "version": "2.0.0-alpha.1",
+  "programs": {
+    "pagermaid.exe": "f194c3f6d0379be476744a78d55455188bd3293eac329d9ff4b092c78cd2e40c",
+    "pagermaid-legacy-host.exe": "5f969b2f33bf5cd7d5c55020960713c479b86e51d71713b480c3922192f60870"
+  },
+  "ping_sha256": "47932ac86e0ea650e3c254f73f16ab78908e5e91f9456b7e20955ec653544e78",
+  "cli_checks": [
+    {
+      "name": "pagermaid.exe",
+      "sha256": "f194c3f6d0379be476744a78d55455188bd3293eac329d9ff4b092c78cd2e40c",
+      "arg": "--version",
+      "stdio": "pipes",
+      "exit": 0,
+      "hex": "0x0",
+      "stdout_bytes": 24,
+      "first_line": "pagermaid 2.0.0-alpha.1"
+    },
+    {
+      "name": "pagermaid.exe",
+      "sha256": "f194c3f6d0379be476744a78d55455188bd3293eac329d9ff4b092c78cd2e40c",
+      "arg": "--version",
+      "stdio": "regular file",
+      "exit": 0,
+      "hex": "0x0",
+      "stdout_bytes": 24
+    },
+    {
+      "name": "pagermaid.exe",
+      "sha256": "f194c3f6d0379be476744a78d55455188bd3293eac329d9ff4b092c78cd2e40c",
+      "arg": "--version",
+      "stdio": "Git Bash file redirection",
+      "exit": 0,
+      "hex": "0x0",
+      "stdout_bytes": 24
+    },
+    {
+      "name": "pagermaid.exe",
+      "sha256": "f194c3f6d0379be476744a78d55455188bd3293eac329d9ff4b092c78cd2e40c",
+      "arg": "--version",
+      "stdio": "private Win32 console",
+      "exit": 0,
+      "hex": "0x0"
+    },
+    {
+      "name": "pagermaid.exe",
+      "sha256": "f194c3f6d0379be476744a78d55455188bd3293eac329d9ff4b092c78cd2e40c",
+      "arg": "--help",
+      "stdio": "pipes",
+      "exit": 0,
+      "hex": "0x0",
+      "stdout_bytes": 1012,
+      "first_line": "Telegram userbot with native, Pyro and Modify plugins"
+    },
+    {
+      "name": "pagermaid.exe",
+      "sha256": "f194c3f6d0379be476744a78d55455188bd3293eac329d9ff4b092c78cd2e40c",
+      "arg": "--help",
+      "stdio": "regular file",
+      "exit": 0,
+      "hex": "0x0",
+      "stdout_bytes": 1012
+    },
+    {
+      "name": "pagermaid.exe",
+      "sha256": "f194c3f6d0379be476744a78d55455188bd3293eac329d9ff4b092c78cd2e40c",
+      "arg": "--help",
+      "stdio": "Git Bash file redirection",
+      "exit": 0,
+      "hex": "0x0",
+      "stdout_bytes": 1012
+    },
+    {
+      "name": "pagermaid.exe",
+      "sha256": "f194c3f6d0379be476744a78d55455188bd3293eac329d9ff4b092c78cd2e40c",
+      "arg": "--help",
+      "stdio": "private Win32 console",
+      "exit": 0,
+      "hex": "0x0"
+    },
+    {
+      "name": "pagermaid-legacy-host.exe",
+      "sha256": "5f969b2f33bf5cd7d5c55020960713c479b86e51d71713b480c3922192f60870",
+      "arg": "--version",
+      "stdio": "pipes",
+      "exit": 0,
+      "hex": "0x0",
+      "stdout_bytes": 36,
+      "first_line": "pagermaid-legacy-host 2.0.0-alpha.1"
+    },
+    {
+      "name": "pagermaid-legacy-host.exe",
+      "sha256": "5f969b2f33bf5cd7d5c55020960713c479b86e51d71713b480c3922192f60870",
+      "arg": "--version",
+      "stdio": "regular file",
+      "exit": 0,
+      "hex": "0x0",
+      "stdout_bytes": 36
+    },
+    {
+      "name": "pagermaid-legacy-host.exe",
+      "sha256": "5f969b2f33bf5cd7d5c55020960713c479b86e51d71713b480c3922192f60870",
+      "arg": "--version",
+      "stdio": "Git Bash file redirection",
+      "exit": 0,
+      "hex": "0x0",
+      "stdout_bytes": 36
+    },
+    {
+      "name": "pagermaid-legacy-host.exe",
+      "sha256": "5f969b2f33bf5cd7d5c55020960713c479b86e51d71713b480c3922192f60870",
+      "arg": "--version",
+      "stdio": "private Win32 console",
+      "exit": 0,
+      "hex": "0x0"
+    },
+    {
+      "name": "pagermaid-legacy-host.exe",
+      "sha256": "5f969b2f33bf5cd7d5c55020960713c479b86e51d71713b480c3922192f60870",
+      "arg": "--help",
+      "stdio": "pipes",
+      "exit": 0,
+      "hex": "0x0",
+      "stdout_bytes": 230,
+      "first_line": "CPython bridge for PagerMaid legacy plugins"
+    },
+    {
+      "name": "pagermaid-legacy-host.exe",
+      "sha256": "5f969b2f33bf5cd7d5c55020960713c479b86e51d71713b480c3922192f60870",
+      "arg": "--help",
+      "stdio": "regular file",
+      "exit": 0,
+      "hex": "0x0",
+      "stdout_bytes": 230
+    },
+    {
+      "name": "pagermaid-legacy-host.exe",
+      "sha256": "5f969b2f33bf5cd7d5c55020960713c479b86e51d71713b480c3922192f60870",
+      "arg": "--help",
+      "stdio": "Git Bash file redirection",
+      "exit": 0,
+      "hex": "0x0",
+      "stdout_bytes": 230
+    },
+    {
+      "name": "pagermaid-legacy-host.exe",
+      "sha256": "5f969b2f33bf5cd7d5c55020960713c479b86e51d71713b480c3922192f60870",
+      "arg": "--help",
+      "stdio": "private Win32 console",
+      "exit": 0,
+      "hex": "0x0"
+    }
+  ],
+  "no_python_process": {
+    "exit": 0,
+    "loaded_modules": 26,
+    "python_dlls": [],
+    "python_or_legacy_children": []
+  },
+  "optional_worker": {
+    "exit": 0,
+    "python_dll": "python313.dll",
+    "python_dll_sha256": "e820bf024efd2b56bb2b82791e6b6ddc7303f070f8e72cba7637482a8a906238"
+  },
+  "mixed": {
+    "inputs": 4,
+    "actions": 5,
+    "stdout_bytes": 876,
+    "stdout_sha256": "139e7d0ba09b5382ec22b0bda45b9e034d3414c2f9dc978fab9cd2a0e2a7f850",
+    "exact_expected": true
+  },
+  "native_only": {
+    "inputs": 4,
+    "actions": 1,
+    "stdout_bytes": 120,
+    "stdout_sha256": "d9056f18e341d2c63430664f26e58584d142caf557607f85ed5ca74aaeb30616",
+    "exact_expected": true
+  },
+  "api_audits": {
+    "summary": "windows-rc-cb1a3cb8-summary.json",
+    "strict_exit": 1,
+    "declaration_exit": 0
+  },
+  "release_packages": {
+    "pagermaid-core-2.0.0-alpha.1-x86_64-pc-windows-msvc.zip": {
+      "sha256": "f8e77bffaa369610666913f321d93230baa82bbbede653fb3e367c592c2b1e19",
+      "bytes": 14329698,
+      "binary": "pagermaid.exe",
+      "wheels": 0
+    },
+    "pagermaid-legacy-2.0.0-alpha.1-x86_64-pc-windows-msvc.zip": {
+      "sha256": "7c0b1ece06686b680a009e9d52bc3799a2e16e6393b46bac3dfa8964e362586b",
+      "bytes": 17168991,
+      "binary": "pagermaid-legacy-host.exe",
+      "wheels": 25
+    }
+  },
+  "workspace": {
+    "regular": {
+      "log_sha256": "4551730f483f8b676b1b60590a04508f6b168d5b27ff1388795a0361360700bf",
+      "groups": 48,
+      "passed": 180,
+      "failed": 0,
+      "ignored": 20,
+      "paused_worker_check": true,
+      "thirty_thousand_update_soak_passed": false
+    },
+    "opt_in": {
+      "log_sha256": "2f34b18b07827d5497f3eb6bd5cc8f78e719e9dca5cfd31c633fc127e2762c10",
+      "groups": 48,
+      "passed": 20,
+      "failed": 0,
+      "ignored": 0,
+      "paused_worker_check": true,
+      "thirty_thousand_update_soak_passed": true
+    }
+  },
+  "clean_install": {
+    "wheel_count": 25,
+    "pip_check": "No broken requirements found.",
+    "replay_actions": [
+      1,
+      5
+    ],
+    "fresh_venv": true
+  },
+  "performance": {
+    "file": "replay-bench-windows-rc-cb1a3cb8.json.gz",
+    "sha256": "f48f157d2894610389a4500ac98913be6d51e664b5f351cb791fdfcf9fbcd44d",
+    "source_product_sha256": "cb1a3cb85675956643728f516e34061303346348d1e7a13b691047aedc72541b",
+    "scope": "Optimized final packages; all sampled binary hashes verified."
+  },
+  "cold_start_observation": "One initial startup timed out. A fresh extraction and offline wheel installation passed both unchanged-timeout replays."
+}

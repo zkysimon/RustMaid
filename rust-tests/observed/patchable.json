@@ -1,0 +1,238 @@
+{
+  "milestone": "patchable",
+  "baseline": "get-web-login-passkey.json",
+  "baseline_product_sha256": "9b94fe95c8997fb394ca6459880fc1e518fd4ca07388ccec20e17d21cc8e31b4",
+  "product_sha256": "c4c736073af984845c583c836019d90de9f66a8b1673d7b8685ee3498b43581f",
+  "verified_source_paths": 264,
+  "first_party_runtime_python": {
+    "files": 3,
+    "nonblank_noncomment_lines": 300
+  },
+  "decorator": {
+    "paths": [
+      "pyromod.utils.patchable",
+      "pyromod.utils.utils.patchable"
+    ],
+    "signature": "(func)",
+    "kind": "function",
+    "execution": "sync",
+    "marked_attribute": "patchable",
+    "returns_original_object": true,
+    "calls_during_marking": 0
+  },
+  "comparison": {
+    "observe_sha256": "1b78b6b0d1745816e099172dbd4eaaa1a95fc475a81306500f4cad3db6525e24",
+    "test_inputs": {
+      "signature": "(func)",
+      "name": "patchable",
+      "qualname": "patchable",
+      "module": "pyromod.utils.utils",
+      "isfunction": true,
+      "iscoroutinefunction": false,
+      "function_member": true,
+      "cases": {
+        "positional": {
+          "error": null,
+          "same_input": true,
+          "marked_true": true,
+          "other_marker_kept": true,
+          "call_ok": true
+        },
+        "func_keyword": {
+          "error": null,
+          "same_input": true,
+          "marked_true": true,
+          "other_marker_kept": true,
+          "call_ok": true
+        },
+        "async_overwrite": {
+          "error": null,
+          "same_input": true,
+          "marked_true": true,
+          "other_marker_kept": true,
+          "call_ok": true
+        },
+        "noncallable_overwrite": {
+          "error": null,
+          "same_input": true,
+          "marked_true": true,
+          "other_marker_kept": true
+        }
+      },
+      "errors": {
+        "no_args": "TypeError",
+        "duplicate_func": "TypeError",
+        "unknown_function": "TypeError",
+        "read_only": "AttributeError"
+      },
+      "setter_error": "RuntimeError",
+      "setter_exception_identity": true,
+      "calls_during_marking": 0
+    },
+    "references": {
+      "merged": {
+        "commit": "12727dc2ca29df4e5285cf7760dfc30bf6e02c86",
+        "blobs": {
+          "pyromod/utils/utils.py": {
+            "oid": "1528de5b8ea7f3acf4d43e118e06f13089cd90c7",
+            "sha256": "85120a0bce734f98f64d2a1d6a7d497e7bdc6832f1bef503ecee686001046800"
+          },
+          "pyromod/utils/__init__.py": {
+            "oid": "1714da78322733853f95a2ea6157d72a98cca656",
+            "sha256": "58ec11bf3d4324077dd5865186f94608a8989a28e35eea3e7b32dc2f4bcc3397"
+          },
+          "pagermaid_compat/modify_pyromod/utils/utils.py": {
+            "oid": "1767096a9e543bcb74a5841580fd18475d6fefc2",
+            "sha256": "77b5adfcc49de68aa8baad44c197b715d9544e4ccd99d795e552f684642a06bd"
+          },
+          "pagermaid_compat/modify_pyromod/utils/__init__.py": {
+            "oid": "d789e73899221bc9e921402abc92da09d9104cd2",
+            "sha256": "04c88045fb65a0ded748a8ae089b23a66b30dc583627fbd8b1e2c5d63edd9d19"
+          },
+          "pagermaid_compat/imports.py": {
+            "oid": "bb8d3856306b4b34909cdb95f71ef5ef36e41f9d",
+            "sha256": "be318afc6609e7e785cf6452ea939678f672ad6df99b677c7e24eadbcb858ef4"
+          }
+        }
+      },
+      "pyro": {
+        "commit": "35fff9bd735c0bc07f524133e19029cea6821058",
+        "blobs": {
+          "pyromod/utils/utils.py": {
+            "oid": "220226075c56874ea590030ca0614e0e8e45ac50",
+            "sha256": "f20a2c3b9e8251b5173ef5f49a1305575c83358854ff1277087d9b880c5a3232"
+          },
+          "pyromod/utils/__init__.py": {
+            "oid": "1714da78322733853f95a2ea6157d72a98cca656",
+            "sha256": "58ec11bf3d4324077dd5865186f94608a8989a28e35eea3e7b32dc2f4bcc3397"
+          }
+        }
+      },
+      "modify": {
+        "commit": "96b7e623bb036e7f193debd30c85d6c8b2a8aaf0",
+        "blobs": {
+          "pyromod/utils/utils.py": {
+            "oid": "220226075c56874ea590030ca0614e0e8e45ac50",
+            "sha256": "f20a2c3b9e8251b5173ef5f49a1305575c83358854ff1277087d9b880c5a3232"
+          },
+          "pyromod/utils/__init__.py": {
+            "oid": "3d27f89b4287d8649b6d8b989d2de79b87217fbc",
+            "sha256": "75cbf57fab1c35fd69e7e05b4f933d9456495b9c2595614277b5ef9046e76798"
+          }
+        }
+      }
+    }
+  },
+  "platforms": {
+    "linux-x86_64": {
+      "environment": {
+        "python": "3.10.22",
+        "pyrogram": "2.0.155.dev10",
+        "telethon": "1.45.0"
+      },
+      "programs_sha256": {
+        "pagermaid": "de05e3a5e7ca0b0f1f3ac34f8e83f9d2822560c59b476b2b5d5deb527eef9d34",
+        "pagermaid-legacy-host": "8bd2f0b63f47305fa96e2aa4eeb38c0ffd39d456cc6048709d6a687b4aacea1a",
+        "pagermaid-compat-audit": "df37391ed95a02ccb083eebb9fb43defb3be4a4302ba9297f265654708c144be"
+      },
+      "raw_directory": "build/verification-patchable/linux/final",
+      "surface": {
+        "exit": 1,
+        "rows_compared": 3018,
+        "changed_to_matched": 4,
+        "other_rows_changed": 0,
+        "before": {
+          "total": 952,
+          "resolved": 708,
+          "matched": 672,
+          "changed": 36,
+          "missing": 244
+        },
+        "after": {
+          "total": 952,
+          "resolved": 708,
+          "matched": 676,
+          "changed": 32,
+          "missing": 244
+        },
+        "previous_sha256": "7dcdb39c6fc10cf51ce7df733baf0b1ae2c14e4e1afebc38008ae6f2ba54af4b",
+        "report_sha256": "9b7623e9ac72e914125f622b7e8a37c55d0e007fca557800f8cbef45ba763f75"
+      },
+      "declarations": {
+        "exit": 0,
+        "bound": {
+          "modify": 335,
+          "pyro": 186
+        },
+        "total": 521,
+        "report_sha256": "cee5836be872e702b3c3379f77bca8f62c73059297167669b6d7b735ed2365e4"
+      },
+      "regression": {
+        "test": "tests::patchable_accepts_func_and_preserves_identity",
+        "passed": true,
+        "semantic_log_sha256": "682500490b18af862b6d76ac5d81b5b8c691f11d2b7419ca82c524b1138c5f6f",
+        "previous_comparison_sha256": "d216a742719500280697f6e2cbeae313c1bccf236e515bd7d6ff4caeee99a509",
+        "comparison_sha256": "19a16e030f4d2cc75fa30056a736759e1b15a92f2c8ef09fb5c9c3c12e8d43f9",
+        "comparison_report": "build/verification-patchable/linux/final/reference.json"
+      },
+      "workspace": {
+        "passed": 229,
+        "failed": 0,
+        "ignored": 0,
+        "log_sha256": "c3f763f41807b07c93e1a2dc2ca19599f44744fa113291b09d64fd49ed42c1d1"
+      }
+    },
+    "windows-x86_64-msvc": {
+      "environment": {
+        "python": "3.13.15",
+        "pyrogram": "2.0.155.dev10",
+        "telethon": "1.45.0"
+      },
+      "programs_sha256": {
+        "pagermaid.exe": "868607d6f4abbfc5bd048dc2a8b5081d492ed7ea63f8a36ab09e4cef70f5022c",
+        "pagermaid-legacy-host.exe": "8ffb049f283d7bc9e49cb1f7c7cea1508667d751d023bf8d5dcd1a55921528e2",
+        "pagermaid-compat-audit.exe": "1f4b6805b14d4e99d62d61d1a4ddc95f34279f1163b2cd3bb0f8e78bdfc94a70"
+      },
+      "raw_directory": "build/verification-patchable/windows/final",
+      "surface": {
+        "exit": 1,
+        "rows_compared": 3018,
+        "changed_to_matched": 4,
+        "other_rows_changed": 0,
+        "before": {
+          "total": 952,
+          "resolved": 708,
+          "matched": 664,
+          "changed": 44,
+          "missing": 244
+        },
+        "after": {
+          "total": 952,
+          "resolved": 708,
+          "matched": 668,
+          "changed": 40,
+          "missing": 244
+        },
+        "previous_sha256": "5cc39f2800508a6c69a9d23000e23a40e152abf656b0d6d5d01e5800841d9841",
+        "report_sha256": "17f4debfc4ab38b579ad52cd2bb7dc62af6f93cdd7f73ed56f6c1de422c1f713"
+      },
+      "declarations": {
+        "exit": 0,
+        "bound": {
+          "modify": 335,
+          "pyro": 186
+        },
+        "total": 521,
+        "report_sha256": "3b29c10b55057efd9c03452b87945e75bc6685cc9a336ac10c172bd0c96cb840"
+      },
+      "regression": {
+        "test": "tests::patchable_accepts_func_and_preserves_identity",
+        "passed": true,
+        "semantic_log_sha256": "523780706d430fed77dcba5b350dee7a3e109ae38fece2db08e655d3cb3bdf5e",
+        "previous_comparison_sha256": "f9292142e2a5b8f0b712fee266785a47641ba02e83f9838290bfa96a2dd87fde",
+        "comparison_sha256": "72abfd8f0134b0424c5d4baab10005afb8f86446e9cc4bff94990f80920de476",
+        "comparison_report": "build/verification-patchable/windows/reference.json"
+      }
+    }
+  }
+}

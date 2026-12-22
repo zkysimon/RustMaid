@@ -1,0 +1,648 @@
+{
+  "date_utc": "2026-12-21",
+  "platform": "Ubuntu 24.04 x86_64 (WSL2)",
+  "offline": true,
+  "executables": {
+    "version": "2.0.0-alpha.1",
+    "rustc": "1.100.1",
+    "profile": "release",
+    "source_product_sha256": "cb1a3cb85675956643728f516e34061303346348d1e7a13b691047aedc72541b",
+    "sha256": {
+      "pagermaid": "5635afcfe6f2ecb9665e17221e0082199f4041fa4d0656ae167da95c6b52c27c",
+      "pagermaid-legacy-host": "9fb84fe7e158b47d4cfe898b5542e9b6e295b94923225385d6a4681aca3e8ea0",
+      "pagermaid-compat-audit": "98b3e2c8b554c60279f80341a42a45cbcc5f4c418c7846bf07c98c5655186f04"
+    }
+  },
+  "legacy_runtime": {
+    "cpython": "3.10.22",
+    "pyrogram": "2.0.155.dev10",
+    "telethon": "1.45.0",
+    "tl_layer": 233
+  },
+  "ping_package": {
+    "source": "build/PagerMaid-Rust/examples/ping",
+    "rustc": "1.100.1",
+    "component_bytes": 23269,
+    "component_sha256": "47932ac86e0ea650e3c254f73f16ab78908e5e91f9456b7e20955ec653544e78",
+    "manifest_sha256": "f0f00e13861da04450ce2e0cb134b996218b30fc981c43c7dfc2bb72c083a336"
+  },
+  "fixture_sha256": {
+    "events.ndjson": "de8116b26a4255625db1a8a81e35b42c4aa6b84b9fd7735cf44967c8a77f598a",
+    "responses.ndjson": "d29f0e919374bf5c3c9fbc0f759c7303ff258e42122caf30b8b9ab6f6a0daf38",
+    "expected.ndjson": "139e7d0ba09b5382ec22b0bda45b9e034d3414c2f9dc978fab9cd2a0e2a7f850"
+  },
+  "mixed": {
+    "exit": 0,
+    "inputs": 4,
+    "actions": 5,
+    "stdout_sha256": "139e7d0ba09b5382ec22b0bda45b9e034d3414c2f9dc978fab9cd2a0e2a7f850",
+    "matches": "Every stdout frame matched expected.ndjson. The captured bytes were also identical.",
+    "stdout_bytes": 876
+  },
+  "native_only": {
+    "exit": 0,
+    "inputs": 4,
+    "actions": 1,
+    "stdout_sha256": "d9056f18e341d2c63430664f26e58584d142caf557607f85ed5ca74aaeb30616",
+    "matches": "Last frame of expected.ndjson.",
+    "stdout_bytes": 120
+  },
+  "worker_api_audit": {
+    "exit": 1,
+    "measurement_complete": true,
+    "file": "linux-worker-audit.json.gz",
+    "original_report_sha256": "ac93997ca47a1f60ec1fe6f2f3e01edbb12ed5262bb24a67c835936e2627b12a",
+    "compressed_sha256": "f907745b0c113744ffee432b9d2d3feae2ef2f866b9640eaacd3d29def6daeeb",
+    "binary_sha256": "98b3e2c8b554c60279f80341a42a45cbcc5f4c418c7846bf07c98c5655186f04",
+    "report_notes": "All comparisons are retained. Environment paths use portable labels.",
+    "counts": {
+      "modify": {
+        "catalog": {
+          "changed": 2,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 153,
+          "missing": 0,
+          "resolved": 155,
+          "total": 155
+        },
+        "declared_modules": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 60,
+          "missing": 23,
+          "resolved": 60,
+          "total": 83
+        },
+        "declared_symbols": {
+          "changed": 13,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 278,
+          "missing": 136,
+          "resolved": 291,
+          "total": 427
+        },
+        "decorator_signatures": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 2,
+          "missing": 0,
+          "resolved": 2,
+          "total": 2
+        },
+        "native_identities": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 103,
+          "missing": 0,
+          "resolved": 103,
+          "total": 103
+        },
+        "roles": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 11,
+          "missing": 0,
+          "resolved": 11,
+          "total": 11
+        },
+        "sdk_modules": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 4,
+          "missing": 0,
+          "resolved": 4,
+          "total": 4
+        },
+        "sdk_symbols": {
+          "changed": 5,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 227,
+          "missing": 0,
+          "resolved": 232,
+          "total": 232
+        }
+      },
+      "pyro": {
+        "catalog": {
+          "changed": 11,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 145,
+          "missing": 0,
+          "resolved": 156,
+          "total": 156
+        },
+        "declared_modules": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 64,
+          "missing": 24,
+          "resolved": 64,
+          "total": 88
+        },
+        "declared_symbols": {
+          "changed": 23,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 342,
+          "missing": 160,
+          "resolved": 365,
+          "total": 525
+        },
+        "decorator_signatures": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 3,
+          "missing": 0,
+          "resolved": 3,
+          "total": 3
+        },
+        "native_identities": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 105,
+          "missing": 0,
+          "resolved": 105,
+          "total": 105
+        },
+        "roles": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 11,
+          "missing": 0,
+          "resolved": 11,
+          "total": 11
+        },
+        "sdk_modules": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 3,
+          "missing": 0,
+          "resolved": 3,
+          "total": 3
+        },
+        "sdk_symbols": {
+          "changed": 9,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 1101,
+          "missing": 0,
+          "resolved": 1110,
+          "total": 1110
+        }
+      }
+    }
+  },
+  "declaration_audit": {
+    "exit": 0,
+    "file": "linux-declaration-bindings.json.gz",
+    "original_report_sha256": "9a99c64f20ebca5dfd1f68b31e3924aee1ed4254ccfa912646fbfdf501bc626d",
+    "compressed_sha256": "805d6975ee3c1df5e8c733b69787d63c8a741a84d3c7569d0700fe73264941d6",
+    "counts": {
+      "modify": {
+        "bound": 335,
+        "total": 335,
+        "changed": 0
+      },
+      "pyro": {
+        "bound": 186,
+        "total": 186,
+        "changed": 0
+      }
+    }
+  },
+  "python_free_root": {
+    "python_interpreters_libraries_or_sources": 0,
+    "verified_actions": [
+      "init",
+      "install ping",
+      "replay to topic 17"
+    ]
+  },
+  "failure_isolation": {
+    "checked_by": "bad_python_import_is_isolated_on_initial_load_and_rejects_strict_load",
+    "result": "passed",
+    "source_product_sha256": "cb1a3cb85675956643728f516e34061303346348d1e7a13b691047aedc72541b"
+  },
+  "workspace": {
+    "rustc": "1.97.1",
+    "command": "cargo test --locked --offline --workspace --no-fail-fast -- --include-ignored",
+    "source_product_sha256": "cb1a3cb85675956643728f516e34061303346348d1e7a13b691047aedc72541b",
+    "passed": 204,
+    "failed": 0,
+    "ignored": 0,
+    "test_log_sha256": "5419a99b1e8f4d9bbf01cda7a3d2ccfe735219ca97ddd47cc9e85e5dc8ff5354",
+    "suites": [
+      {
+        "target": "unittests src/main.rs",
+        "binary": "pagermaid",
+        "passed": 46,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/entrypoint.rs",
+        "binary": "entrypoint",
+        "passed": 5,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/mixed_observers.rs",
+        "binary": "mixed_observers",
+        "passed": 2,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/plugin_settings.rs",
+        "binary": "plugin_settings",
+        "passed": 2,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/soak.rs",
+        "binary": "soak",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "unittests src/lib.rs",
+        "binary": "pagermaid_backup",
+        "passed": 11,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "unittests src/lib.rs",
+        "binary": "pagermaid_catalog",
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/catalog.rs",
+        "binary": "catalog",
+        "passed": 11,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "unittests src/main.rs",
+        "binary": "pagermaid_compat_audit",
+        "passed": 5,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "unittests src/lib.rs",
+        "binary": "pagermaid_example_ping",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "unittests src/lib.rs",
+        "binary": "pagermaid_legacy_client",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "unittests src/lib.rs",
+        "binary": "pagermaid_legacy_facade",
+        "passed": 8,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/python_budget.rs",
+        "binary": "python_budget",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/worker.rs",
+        "binary": "worker",
+        "passed": 7,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "unittests src/lib.rs",
+        "binary": "pagermaid_legacy_services",
+        "passed": 4,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/managers.rs",
+        "binary": "managers",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/services.rs",
+        "binary": "services",
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "unittests src/lib.rs",
+        "binary": "pagermaid_model",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "unittests src/lib.rs",
+        "binary": "pagermaid_plugin_sdk",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "unittests src/lib.rs",
+        "binary": "pagermaid_router",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/parity.rs",
+        "binary": "parity",
+        "passed": 13,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "unittests src/lib.rs",
+        "binary": "pagermaid_services",
+        "passed": 6,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/localization.rs",
+        "binary": "localization",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/native_commands.rs",
+        "binary": "native_commands",
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/services.rs",
+        "binary": "services",
+        "passed": 10,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "unittests src/lib.rs",
+        "binary": "pagermaid_sqlite",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "unittests src/lib.rs",
+        "binary": "pagermaid_telegram",
+        "passed": 15,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "unittests src/lib.rs",
+        "binary": "pagermaid_user_commands",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/offline.rs",
+        "binary": "offline",
+        "passed": 26,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "unittests src/lib.rs",
+        "binary": "pagermaid_wasm",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/ping.rs",
+        "binary": "ping",
+        "passed": 5,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/services.rs",
+        "binary": "services",
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "unittests src/lib.rs",
+        "binary": "pagermaid_web",
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "tests/http.rs",
+        "binary": "http",
+        "passed": 6,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "doc",
+        "binary": "pagermaid_backup",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "doc",
+        "binary": "pagermaid_catalog",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "doc",
+        "binary": "pagermaid_legacy_client",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "doc",
+        "binary": "pagermaid_legacy_facade",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "doc",
+        "binary": "pagermaid_legacy_services",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "doc",
+        "binary": "pagermaid_model",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "doc",
+        "binary": "pagermaid_plugin_sdk",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "doc",
+        "binary": "pagermaid_router",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "doc",
+        "binary": "pagermaid_services",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "doc",
+        "binary": "pagermaid_sqlite",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "doc",
+        "binary": "pagermaid_telegram",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "doc",
+        "binary": "pagermaid_user_commands",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "doc",
+        "binary": "pagermaid_wasm",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "doc",
+        "binary": "pagermaid_web",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    ],
+    "ipc_subprocess_groups": [
+      "healthy registrations with a startup issue",
+      "malformed and oversized startup issues",
+      "duplex dispatch, RPC and fragmented frames",
+      "matched alias and conversation observation",
+      "cancellation, disconnect and reload",
+      "packet identity for identical deliveries",
+      "long commands answer the watchdog",
+      "heartbeat behind a partial pipe write",
+      "heartbeat with all callback slots occupied",
+      "missed heartbeat reaps the generation",
+      "RPC capacity",
+      "deadlines and protocol failures",
+      "shutdown and cancelled startup"
+    ],
+    "frozen_legacy_worker_native_reply": "passed"
+  },
+  "performance": {
+    "file": "replay-bench-linux-rc-cb1a3cb8.json.gz",
+    "sha256": "7c2f1d35a0034fb292841219a6d09b891885060bf78fcac39a12b50cd73c7949",
+    "source_product_sha256": "cb1a3cb85675956643728f516e34061303346348d1e7a13b691047aedc72541b",
+    "scope": "Optimized final packages; all sampled binary hashes verified."
+  },
+  "paced_soak": {
+    "updates": 30066,
+    "actions": 1264,
+    "native": 986,
+    "builtin": 240,
+    "reloads": 12,
+    "disables": 12,
+    "enables": 12,
+    "elapsed_seconds": 300.006,
+    "processes": 2,
+    "network_namespace": "isolated",
+    "test_log_sha256": "c813406f274c99f676c137774c22e91baca14c0249bb91bba7804a019563eb58",
+    "core_sha256": "5635afcfe6f2ecb9665e17221e0082199f4041fa4d0656ae167da95c6b52c27c",
+    "scope": "native-only; identical core executable in both candidate pairs"
+  },
+  "release_packages": {
+    "pagermaid-core-2.0.0-alpha.1-x86_64-linux-gnu.tar.gz": {
+      "sha256": "99c8889f11dfeaebd1034f277a8ecf5b93c3eace7a4e1b282e0c7d42f2c68a0d",
+      "bytes": 16273445,
+      "binary": "pagermaid",
+      "wheels": 0
+    },
+    "pagermaid-legacy-host-2.0.0-alpha.1-cp310-x86_64-linux-gnu.tar.gz": {
+      "sha256": "9d2209af4f63033ee5d165bbfd254c4a50e33539ad51d04aa8a6026d7faa705b",
+      "bytes": 18084504,
+      "binary": "pagermaid-legacy-host",
+      "wheels": 26
+    }
+  },
+  "clean_install": {
+    "wheel_count": 26,
+    "pip_check": "No broken requirements found.",
+    "python_files_in_base_chroot": 0,
+    "replay_actions": [
+      1,
+      5
+    ],
+    "fresh_venv": true
+  }
+}

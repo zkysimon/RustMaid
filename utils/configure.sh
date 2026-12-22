@@ -1,65 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname -- "$0")/install-common.sh"
+root=${PAGERMAID_ROOT:-$(release_dir)}
+case $# in
+    0) ;;
+    1) case $1 in --service|--container) ;; *) root=$1 ;; esac ;;
+    *) echo "Usage: bash utils/configure.sh [INSTANCE_DIR]" >&2; exit 2 ;;
+esac
+# Resolve relative instance paths from the caller's directory.
+[[ $root == /* ]] || root=$PWD/$root
 enter_release
+binary=$(native_binary)
 umask 077
-mkdir -p data
-# Legacy root config and sessions are migrated by pagermaid.update on startup.
-[[ -e data/config.yml || -e config.yml ]] && exit 0
-
-exec "${PAGERMAID_PYTHON:-python3}" -c '
-import json
-import os
-import re
-import sys
-import tempfile
-from getpass import getpass
-from pathlib import Path
-
-destination = Path("data/config.yml")
-template = Path("config.gen.yml").read_text(encoding="utf-8")
-if "--container" in sys.argv:
-    template = template.replace("  host: \"127.0.0.1\"", "  host: \"0.0.0.0\"", 1)
-
-def ask(label, secret=False):
-    return (getpass(label) if secret else input(label)).strip()
-
-def yes(label):
-    return ask(label).lower() in {"y", "yes"}
-
-values = {}
-web_login = os.environ.get("WEB_LOGIN", "").lower() in {"1", "true", "y", "yes", "on"}
-service_env = "--service" in sys.argv and Path("config.env").is_file()
-if sys.stdin.isatty() and not (web_login or os.environ.get("STRING_SESSION") or service_env):
-    print("首次配置。直接按回车可保留模板默认值。")
-    if not os.environ.get("API_ID"):
-        values["api_id"] = ask("Telegram API ID（my.telegram.org）：")
-    if not os.environ.get("API_HASH"):
-        values["api_hash"] = ask("Telegram API hash：", secret=True)
-    if yes("使用二维码登录？[y/N] "):
-        values["qrcode_login"] = "True"
-    values["application_language"] = ask("应用程序语言 [zh-cn]：")
-    values["application_region"] = ask("地区 [China]：")
-    values["application_tts"] = ask("TTS 语言 [zh-CN]：")
-    if yes("启用聊天日志？[y/N] "):
-        values["log"] = "True"
-        values["log_chatid"] = ask("日志对话 [me]：")
-
-for key, value in values.items():
-    if value:
-        line = f"{key}: {json.dumps(value, ensure_ascii=False)}"
-        template = re.sub(rf"^{key}:.*$", lambda _: line, template, count=1, flags=re.M)
-
-# Publish a complete file without replacing another instance’s configuration.
-with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as new:
-    temporary = Path(new.name)
-    try:
-        new.write(template.encode("utf-8"))
-        new.close()
-        try:
-            os.link(temporary, destination)
-        except FileExistsError:
-            pass
-    finally:
-        temporary.unlink(missing_ok=True)
-' "$@"
+exec "$binary" --root "$root" init

@@ -1,6 +1,6 @@
 # Unified Python API check
 
-Run in the application’s combined Python environment with its C++17 extension built. The default candidate is the workspace root. A standalone unified release can be passed with `--candidate`.
+The checked-in baseline data is consumed by the [Rust compatibility auditor](../../crates/compat-audit/README.md). The measures and commands below describe revision `12727dc2ca29`. Run them from a checkout of that revision with its combined Python environment and C++17 extension built. The default candidate is the workspace root. A standalone unified release can be passed with `--candidate`.
 
 ```sh
 python tests/unified/surface_check.py --report surface.json

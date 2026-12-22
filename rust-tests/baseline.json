@@ -1,0 +1,176 @@
+{
+  "date": "2026-12-21",
+  "legacy_revision": "12727dc2ca29df4e5285cf7760dfc30bf6e02c86",
+  "python_runtime_tree_sha256": "83104c62a5b2e05e793d716d2969e8e8d619b78fdafdfd327ecb38fa469dbcb4",
+  "sdk": {
+    "pyrogram": "2.0.155.dev10",
+    "telethon": "1.45.0",
+    "tl_layer": 233
+  },
+  "scope": "Synthetic identities and scripted Telegram responses in disposable instances. The four pinned local catalog archives were supplied through PAGERMAID_TEST_CATALOG_DIR.",
+  "unified_suite_cases_by_module": {
+    "test_build.py": 9,
+    "test_builtin_behavior.py": 10,
+    "test_builtin_commands.py": 10,
+    "test_connection_health.py": 25,
+    "test_core_services.py": 8,
+    "test_deploy.py": 8,
+    "test_dispatcher.py": 11,
+    "test_entrypoint.py": 1,
+    "test_event_views.py": 1,
+    "test_file_responsiveness.py": 3,
+    "test_hard_freeze_integration.py": 1,
+    "test_health_lifecycle.py": 4,
+    "test_kernel_integration.py": 4,
+    "test_lifecycle.py": 7,
+    "test_live_prefixes.py": 1,
+    "test_long_lived_state.py": 4,
+    "test_long_running.py": 1,
+    "test_mixed_imports.py": 10,
+    "test_mixed_runtime.py": 1,
+    "test_modify_facade.py": 1,
+    "test_native.py": 10,
+    "test_plugin_catalog.py": 13,
+    "test_prefix_command.py": 5,
+    "test_prefix_kernel.py": 8,
+    "test_session.py": 16,
+    "test_stalled_plugins.py": 15,
+    "test_storage_recovery.py": 16,
+    "test_topic_plugins.py": 1,
+    "test_topics.py": 7,
+    "test_transport.py": 29,
+    "test_watchdog.py": 11,
+    "test_web.py": 1
+  },
+  "windows": {
+    "platform": "Windows 11 x64, build 26300",
+    "python": "3.13.15",
+    "unified_runs": [
+      {
+        "command": "python -I -B tests/run.py",
+        "exit": 1,
+        "passed": 250,
+        "failed": [
+          "tests.unified.test_entrypoint.ReleaseTests.test_one_release_restarts_with_both_plugin_types"
+        ],
+        "skipped": {
+          "tests.unified.test_watchdog.RecoveryTests.test_resume_allows_the_loop_to_run_again": "POSIX stop/continue simulates machine suspension"
+        }
+      },
+      {
+        "command": "python -I -B tests/run.py --no-build",
+        "exit": 1,
+        "passed": 250,
+        "failed": [
+          "tests.unified.test_web.UnifiedWebTests.test_mixed_account_console"
+        ],
+        "skipped": {
+          "tests.unified.test_watchdog.RecoveryTests.test_resume_allows_the_loop_to_run_again": "POSIX stop/continue simulates machine suspension"
+        }
+      }
+    ],
+    "isolated_reruns": {
+      "test_entrypoint.py": {
+        "exit": 0,
+        "tests": 1,
+        "seconds": 15.181
+      },
+      "test_web.py": {
+        "exit": 0,
+        "tests": 1,
+        "seconds": 17.059
+      }
+    },
+    "catalog": {
+      "native_extension_sha256": "401f254c35a2e224f31416946189781660da392de360dc2389b5f13108d3585d",
+      "imports_by_dialect": {
+        "pyro": 156,
+        "modify": 155
+      },
+      "bound_declarations_by_dialect": {
+        "pyro": 186,
+        "modify": 335
+      },
+      "actual_legacy_callback_rpc_order": [
+        "pyro",
+        "pyro",
+        "modify",
+        "modify"
+      ],
+      "gaps": 0
+    },
+    "surface": {
+      "setup_failure": "platform.uname() fell back to spawning ver inside the offline guard",
+      "isolated_copy_with_platform_uname_cached_before_guard": {
+        "differing_symbols": 6,
+        "non_additive_symbols": 0,
+        "role_checks_passed": 6
+      },
+      "first_unmodified_exit": 2,
+      "unchanged_rerun": {
+        "exit": 0,
+        "differing_symbols": 6,
+        "non_additive_symbols": 0,
+        "role_checks_passed": 6
+      }
+    },
+    "scanner_regressions": {
+      "test_legacy_api.py": 2,
+      "test_decorators.py": 3,
+      "surface_cases.py": 8
+    }
+  },
+  "linux": {
+    "platform": "Ubuntu 24.04 x86_64, WSL2",
+    "python": "3.10.22",
+    "unified_runs": [
+      {
+        "command": "python -I -B tests/run.py",
+        "exit": 0,
+        "passed": 250,
+        "failed": [],
+        "skipped": {
+          "tests.unified.test_build.LauncherTests.test_live_update_of_mapped_launcher_and_extension": "Windows in-use executable replacement",
+          "tests.unified.test_deploy.DeploymentTests.test_uv_and_pip_resolve_one_project": "stdlib TOML reader requires Python 3.11+"
+        }
+      }
+    ],
+    "catalog": {
+      "native_extension_sha256": "278acb7825ee8310cb874febf95e4500d945ee71f77376bd345d59b0ce507386",
+      "imports_by_dialect": {
+        "pyro": 156,
+        "modify": 155
+      },
+      "bound_declarations_by_dialect": {
+        "pyro": 186,
+        "modify": 335
+      },
+      "actual_legacy_callback_rpc_order": [
+        "pyro",
+        "pyro",
+        "modify",
+        "modify"
+      ],
+      "gaps": 0
+    },
+    "surface": {
+      "checked_in_windows_reference": {
+        "exit": 1,
+        "differing_symbols": 12,
+        "non_additive_symbols": 2,
+        "role_checks_passed": 6
+      },
+      "remeasured_v1514_linux_references": {
+        "exit": 0,
+        "differing_symbols": 6,
+        "non_additive_symbols": 0,
+        "role_checks_passed": 6
+      }
+    },
+    "scanner_regressions": {
+      "test_legacy_api.py": 2,
+      "test_decorators.py": 3,
+      "surface_cases.py": 8
+    }
+  }
+}

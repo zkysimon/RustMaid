@@ -1,0 +1,322 @@
+{
+  "milestone": "patch",
+  "baseline": "patchable.json",
+  "baseline_product_sha256": "c4c736073af984845c583c836019d90de9f66a8b1673d7b8685ee3498b43581f",
+  "product_sha256": "b9cba63a614c594d626c182d4879260f6f938fc5a12591b148b7b886ee760083",
+  "verified_source_paths": 264,
+  "first_party_runtime_python": {
+    "files": 3,
+    "nonblank_noncomment_lines": 300
+  },
+  "decorator": {
+    "paths": [
+      "pyromod.utils.patch",
+      "pyromod.utils.utils.patch"
+    ],
+    "signature": "(obj)",
+    "returned_decorator_signature": "(container)",
+    "applies_only_own_marked_members": true,
+    "returns_original_container": true
+  },
+  "comparison": {
+    "probe_sha256": "98319b93a03cbf45458829ec066503e83ac82787c1d5691d7920f0fbd2c1f217",
+    "merged_observation": {
+      "signature": "(obj)",
+      "name": "patch",
+      "module": "pyromod.utils.utils",
+      "isfunction": true,
+      "iscoroutinefunction": false,
+      "function_member": true,
+      "arguments": {
+        "positional": {
+          "returned_container": true,
+          "call": 7
+        },
+        "obj_keyword": {
+          "returned_container": true,
+          "call": 7
+        },
+        "container_keyword": {
+          "returned_container": true,
+          "call": 7
+        }
+      },
+      "target_keyword_error": "TypeError",
+      "installation": {
+        "returned_container": true,
+        "installed_identity": true,
+        "saved_original_identity": true,
+        "chained_call": "patch:base:v",
+        "old_call": "base:v",
+        "new_call": "fresh:v",
+        "new_old_is_none": true,
+        "static_calls": [
+          7,
+          7
+        ],
+        "untouched_call": "kept",
+        "old_untouched_exists": false,
+        "data_exists": false,
+        "inherited_exists": false
+      },
+      "reinstallation": {
+        "new_object_same_origin": true,
+        "initial": {
+          "returned_container": true,
+          "installed_identity": true,
+          "saved_identity": "original",
+          "call": "first:v",
+          "saved_call": "original:v"
+        },
+        "same_object": {
+          "returned_container": true,
+          "installed_identity": true,
+          "saved_identity": "original",
+          "call": "first:v",
+          "saved_call": "original:v"
+        },
+        "same_origin": {
+          "returned_container": true,
+          "installed_identity": true,
+          "saved_identity": "original",
+          "call": "reload:v",
+          "saved_call": "original:v"
+        },
+        "different_module": {
+          "returned_container": true,
+          "installed_identity": true,
+          "saved_identity": "reload",
+          "call": "other:v",
+          "saved_call": "reload:v"
+        }
+      },
+      "attribute_errors": {
+        "read_marker": {
+          "type": "RuntimeError",
+          "same_exception": true
+        },
+        "read_previous": {
+          "type": "RuntimeError",
+          "same_exception": true
+        },
+        "write_old": {
+          "type": "RuntimeError",
+          "same_exception": true
+        }
+      }
+    },
+    "standalone_reinstallation": {
+      "new_object_same_origin": true,
+      "initial": {
+        "returned_container": true,
+        "installed_identity": true,
+        "saved_identity": "original",
+        "call": "first:v",
+        "saved_call": "original:v"
+      },
+      "same_object": {
+        "returned_container": true,
+        "installed_identity": true,
+        "saved_identity": "first",
+        "call": "first:v",
+        "saved_call": "first:v"
+      },
+      "same_origin": {
+        "returned_container": true,
+        "installed_identity": true,
+        "saved_identity": "first",
+        "call": "reload:v",
+        "saved_call": "first:v"
+      },
+      "different_module": {
+        "returned_container": true,
+        "installed_identity": true,
+        "saved_identity": "reload",
+        "call": "other:v",
+        "saved_call": "reload:v"
+      }
+    },
+    "baseline": "merged",
+    "references": {
+      "merged": {
+        "commit": "12727dc2ca29df4e5285cf7760dfc30bf6e02c86",
+        "blobs": {
+          "pyromod/utils/utils.py": {
+            "oid": "1528de5b8ea7f3acf4d43e118e06f13089cd90c7",
+            "sha256": "85120a0bce734f98f64d2a1d6a7d497e7bdc6832f1bef503ecee686001046800",
+            "bytes": 1889
+          },
+          "pyromod/utils/__init__.py": {
+            "oid": "1714da78322733853f95a2ea6157d72a98cca656",
+            "sha256": "58ec11bf3d4324077dd5865186f94608a8989a28e35eea3e7b32dc2f4bcc3397",
+            "bytes": 813
+          },
+          "pagermaid_compat/modify_pyromod/utils/utils.py": {
+            "oid": "1767096a9e543bcb74a5841580fd18475d6fefc2",
+            "sha256": "77b5adfcc49de68aa8baad44c197b715d9544e4ccd99d795e552f684642a06bd",
+            "bytes": 83
+          },
+          "pagermaid_compat/modify_pyromod/utils/__init__.py": {
+            "oid": "d789e73899221bc9e921402abc92da09d9104cd2",
+            "sha256": "04c88045fb65a0ded748a8ae089b23a66b30dc583627fbd8b1e2c5d63edd9d19",
+            "bytes": 77
+          },
+          "pagermaid_compat/imports.py": {
+            "oid": "bb8d3856306b4b34909cdb95f71ef5ef36e41f9d",
+            "sha256": "be318afc6609e7e785cf6452ea939678f672ad6df99b677c7e24eadbcb858ef4",
+            "bytes": 15857
+          }
+        }
+      },
+      "pyro": {
+        "commit": "35fff9bd735c0bc07f524133e19029cea6821058",
+        "blobs": {
+          "pyromod/utils/utils.py": {
+            "oid": "220226075c56874ea590030ca0614e0e8e45ac50",
+            "sha256": "f20a2c3b9e8251b5173ef5f49a1305575c83358854ff1277087d9b880c5a3232",
+            "bytes": 1179
+          },
+          "pyromod/utils/__init__.py": {
+            "oid": "1714da78322733853f95a2ea6157d72a98cca656",
+            "sha256": "58ec11bf3d4324077dd5865186f94608a8989a28e35eea3e7b32dc2f4bcc3397",
+            "bytes": 813
+          }
+        }
+      },
+      "modify": {
+        "commit": "96b7e623bb036e7f193debd30c85d6c8b2a8aaf0",
+        "blobs": {
+          "pyromod/utils/utils.py": {
+            "oid": "220226075c56874ea590030ca0614e0e8e45ac50",
+            "sha256": "f20a2c3b9e8251b5173ef5f49a1305575c83358854ff1277087d9b880c5a3232",
+            "bytes": 1179
+          },
+          "pyromod/utils/__init__.py": {
+            "oid": "3d27f89b4287d8649b6d8b989d2de79b87217fbc",
+            "sha256": "75cbf57fab1c35fd69e7e05b4f933d9456495b9c2595614277b5ef9046e76798",
+            "bytes": 70
+          }
+        }
+      }
+    }
+  },
+  "platforms": {
+    "linux-x86_64": {
+      "environment": {
+        "python": "3.10.22",
+        "pyrogram": "2.0.155.dev10",
+        "telethon": "1.45.0"
+      },
+      "raw_directory": "build/verification-patch/linux/final",
+      "programs_sha256": {
+        "pagermaid": "de05e3a5e7ca0b0f1f3ac34f8e83f9d2822560c59b476b2b5d5deb527eef9d34",
+        "pagermaid-legacy-host": "52e8979f2442a588ab8bfa2ac040ab24d2a5a470cd8d762c28b54729c2601cc3",
+        "pagermaid-compat-audit": "df37391ed95a02ccb083eebb9fb43defb3be4a4302ba9297f265654708c144be"
+      },
+      "surface": {
+        "exit": 1,
+        "worker_exit": 0,
+        "rows_compared": 3018,
+        "signature_rows_changed_to_matched": 4,
+        "other_rows_changed": 0,
+        "before": {
+          "total": 952,
+          "resolved": 708,
+          "matched": 676,
+          "changed": 32,
+          "missing": 244
+        },
+        "after": {
+          "total": 952,
+          "resolved": 708,
+          "matched": 680,
+          "changed": 28,
+          "missing": 244
+        },
+        "report_sha256": "b088ec3c11d40f76f5300c121b9e62590eefea76343c6ea8156af835fff2203e",
+        "previous_sha256": "9b7623e9ac72e914125f622b7e8a37c55d0e007fca557800f8cbef45ba763f75"
+      },
+      "declarations": {
+        "exit": 0,
+        "bound": {
+          "modify": 335,
+          "pyro": 186
+        },
+        "total": 521,
+        "report_sha256": "940175a881bf1f28b2a0098350c0497af022919ff2a662e9e0504d29f00a7a6a"
+      },
+      "regression": {
+        "test": "tests::patch_accepts_obj_and_retains_original_methods",
+        "passed": true,
+        "semantic_log_sha256": "117d9002d6072d7a76d2eed9eca736013c9846c44142703951ec9bd745685b42",
+        "probe_sha256": "98319b93a03cbf45458829ec066503e83ac82787c1d5691d7920f0fbd2c1f217",
+        "matched_merged_on_identical_inputs": true,
+        "previous_comparison_sha256": "e9fe96eb4e32ce2f25c156913375ee6bf853387fa145738dbfcc3cf0f7598e73",
+        "comparison_sha256": "65d6ae6e3a9518ed1f4153a22e39b2d774dec56a8560960bc50ff431aca79b70",
+        "comparison_report": "build/verification-patch/linux/final/reference.json"
+      },
+      "workspace": {
+        "passed": 230,
+        "failed": 0,
+        "ignored": 0,
+        "log_sha256": "54e8d66129e03b8a1e998ade1770762357ead714b1870e61ac4d287a48c6d6e5"
+      },
+      "previous_facade_rejected_obj_in_both_dialects_sha256": "47bc8981763f7151cd4a1d81039588c2bf6bfe468a65c247e12bdee3e50ba055"
+    },
+    "windows-x86_64-msvc": {
+      "environment": {
+        "python": "3.13.15",
+        "pyrogram": "2.0.155.dev10",
+        "telethon": "1.45.0"
+      },
+      "raw_directory": "build/verification-patch/windows/final",
+      "programs_sha256": {
+        "pagermaid.exe": "873eccdc0b3dbc784a291996e7d9b90cdf653a7ba4d3a6642e554482ddca9e81",
+        "pagermaid-legacy-host.exe": "c8e69540a8089a2c35b1f88fb3ce75817d031f74c08af1b66b7935a71bebb5b3",
+        "pagermaid-compat-audit.exe": "fb5b363486c5587bcde8e8f327cde8b36460b1bec6190235d5c6da8692d3b282"
+      },
+      "surface": {
+        "exit": 1,
+        "worker_exit": 0,
+        "rows_compared": 3018,
+        "signature_rows_changed_to_matched": 4,
+        "other_rows_changed": 0,
+        "before": {
+          "total": 952,
+          "resolved": 708,
+          "matched": 668,
+          "changed": 40,
+          "missing": 244
+        },
+        "after": {
+          "total": 952,
+          "resolved": 708,
+          "matched": 672,
+          "changed": 36,
+          "missing": 244
+        },
+        "report_sha256": "398ec2b8831adfb4b036919df1464a10e541eede77e9f44040458a9d5657116f",
+        "previous_sha256": "17f4debfc4ab38b579ad52cd2bb7dc62af6f93cdd7f73ed56f6c1de422c1f713"
+      },
+      "declarations": {
+        "exit": 0,
+        "bound": {
+          "modify": 335,
+          "pyro": 186
+        },
+        "total": 521,
+        "report_sha256": "717d3b331a09c8fe867a4571ab78479b30119f4877c66f5a37bf4e052b3c4e9d"
+      },
+      "regression": {
+        "test": "tests::patch_accepts_obj_and_retains_original_methods",
+        "passed": true,
+        "semantic_log_sha256": "2ac92b025e9d4c5e7e6c5026484c4e74d5e5a9d86b536c1dbf2de492124c7507",
+        "probe_sha256": "98319b93a03cbf45458829ec066503e83ac82787c1d5691d7920f0fbd2c1f217",
+        "matched_merged_on_identical_inputs": true,
+        "previous_comparison_sha256": "ebea5910c8334e1dc44d939275f280f9381132933a11bdb17e9d49af9825685c",
+        "comparison_sha256": "4de758625d36ce8155bfa95b9dc1a0b5af45731cc4b348f448db8134a0e861e6",
+        "comparison_report": "build/verification-patch/windows/reference.json"
+      }
+    }
+  }
+}

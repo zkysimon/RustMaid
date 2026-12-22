@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Telegram account · RustMaid</title>
+  <link rel="stylesheet" href="/pagermaid/assets/console.css">
+  <script type="module" src="/pagermaid/assets/account.js"></script>
+</head>
+<body class="single">
+  <main class="card">
+    <a class="brand" href="/admin">RustMaid</a>
+    <h1>Telegram account</h1>
+    <button type="button" id="qr">Show login QR code</button>
+    <button type="button" id="passkey">Use a passkey</button>
+    <img id="qr-image" width="224" height="224" alt="Scan with your Telegram app" hidden>
+    <form id="phone">
+      <label>Phone number <input name="phone" type="tel" placeholder="+1 555 012 3456" autocomplete="tel" required></label>
+      <button type="submit">Send login code</button>
+    </form>
+    <form id="code" hidden>
+      <label>Telegram login code <input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>
+      <button type="submit">Verify code</button>
+    </form>
+    <form id="password" hidden>
+      <label>Telegram two-step verification password <input name="password" type="password" autocomplete="current-password" required></label>
+      <p id="hint"></p>
+      <button type="submit">Verify password</button>
+    </form>
+    <p role="status" id="notice"></p>
+    <a href="/admin">Back to console</a>
+  </main>
+</body>
+</html>

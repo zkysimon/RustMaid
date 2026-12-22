@@ -1,0 +1,26 @@
+[package]
+name = "pagermaid-services"
+description = "Persistent settings, permissions, storage, timers and built-in commands for PagerMaid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pagermaid-sqlite = { path = "../sqlite" }
+anyhow.workspace = true
+fs2 = "0.4"
+jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
+pagermaid-model.workspace = true
+pagermaid-router = { path = "../router" }
+# Share grammers-session's SQLite C library. Linking two embedded sqlite3
+# implementations into the account process gives them conflicting symbols.
+rusqlite = { package = "libsql-rusqlite", version = "=0.10.0" }
+regex = "1"
+serde.workspace = true
+serde-pickle = "1.2"
+serde_json.workspace = true
+serde_yaml_ng = "0.10"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+tempfile.workspace = true
+thiserror.workspace = true

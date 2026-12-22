@@ -1,0 +1,151 @@
+{
+  "product": "RustMaid",
+  "main_cargo_package": "rustmaid",
+  "measurement": "post-rename debug builds",
+  "frozen_reference": "call-shapes.json",
+  "frozen_product_sha256": "d2748fd9e9015fec870d30f86fa0b06312156357b20f971d5297e35aced81702",
+  "product_sha256": "a178a6e9ea5a3950bec91c7d0679619c7d99d1aaa840b8304b9e6b45c3919bfa",
+  "product_files": 351,
+  "support_files_unchanged": 7,
+  "changed_product_files": {
+    "Cargo.lock": "36c5a61f4f7172abbbbbedd03e774e74e7030c60a5cbcb7290b82f078ee7d3f0",
+    "crates/app/Cargo.toml": "565e675c550a5e7d51a63ab500d2d038be1f20d9e94d7f03430d4843289bb94c",
+    "crates/app/src/admin_http.rs": "7dcd1f91a8283be6352e3a0f8f3ecc0a60c73561d8ac76bdfb188ac097688ce0",
+    "crates/app/src/application/apt.rs": "25f112be9b271e9901344c28ce5aff8f29fc5c99e18a711c4b0434e0e9a557ea",
+    "crates/app/src/application/backup.rs": "408da29020b105201e0ea2544d1799c6357f76c590fa1a78fd65e19ce98b264e",
+    "crates/app/src/application/system.rs": "4ae954aa665128eaf124627a6ab6d8dd1b9f217d074978904db9aed73fe5557b",
+    "crates/app/src/application/system/tests.rs": "6dcb24069d1029dac5660de1294a0b75f858cdf06fb0aac3c95083529ec198be",
+    "crates/app/src/cli.rs": "e84f3e844bf7a569f1e389c28cb59cc5a06221f0cb8dfa8af0f9507eeb3f48de",
+    "crates/app/src/instance.rs": "e2c341a937726dbc4d2dd859f38d5fffb10ac003866beb4863377018536e62ad",
+    "crates/app/src/live.rs": "08b901c24f12e9671f32e5b0563767e1d5ec97b6f2cc4b0bc63d99720df9a81f",
+    "crates/app/tests/entrypoint.rs": "c41a4ccfd64886f4c7ec7046d1b5b2160652ce1feb083c077135d458327fbd60",
+    "crates/app/tests/frozen_worker.rs": "e9a165b0dee8a4e685bb2733c5829db1e51a6070efcb201de3e45b6b9616328a",
+    "crates/app/tests/legacy_dispatcher.rs": "5fe59bc6a3857a2b4d91bd0a52f5ca1808e6fd84dfe668dac41a1c809dbf0a70",
+    "crates/app/tests/legacy_load_all.rs": "90a4ea51f63b18da42d213ee9680b6b2278fb41a651f9b1e785b8a8882bc3902",
+    "crates/app/tests/legacy_session_convert.rs": "9aecb528fe7016a9cd4f4782f2eea0fdeebaa61db9271fe17292353e33a58524",
+    "crates/app/tests/legacy_web_login.rs": "b59f1d08fbc254f2e31e3ff832a94ac5cd87619d4b828cc736fa5ed092208940",
+    "crates/app/tests/mixed_observers.rs": "c0b8d6c7a916b9b82282d4135f8bd4bbfe31556ed1fffc092898ce5e8aa1f7c7",
+    "crates/app/tests/owner_backup.rs": "0d73b05103b228ec4029888f67c5308aec123931b7e0b19529019a4f3aa5c1ba",
+    "crates/app/tests/plugin_settings.rs": "91461b7653129f3eb139125f1c0dc301068bd8bc7220684ae3bd3ef452ab8c85",
+    "crates/app/tests/soak.rs": "c0fcd2110993411440b45007fee1134c859dfc0b59a57329e8957ab132d8592d",
+    "crates/backup/src/legacy.rs": "3d0296aac2b2eaf5fef8951bb2bff2c23bfd37d114aba6440400744c9081bfef",
+    "crates/backup/src/lib.rs": "63c8d669ab5140a977e75ce522b094f51033340659904ae0f432feb6f73b0201",
+    "crates/catalog/src/lib.rs": "dfad861f0247ed9cbe8deb86712854e0f387dff74f07475310e904941265f674",
+    "crates/legacy-host/README.md": "382a3c20c796c3677844473727ce911f1c0e4f6e79586f7a2537a98c07418ef5",
+    "crates/legacy-services/src/commands/tests/replay.rs": "c0f9b07f22ce2439b2a5d5e7965322fd33871786f297162125dc2c4de2a673fb",
+    "crates/router/src/lib.rs": "a7acecf6c45738b60c3ef181037531db38f85b7a8653870cb0c6b55f115df1ca",
+    "crates/services/README.md": "515c50ec2e300cba32181fc50ffef1abe03a368c711ceef3ee6436b9b6b8435b",
+    "crates/services/src/commands.rs": "e1ab8e03aa5371b7ec2076bbe833511a28ca671b936cd9223b78f4c4d595d352",
+    "crates/services/src/i18n.rs": "50a549fd4a213a4a5078a27cc3a7d52d30b9418d7bd372b064b0d1dbd9ecfa4a",
+    "crates/services/src/legacy.rs": "87a991bcf5e48188d7734d5debcff30507ab59035b2b89469dc847bc3f19f391",
+    "crates/services/src/lib.rs": "debdbc3f9642e3fdd2c49ef450c6a4c23b5b4ba8336d949bda887f3432431546",
+    "crates/services/src/restart.rs": "930a92d07cee58af4d9c2ce8e6606bdd7b723a58f861bbbb6110da12939782fc",
+    "crates/services/tests/localization.rs": "644408a498874dc82df5b105257444fb854cacb81539c3d53681644d881b1542",
+    "crates/services/tests/services.rs": "5dbdef6ed2f77abb9eade41f3d86bab2c73d4783792a7419b37d92fe802148a1",
+    "crates/telegram/src/account.rs": "8f3e0a57c269463aedec14002442940360ebe8b3f92dde21a5cf0450e5fef8ac",
+    "crates/user-commands/src/system_log.rs": "5ac34bd56800ec75dedd47126289af85e2dd355af89f1a961449c80fef37177a",
+    "crates/user-commands/tests/offline/plugin_document.rs": "a85bb065c8a69069157727f21a3fc84d4c803b4d564d41edef9b3ff65ad63738",
+    "crates/wasm/README.md": "c4fe428e69af68436580d53fd8ef86294cb01309b019cef657c6f157aa1f3b52",
+    "crates/web/Cargo.toml": "7a2ff5db51d56b5f59ff5d03a7427b2cdd2532c2769b4a02cb9d66d48fdd88fb",
+    "crates/web/assets/account.html": "57464df353e2b87ed8e9b8092540291fa3c0bb27ad09bf4875a1cf1b0f1a9860",
+    "crates/web/assets/admin.html": "026ff5054228ff8c714ca164575de64560bc40bcc7c5506837ba8f83e2d3bde3",
+    "crates/web/assets/admin.js": "304eba3705f985f4b941e35c56e3cfa90319981786536edb3503dd0bc7be91e3",
+    "crates/web/assets/login.html": "aa83a2366dda3fedc603b1f1cd0209dab1825bcd08dba151c874821bb6b8faf0",
+    "crates/web/src/lib.rs": "c2b9b746c93262118a5a7cc59311664abd74fec382c641510c48b2ce996922bf",
+    "crates/web/tests/http.rs": "08a35e054e48de41386120f3d9e92958e4ac6b4eb3cff7c8d6bd93e355efc143",
+    "examples/ping/README.md": "8132c4b12c98a557d43e19cfc6e4a7b9353dcc8041fe9dc32d6c272ccd31e43e",
+    "languages/built-in/en.yml": "e97f8adc47f0443fad16348f17597cd3338a447f56cdb4b34ee5794bfa772a96",
+    "languages/built-in/ja.yml": "b2cde30ed3ca66ed4216f76660d5d60a1a9089fc09fb4569d17b832a38c700a3",
+    "languages/built-in/zh-cn.yml": "dbcb9bfacb8acb96ccdf3c1307c89ab5e569679d2b1f9bd8f725d7775e039308",
+    "languages/built-in/zh-tw.yml": "fc6226ad6e376c7140f3fb1765a3f053fee35b878f29384a4657ccb5b3bc80b3"
+  },
+  "platforms": {
+    "linux-x86_64": {
+      "version": "rustmaid 2.0.0-alpha.1",
+      "programs_sha256": {
+        "rustmaid": "00f45afca9344951967958577a12af07a411c42c207b4f0de0476f8ce0652577",
+        "pagermaid-legacy-host": "a4dbaf2d3d21506fa58993f8d262f7bdc344e60a41d03d8ff73481fc5528a53d",
+        "pagermaid-compat-audit": "df37391ed95a02ccb083eebb9fb43defb3be4a4302ba9297f265654708c144be"
+      },
+      "python": "3.10.22",
+      "tests": {
+        "selection": "workspace --include-ignored",
+        "passed": 300,
+        "failed": 0,
+        "ignored": 0,
+        "log_sha256": "981c15556eafdf9f1ebc67652afd38cb55061c755f10f007b013a9b87b3d4e4d"
+      },
+      "mixed_ordered_actions": 5,
+      "surface_rows_checked": 3018,
+      "surface_rows_different_from_freeze": 0,
+      "surface_exit": 1,
+      "archived_bindings_equal": {
+        "pyro": 186,
+        "modify": 335
+      },
+      "declarations_exit": 0,
+      "reports_sha256": {
+        "surface.json": "2b6e25437b8778f43088e013e6c079867c5d1d6b57d2f80dec9af7e34744e842",
+        "declarations.json": "5aee8604c61a9c03b45b0fb7a45ccbd74cf267ee1a2d7951e68503f0791f44f0"
+      },
+      "upgrade": {
+        "original_app_sha256": "e52661f4a5db6af54e8511bfac46609c88059fd478872aa81ff5fe61e853a144",
+        "renamed_app_sha256": "00f45afca9344951967958577a12af07a411c42c207b4f0de0476f8ce0652577",
+        "existing_config_preserved": true,
+        "old_instance_lock_respected": true,
+        "preinstalled_wasm_plugin_registered": true
+      },
+      "preliminary_test_run": {
+        "failed": "cold_start_without_a_worker_recovers_an_old_sqlitedict_receipt",
+        "scope": "intermediate build during rename",
+        "log_sha256": "32930dfa3f9b4e95a664fb7c61ca57dd21a20b89e6d21adeae9b937971de5f36"
+      }
+    },
+    "windows-x86_64-msvc": {
+      "version": "rustmaid 2.0.0-alpha.1",
+      "programs_sha256": {
+        "rustmaid.exe": "73387ec05ae641513afd71220a0c2a64d6be61777c8fde9b8862276b4a590f1a",
+        "pagermaid-legacy-host.exe": "12ecd92526b130e71a83d0aac4b3116081c0a00df3784fa7dc94b7f9270076d9",
+        "pagermaid-compat-audit.exe": "a462871db0404bcb34ab0c4a7c400f8cec9b709a896c4a849d91a2a68db7abbd"
+      },
+      "python": "3.13.15",
+      "tests": {
+        "selection": "rustmaid --test entrypoint",
+        "passed": 4,
+        "failed": 0,
+        "ignored": 0,
+        "log_sha256": "dad8697cd885dacfa06a50ccf7d05b9bc251a27d38387fb3970a2800a6d8ca6f"
+      },
+      "mixed_ordered_actions": 5,
+      "surface_rows_checked": 3018,
+      "surface_rows_different_from_freeze": 0,
+      "surface_exit": 1,
+      "archived_bindings_equal": {
+        "pyro": 186,
+        "modify": 335
+      },
+      "declarations_exit": 0,
+      "reports_sha256": {
+        "surface.json": "6237639eb23cc3ee5960968777079ed7139385b6b119bb08d05f1a9db18968d8",
+        "declarations.json": "4bd9226a47e2e0d645b42b0ace6bedf817667e32e8b9d880c372e0b002421310"
+      },
+      "upgrade": {
+        "original_app_sha256": "b346fefa866b9578111021dd51b91748c2e25e29ca8d9e216583a46bdd3365b0",
+        "renamed_app_sha256": "73387ec05ae641513afd71220a0c2a64d6be61777c8fde9b8862276b4a590f1a",
+        "existing_config_preserved": true,
+        "old_instance_lock_respected": true,
+        "preinstalled_wasm_plugin_registered": true
+      },
+      "first_mixed_replay": {
+        "result": "worker startup timeout",
+        "subsequent_run": "passed with the same startup timeout",
+        "log_sha256": "b970062dd4e6ee8271838965abe892bb7713f6b73f5a6435a8ea4afe16f3e5ac"
+      },
+      "additional_test": {
+        "name": "cold_start_without_a_worker_recovers_an_old_sqlitedict_receipt",
+        "passed": 1,
+        "log_sha256": "eb652b3ba94a9a200298d4612454d3bff2c4f9c373dbfe39ef3b1e9d8a26a8dd"
+      }
+    }
+  }
+}

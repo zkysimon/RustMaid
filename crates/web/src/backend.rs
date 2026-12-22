@@ -1,0 +1,117 @@
+//! Application-owned data and operations consumed by the management console.
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub type WebResult<T> = Result<T, ManagementError>;
+
+/// Errors safe to return over HTTP. Do not pass raw SDK or storage errors to clients.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagementError {
+    /// The operation failed validation or the requested item does not exist.
+    Rejected(&'static str),
+    LocalPluginNotFound,
+    /// The corresponding runtime service is temporarily unavailable.
+    Unavailable,
+    /// This build or account adapter does not implement the operation.
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Alias {
+    pub command: String,
+    pub alias: String,
+}
+
+/// Return the value indicated for each query. The HTTP layer supplies the legacy
+/// envelopes, row ordering and totals. Only return data intended for administrators.
+pub enum Query {
+    /// Legacy status object, including version and run_time.
+    Status,
+    /// Runtime health object, including account and plugin health.
+    Health,
+    /// Arrays of plugin objects, each carrying at least name and status.
+    LocalPlugins,
+    RemotePlugins,
+    /// Array of help objects with a command field.
+    Commands,
+    /// Array of {command, alias} objects.
+    Aliases,
+    /// The resulting message as a JSON string.
+    TestAlias {
+        message: String,
+    },
+    /// Array of {id, title, status, ...} objects.
+    Groups,
+    /// A text snapshot from the application's sanitized log source.
+    Log {
+        lines: i64,
+    },
+}
+
+pub enum Change {
+    SetLocalPlugin { plugin: String, enabled: bool },
+    RemoveLocalPlugin { plugin: String },
+    SetRemotePlugin { plugin: String, installed: bool },
+    ReplaceAliases(Vec<Alias>),
+    SetGroupIgnored { id: i64, ignored: bool },
+    ClearIgnoredGroups,
+    Reload,
+    Update,
+    Restart,
+}
+
+/// No Debug implementation on account request/response types: they may contain
+/// a one-time code, a Telegram login token, an assertion or a 2FA password.
+pub enum LoginStep {
+    Qr,
+    PasskeyOptions,
+    Passkey(PasskeyCredential),
+    Phone(String),
+    Code(String),
+    Password(String),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyCredential {
+    pub id: String,
+    pub raw_id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub response: PasskeyResponse,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyResponse {
+    pub authenticator_data: String,
+    #[serde(rename = "clientDataJSON")]
+    pub client_data_json: String,
+    pub signature: String,
+    pub user_handle: Option<String>,
+}
+
+pub enum LoginState {
+    Authorized,
+    AlreadyAuthorized,
+    /// URL returned by the Telegram account adapter.
+    Qr(String),
+    /// WebAuthn publicKey request options returned by Telegram.
+    PasskeyOptions(Value),
+    PasswordRequired {
+        hint: String,
+    },
+    CodeSent,
+    Expired,
+}
+
+/// Implement on the app or an adapter around its channels. Login steps must use
+/// and serialize access to the same account and pending challenges as the runner.
+#[async_trait]
+pub trait Management: Send + Sync + 'static {
+    async fn query(&self, query: Query) -> WebResult<Value>;
+    async fn apply(&self, change: Change) -> WebResult<()>;
+    async fn login(&self, step: LoginStep) -> WebResult<LoginState>;
+}

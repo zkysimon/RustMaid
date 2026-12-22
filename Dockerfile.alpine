@@ -1,35 +1,60 @@
-FROM astral/uv:0.11 AS uv
-FROM python:3.12-alpine3.22 AS base
+# syntax=docker/dockerfile:1
+ARG RUST_VERSION=1.100.1
+FROM rust:${RUST_VERSION}-alpine3.23 AS builder
+RUN apk add --no-cache bash build-base cmake coreutils findutils git jq linux-headers tar
+WORKDIR /src
+COPY Cargo.toml Cargo.lock config.gen.yml INSTALL.md LICENSE NOTICE.md ./
+COPY LICENSES/ LICENSES/
+COPY crates/ crates/
+COPY compat/python/ compat/python/
+COPY examples/ping/ examples/ping/
+COPY languages/built-in/ languages/built-in/
+COPY utils/ utils/
 
-ENV PAGERMAID_DIR=/pagermaid \
-    VIRTUAL_ENV=/opt/pagermaid-venv \
-    PYTHONUNBUFFERED=1 \
-    SHELL=/bin/bash \
-    TZ=Asia/Shanghai
-ENV PATH="/opt/pagermaid-venv/bin:${PATH}"
-COPY --from=uv /uv /usr/local/bin/uv
+FROM builder AS build-core
+RUN rustup target add wasm32-unknown-unknown \
+    && bash utils/package.sh core /tmp/core.tar.gz \
+    && mkdir /release && tar -xzf /tmp/core.tar.gz -C /release
 
-FROM base AS dependencies
-RUN apk add --no-cache build-base cargo git linux-headers libffi-dev openssl-dev \
-        jpeg-dev zlib-dev openjpeg-dev tiff-dev freetype-dev lcms2-dev libwebp-dev \
-    && python -m venv "$VIRTUAL_ENV"
-WORKDIR /tmp/dependencies
-COPY pyproject.toml uv.lock ./
-RUN UV_PROJECT_ENVIRONMENT="$VIRTUAL_ENV" uv sync --locked --inexact --no-cache
+FROM builder AS build-legacy
+COPY pagermaid/assets/gm_policy.csv pagermaid/assets/gm_model.conf pagermaid/assets/
+COPY pagermaid/_legacy_emoji.txt pagermaid/_legacy_emoji.txt
+COPY pagermaid/web/html/*.html pagermaid/web/html/
+RUN apk add --no-cache python3-dev py3-pip tzdata && python3 -m venv /tmp/build-env
+# The embedding worker dynamically links the distribution's libpython.
+RUN RUSTFLAGS='-C target-feature=-crt-static' PYO3_PYTHON=/tmp/build-env/bin/python \
+    bash utils/package.sh legacy /tmp/legacy.tar.gz \
+    && mkdir /release && tar -xzf /tmp/legacy.tar.gz -C /release
 
-WORKDIR /tmp/pagermaid-source
-COPY . .
-RUN python build.py --output /opt/pagermaid-release
-
-FROM base
-RUN apk add --no-cache bash ca-certificates curl fastfetch ffmpeg figlet fortune g++ git \
-        imagemagick iputils libmagic libzbar openssl redis sudo tesseract-ocr \
-        tesseract-ocr-data-chi_sim tesseract-ocr-data-eng tini tzdata wget \
-    && ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+FROM alpine:3.23 AS core
+RUN apk add --no-cache ca-certificates libgcc \
     && addgroup -g 10001 -S pagermaid \
-    && adduser -D -u 10001 -G pagermaid -h /pagermaid -s /bin/bash pagermaid \
-    && mkdir -p /pagermaid/workdir && chown pagermaid:pagermaid /pagermaid/workdir
-COPY --from=dependencies --chown=pagermaid:pagermaid /opt/pagermaid-venv /opt/pagermaid-venv
+    && adduser -D -u 10001 -G pagermaid -h /pagermaid pagermaid \
+    && mkdir /pagermaid/workdir && chown pagermaid:pagermaid /pagermaid/workdir \
+    && ln -s /opt/rustmaid /opt/pagermaid
+COPY --from=build-core /release/ /opt/rustmaid/
+COPY utils/docker-config.sh /usr/local/bin/rustmaid-entrypoint
+ENV PAGERMAID_ROOT=/pagermaid/workdir \
+    PATH="/opt/rustmaid/bin:${PATH}"
 WORKDIR /pagermaid/workdir
-COPY --from=dependencies --chown=pagermaid:pagermaid /opt/pagermaid-release/ ./
-ENTRYPOINT ["tini", "--", "bash", "utils/docker-config.sh"]
+USER 10001:10001
+RUN /opt/rustmaid/bin/rustmaid --version \
+    && test -r /opt/rustmaid/examples/ping/plugin.wasm \
+    && ! command -v python3 && ! command -v python \
+    && test -z "$(find /usr/lib -name 'libpython*.so*' -print -quit)"
+ENTRYPOINT ["/bin/sh", "/usr/local/bin/rustmaid-entrypoint"]
+CMD ["run"]
+
+FROM core AS legacy
+USER root
+RUN apk add --no-cache python3 py3-pip tzdata
+COPY --from=build-legacy /release/ /opt/rustmaid/
+ENV VIRTUAL_ENV=/opt/rustmaid/venv
+RUN python3 -m venv "$VIRTUAL_ENV" \
+    && "$VIRTUAL_ENV/bin/python" -m pip install --no-cache-dir --no-index --only-binary=:all: --require-hashes \
+       --find-links=/opt/rustmaid/legacy/wheels -r /opt/rustmaid/legacy/requirements.txt \
+    && /opt/rustmaid/bin/pagermaid-legacy-host --version
+ENV PATH="/opt/rustmaid/venv/bin:${PATH}"
+USER 10001:10001
+
+FROM core AS runtime

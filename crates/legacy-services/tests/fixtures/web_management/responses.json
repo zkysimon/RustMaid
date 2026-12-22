@@ -1,0 +1,159 @@
+{
+  "revisions": {
+    "pyro": "35fff9bd735c0bc07f524133e19029cea6821058",
+    "modify": "96b7e623bb036e7f193debd30c85d6c8b2a8aaf0"
+  },
+  "responses": {
+    "aliases_save": {
+      "status": 0,
+      "msg": "命令别名保存成功"
+    },
+    "aliases": {
+      "status": 0,
+      "msg": "ok",
+      "data": {
+        "items": [
+          {
+            "command": "one",
+            "alias": "first"
+          }
+        ]
+      }
+    },
+    "preview": {
+      "status": 0,
+      "msg": "测试成功",
+      "data": {
+        "new_msg": "first  two"
+      }
+    },
+    "aliases_invalid": {
+      "status": 1,
+      "msg": "命令别名保存失败"
+    },
+    "ignore": {
+      "status": 0,
+      "msg": "成功忽略 -42"
+    },
+    "groups": {
+      "status": 0,
+      "msg": "ok",
+      "data": {
+        "groups": [
+          {
+            "id": -42,
+            "title": "test",
+            "status": true
+          }
+        ]
+      }
+    },
+    "unignore": {
+      "status": 0,
+      "msg": "成功取消忽略 -42"
+    },
+    "clear": {
+      "status": 0,
+      "msg": "成功清空忽略列表"
+    },
+    "local": {
+      "status": 0,
+      "msg": "ok",
+      "data": {
+        "rows": [
+          {
+            "name": "a",
+            "status": true,
+            "installed": false,
+            "version": null
+          },
+          {
+            "name": "z",
+            "status": false,
+            "installed": true,
+            "version": 2.0
+          }
+        ],
+        "total": 2
+      }
+    },
+    "remote": {
+      "status": 0,
+      "msg": "ok",
+      "data": {
+        "rows": [
+          {
+            "name": "a",
+            "status": true,
+            "installed": true,
+            "version": 1.0,
+            "section": "chat",
+            "maintainer": "tester",
+            "size": "2K",
+            "supported": false,
+            "des": "full",
+            "des_short": "short",
+            "remote_source": "https://fixture.invalid/plugins/"
+          },
+          {
+            "name": "z",
+            "status": false,
+            "installed": false,
+            "version": 2.5,
+            "section": "chat",
+            "maintainer": "tester",
+            "size": "1K",
+            "supported": true,
+            "des": "",
+            "des_short": "",
+            "remote_source": "https://fixture.invalid/plugins/"
+          }
+        ],
+        "total": 2
+      }
+    },
+    "enable": {
+      "status": 0,
+      "msg": "成功开启 z"
+    },
+    "disable": {
+      "status": 0,
+      "msg": "成功关闭 z"
+    },
+    "remove": {
+      "status": 0,
+      "msg": "成功卸载 z"
+    },
+    "toggle_missing": {
+      "status": -100,
+      "msg": "插件 z 不存在"
+    },
+    "remove_missing": {
+      "status": -100,
+      "msg": "插件 z 不存在"
+    },
+    "log_tail": [
+      "second\n",
+      "last"
+    ],
+    "log_default": [
+      "first\n",
+      "second\n",
+      "last"
+    ],
+    "log_invalid": [
+      "first\n",
+      "second\n",
+      "last"
+    ],
+    "log_zero": [
+      "first\n",
+      "second\n",
+      "last"
+    ],
+    "log_skip": [
+      "second\n",
+      "last"
+    ]
+  }
+}

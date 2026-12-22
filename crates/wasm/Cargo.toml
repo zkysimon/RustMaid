@@ -1,0 +1,17 @@
+[package]
+name = "pagermaid-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+anyhow = "1"
+pagermaid-model = { path = "../model" }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+wasmtime = { version = "36.0.25", default-features = false, features = ["component-model", "cranelift", "runtime", "std"] }
+
+[dev-dependencies]
+tempfile = "3"

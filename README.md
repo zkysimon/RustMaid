@@ -1,87 +1,69 @@
-# PagerMaid
+# RustMaid
 
-一个 Telegram 账号运行一个 PagerMaid 实例。把 PagerMaid-Pyro 和 PagerMaid-Modify 的插件放进同一个 `plugins/` 目录，它们共用登录会话、配置、权限、数据库、定时任务和 Web 管理页面。
+RustMaid 在一个 Telegram 账号上运行三类插件。主程序用 Rust 编写，管理连接、事件路由和实例数据。自家插件由 Wasmtime 执行。启用旧版 Python 插件时，主程序启动独立的兼容进程，Pyro 和 Modify 共用其中的 CPython 解释器，分别使用 Pyrogram 和 Telethon 的对象。
 
-C++17 核心按更新类型、命令和优先级索引处理器，同时负责命令参数解析、依赖注入和插件文件发现。Python 运行旧插件和 SDK 回调。Pyrogram 管理 Telegram 连接，Telethon 插件仍可使用自己的事件构造器、原生消息和请求对象，适配层通过同一账号执行请求。
+| 插件 | 放到实例中的文件 | 命令示例 |
+| --- | --- | --- |
+| RustMaid 原生插件 | `plugins/<id>/plugin.toml` 和 `plugin.wasm` | `,pm:ping` |
+| PagerMaid-Pyro | `plugins/<name>.py` | `,pyro:get_status` |
+| PagerMaid-Modify | `plugins/<name>.py` | `-modify:hl https://example.org` |
 
-## 运行
+RustMaid 的源码和后续更新由本仓库发布。源码部署可以从 `main` 拉取更新后重新构建。[GitHub 仓库](https://github.com/zkysimon/RustMaid) · [升级已有实例](INSTALL.md#迁移更新与回退)
 
-需要 CPython 3.10 或更高版本、Git，以及构建本机扩展所用的 C++17 编译器。在项目根目录执行：
+## 启动实例
 
-```sh
-python -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
-python build.py
-cd build/PagerMaid
-./bin/pagermaid
-```
-
-Windows PowerShell 可用 `.\.venv\Scripts\Activate.ps1` 激活环境，进入发布目录后运行 `.\bin\pagermaid.exe`。第一次启动会生成 `data/config.yml` 并退出。填写配置后再启动一次，按原来的方式登录 Telegram。
-
-开发时可在源码目录运行 `python build.py --native-only` 后直接用 `python -m pagermaid` 启动。请用目标平台的解释器构建本机二进制。编译器路径与便携工具链见 [本机构建说明](tools/native_build.md)。
-
-## 使用旧插件
-
-- 将两个版本的旧插件文件直接放在同一个 `plugins/` 下。启用文件使用 `.py`，停用文件沿用 `.py.disabled`。插件自己的第三方依赖装在同一虚拟环境中。
-- 内置命令和没有重名的插件命令都支持当前启用的前缀。两套插件可以同时订阅同一条 Telegram 更新。
-- 程序根据插件来源、导入和回调约定选择 SDK 接口。少数仅在运行时决定调用哪个 SDK 的插件，可在 `data/plugin_dialects.json` 中用文件名（不含扩展名）指定，例如 `{"my_command": "modify"}`。这项设置只影响该插件。
-- 遇到两个插件有同名命令，默认逗号选择 Pyro 插件，减号选择 Modify 插件。自定义前缀时可写明插件类型，例如先把前缀设为句点，再用 `.pyro:命令` 或 `.modify:命令`。在两类插件都有同名 sudo 命令时，用 `/pyro:命令` 或 `/modify:命令` 选择目标。权限仍由对应插件的过滤器和实例策略决定。
-- 迁移现有实例前先停旧进程，保留该账号的完整 `data/`、`plugins/` 和自定义语言文件。合并两份插件目录时，先核对同名文件；两个不同插件不能占用同一路径。需要旧 Redis 插件的实例，再安装 `requirements-legacy-redis.txt`。
-
-一个新插件可以直接使用共享命令接口。例如 `plugins/hello.py`：
-
-```python
-from pagermaid.listener import listener
-
-@listener(command="hello", description="发送问候")
-async def hello(message):
-    await message.edit("你好")
-```
-
-## 修改命令前缀
-
-初始前缀为减号 `-`、英文逗号 `,` 和中文逗号 `，`。例如 `-help`、`,help`、`，help` 均能调用帮助。账号本人可以在聊天中修改整套程序的前缀：
-
-| 输入 | 结果 |
-| --- | --- |
-| `-prefix` | 显示当前前缀 |
-| `-prefix add .` | 在默认前缀上增加句点 |
-| `-prefix set .` | 将前缀改为句点；下一条帮助命令用 `.help` |
-| `.prefix add #` | 同时支持 `.` 和 `#` |
-| `.prefix remove #` | 移除 `#`，继续使用 `.` |
-| `.prefix reset` | 恢复 `-`、`,`、`，` |
-
-每一步都用**当时生效**的前缀。修改即时作用于两种插件的具名命令和子命令，并随实例保存。插件自行编写的文本匹配规则仍以其原始表达式为准。
-
-## 话题群
-
-旧插件在话题里处理命令时，往**同一个群**发送消息，如果没有指定话题，程序会沿用这条命令的话题。Pyrogram 和 Telethon 插件都适用，包括文本、媒体、相册、转发以及从该回调创建的异步任务。每条更新独立保存群和话题 ID，因此两个话题可以同时使用同一个插件。
-
-插件明确选择另一个话题、General 或一条回复目标时，以插件的选择为准。发往其他聊天、私聊及没有命令上下文的后台发送沿用原有行为。
-
-## 长时间运行
-
-控制台和 Web 登录共用一套连接监测。授权完成后，程序探测主连接并检查更新处理器是否仍在推进。慢插件有独立的执行预算，取消一个插件任务不会关闭机器人。压缩备份、恢复和读取长日志等磁盘操作在事件循环之外进行。
-
-如果插件阻塞了整个 Python 事件循环，独立的 C++ 线程可以在心跳超时后重启同一实例。能确认是哪个外部单文件插件导致卡死时，下一次启动会暂时隔离该版本 15 分钟。修复代码后可以立即执行 `reload`；保留原代码时，15 分钟后再执行 `reload`。聊天安静不会触发重启。
-
-- 使用 `,status health` 或 `-status health` 查看连接状态、更新队列和处理器数量。Web 管理接口 `GET /pagermaid/api/health` 提供等待任务和隔离插件详情。
-- `data/watchdog-restarts.jsonl` 保留最近 16 次自动重启的时间和原因。普通日志位于 `data/pagermaid.log.txt`。
-- 旧配置自动采用默认值：事件循环心跳超时 60 秒；被动回调预算 120 秒；主动命令预算 3600 秒。连接探测间隔 60 秒，单次超时 15 秒，连续失败 3 次后尝试恢复。可在 `data/config.yml` 的 `health` 段调整并重启实例。
-
-## 实例管理
-
-两类插件的登录、注销和代理由主程序统一管理。Modify 的客户端视图将实体信息缓存在内存中，两类插件只使用一份账号会话。Web 登录入口共用后台认证，监听非回环地址时需要设置非默认的 `WEB_SECRET_KEY`。旧版统计中的模拟广告点击已移除。
-
-## 验证
-
-在源码根目录运行下面的命令。混合运行测试使用一个临时工作目录和一个事件循环，不连接线上 Telegram。它通过实际注册的回调检查 Pyro 和 Modify 插件的消息、客户端、命令前缀和重载行为。发布目录和源码目录使用相同的程序入口。
+基础程序可以独立于 Python 构建和运行。在源码根目录执行以下命令。Windows 使用 `target\release\rustmaid.exe`。
 
 ```sh
-python tests/run.py
+cargo build --locked --release -p rustmaid
+target/release/rustmaid --root ./instance init
 ```
 
-[验收记录与复测命令](docs/verification.md)包含混合插件、话题并发、前缀持久化、长时间压测和卡死恢复的证据。
+在 `instance/data/config.yml` 填写自己的 `api_id` 和 `api_hash`，或设置 `API_ID` 和 `API_HASH`。随后启动账号。
 
-原始兼容基线是 TeamPGM 的 PagerMaid-Pyro 和 PagerMaid-Modify v1.5.14。许可证与来源见 [NOTICE.md](NOTICE.md)。
+```sh
+target/release/rustmaid --root ./instance run
+```
+
+同一实例目录只允许一个 Rust 主进程持有写锁。离线管理命令在实例停止时执行。运行中的实例通过已授权的 Telegram 命令或 Web 界面管理。下文的 `rustmaid` 指安装后的命令，从源码运行时可换成刚编译的可执行文件路径。升级旧实例前先停止旧进程并备份其数据。[安装与发行说明](INSTALL.md)
+
+## 原生插件
+
+示例 `ping` 收到命令后回复 `pong`。Rust SDK 使用 WIT v1 描述事件、命令、回复、存储和定时器。插件在清单中声明订阅和所需能力，编译后的同一组件可用于不同平台的 RustMaid。[示例源码](examples/ping/src/lib.rs) · [插件清单](examples/ping/plugin.toml) · [WIT 接口](crates/plugin-sdk/wit/plugin.wit)
+
+在源码根目录执行以下三个命令即可构建示例组件。
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --release --target wasm32-unknown-unknown -p pagermaid-example-ping
+cargo run --release -p pagermaid-plugin-sdk --features pack --bin pagermaid-plugin-pack -- target/wasm32-unknown-unknown/release/pagermaid_example_ping.wasm examples/ping/plugin.wasm
+```
+
+含有 `plugin.toml` 和 `plugin.wasm` 的目录就是可安装的插件包。
+
+```sh
+rustmaid --root ./instance plugin install ./examples/ping
+rustmaid --root ./instance plugins
+rustmaid --root ./instance plugin disable pm:ping
+rustmaid --root ./instance plugin enable pm:ping
+```
+
+声明了 `settings` 能力的原生插件可以读取按插件 ID 保存的配置。例如，已安装的 `reminders` 插件可以通过 `rustmaid --root ./instance plugin setting reminders greeting "到时间了"` 设置 `greeting`。省略最后一个值可读取当前设置，追加 `--unset` 可清除它。
+
+## 旧版插件
+
+兼容发行包提供单独的 `pagermaid-legacy-host` 和 Python 依赖。本次 Windows x64 兼容包对应 CPython 3.13，Linux x86_64 兼容包对应 CPython 3.10。项目自有的 Python 运行时代码集中在 `compat/python/`，由可选宿主嵌入。主程序默认在自身可执行文件旁查找它，也可通过 `--legacy-host PATH` 或 `PAGERMAID_LEGACY_HOST` 指定。将插件需要的第三方依赖装进兼容宿主的 Python 环境。旧插件文件可以直接放进 `plugins/`。扩展名 `.py.disabled` 表示停用。需要手动选择方言时使用 `data/plugin_dialects.json`，例如 `{"my_command":"modify"}`。[兼容适配源码](compat/python/) · [最终兼容审计](docs/rust-compatibility.md#最终兼容审计)
+
+启动时可用插件继续提供服务。损坏的组件或不可用的兼容宿主会出现在 `plugins` 清单的 `load_errors` 和健康状态中。热重载先验证新注册，再替换当前注册表。旧插件的被动回调、命令和事件循环心跳分别使用 `health.callback_timeout`、`health.command_timeout` 和 `health.watchdog_timeout`，默认值为 120、3600 和 60 秒。
+
+三个系统共用前缀。默认前缀为 `-`、`,` 和 `，`。例如，账号本人可发送 `,prefix set .`，随后用 `.pm:ping`、`.pyro:命令`、`.modify:命令` 显式选择插件系统。普通事件监听可以同时观察一条更新。
+
+## 离线验证
+
+`replay` 将 JSON 行输入送入应用的插件路由，把产生的操作逐行写到标准输出。可用 `--responses` 指定预期调用和 Telegram 模拟返回值。输入、插件和数据目录均由调用方选择。
+
+```sh
+printf '%s\n' '{"id":1,"chat_id":101,"sender_id":101,"outgoing":true,"kind":"message","text":",prefix"}' | rustmaid --root ./instance replay -
+```
+
+迁移计划记录了原版对照、Python 保留范围和验收条件。混合插件用例记录了源文件指纹、输入以及预期的五次出站操作。[迁移计划](docs/rust-migration.md) · [运行验证](docs/rust-verification.md) · [三插件回放](docs/rust-compatibility.md) · [来源与许可证](NOTICE.md)

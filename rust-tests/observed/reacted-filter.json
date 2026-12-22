@@ -1,0 +1,219 @@
+{
+  "milestone": "reacted_filter",
+  "baseline": "patch.json",
+  "baseline_product_sha256": "b9cba63a614c594d626c182d4879260f6f938fc5a12591b148b7b886ee760083",
+  "product_sha256": "62cc2dd55708abb17506e6681d5584e8f9db5c855f576581e3ac209ba649bdfc",
+  "verified_source_paths": 264,
+  "first_party_runtime_python": {
+    "files": 3,
+    "nonblank_noncomment_lines": 300
+  },
+  "filter": {
+    "module": "pyromod.utils.mod_filters",
+    "callback_signature": "(_, __, m: pagermaid.enums._client.Message)",
+    "bound_signature": "(__, m: pagermaid.enums._client.Message)",
+    "annotation": "pagermaid.enums.Message",
+    "predicate": "m.reactions is not None",
+    "invalid_arguments_raise": "at call",
+    "message_attribute_is_read": "at await"
+  },
+  "reference": {
+    "observe_sha256": "088d3e81d135cf44d8d265ab09457617c6f392a009a19bb590eccdeecc8ae6fe",
+    "sdk_commit": "cdd0860a0db19e9aa14af754a33ed110c5c3f97e",
+    "module_sha256": "ed02fce9a238f1c45948604c3c171106c948ad1de756f108cbc4292750a28bd0",
+    "module_git_blob": "145a81227967399d3a35227332355fd8929ab2f7",
+    "revisions": {
+      "merged": "12727dc2ca29df4e5285cf7760dfc30bf6e02c86",
+      "pyro": "35fff9bd735c0bc07f524133e19029cea6821058",
+      "modify": "96b7e623bb036e7f193debd30c85d6c8b2a8aaf0"
+    },
+    "standalone_modify_import": {
+      "error": "ModuleNotFoundError",
+      "name": "pyromod.utils.mod_filters"
+    }
+  },
+  "platforms": {
+    "linux-x86_64": {
+      "environment": {
+        "python": "3.10.22",
+        "pyrogram": "2.0.155.dev10"
+      },
+      "raw_directory": "build/verification-reacted-filter/linux/final",
+      "programs_sha256": {
+        "pagermaid": "de05e3a5e7ca0b0f1f3ac34f8e83f9d2822560c59b476b2b5d5deb527eef9d34",
+        "pagermaid-legacy-host": "4bcacf4c634f7a9d7d6f5de049a52f8a9ddd358670457973a14aab7d6ec4085f",
+        "pagermaid-compat-audit": "df37391ed95a02ccb083eebb9fb43defb3be4a4302ba9297f265654708c144be"
+      },
+      "surface": {
+        "exit": 1,
+        "worker_exit": 0,
+        "rows_compared": 3018,
+        "other_rows_changed": 0,
+        "new_exact_pyro_rows": [
+          "pyromod.utils.mod_filters:reacted_filter",
+          "pyromod.utils.mod_filters:reacted"
+        ],
+        "previous_sha256": "b088ec3c11d40f76f5300c121b9e62590eefea76343c6ea8156af835fff2203e",
+        "report_sha256": "3542c24022b2c2e31a14902aebf1eb41b121f6b49d144a065f9ded1d947fa585",
+        "before": {
+          "total": 952,
+          "resolved": 708,
+          "matched": 680,
+          "changed": 28,
+          "missing": 244
+        },
+        "after": {
+          "total": 952,
+          "resolved": 708,
+          "matched": 682,
+          "changed": 26,
+          "missing": 244
+        }
+      },
+      "declarations": {
+        "exit": 0,
+        "bound": {
+          "modify": 335,
+          "pyro": 186
+        },
+        "total": 521,
+        "report_sha256": "eb8a4031a9f6ce5e67dc98fd92b4389cfcd7d21ac96fdc161810d8e4d01a43bd"
+      },
+      "regression": {
+        "test": "tests::reacted_filter_accepts_historical_arguments",
+        "passed": true,
+        "semantic_log_sha256": "6928e9402772040b057b8a441fb12cf1df48bebd8e501042f12632c19a97e4f2",
+        "message_inputs": 16,
+        "call_comparisons": 160,
+        "invalid_argument_comparisons": 17,
+        "deferred_read_comparisons": 2,
+        "calls_matched": true,
+        "signature_and_binding_metadata_matched": true,
+        "scope_differences": [
+          "annotation_getmodule.is_scoped_module",
+          "annotation_getmodule.name",
+          "callback_getmodule.is_scoped_module",
+          "callback_getmodule.name",
+          "callback_globals_are_leaf_dict",
+          "callback_globals_name",
+          "leaf_registered_by_name",
+          "message_owner_registered_by_name"
+        ],
+        "observed_scope": {
+          "leaf_registered_by_name": false,
+          "message_owner_registered_by_name": false,
+          "callback_getmodule": {
+            "name": null,
+            "is_scoped_module": false
+          },
+          "annotation_getmodule": {
+            "name": null,
+            "is_scoped_module": false
+          },
+          "callback_globals_are_leaf_dict": false,
+          "callback_globals_name": "_pagermaid_legacy_service_async"
+        },
+        "reference_report": "build/verification-reacted-filter/linux/reference.json",
+        "reference_report_sha256": "558c40e1e8fb8fa723489f1bd3f0578ebdec975cc0334ce7b8c02721b493679a",
+        "outgoing_actions": 0
+      },
+      "workspace": {
+        "passed": 231,
+        "failed": 0,
+        "ignored": 0,
+        "log_sha256": "ca85c9454ce8edcc91adfdba66edb09668783f7d35437ab9de87fc6714721cda"
+      }
+    },
+    "windows-x86_64-msvc": {
+      "environment": {
+        "python": "3.13.15",
+        "pyrogram": "2.0.155.dev10"
+      },
+      "raw_directory": "build/verification-reacted-filter/windows/final",
+      "programs_sha256": {
+        "pagermaid.exe": "c0e2b3439966aba9c3889d60c51f416fcdfd1347ad919054653cbcdb96f2b66b",
+        "pagermaid-legacy-host.exe": "09ce34d93e2cd560c4c6f1178c33eea4bb210d9f33226639fb1f75957c86774a",
+        "pagermaid-compat-audit.exe": "2909ecddd5ffdb6d0a1eca86029cf362500804b36698dbcfcc841b6224615a63"
+      },
+      "surface": {
+        "exit": 1,
+        "worker_exit": 0,
+        "rows_compared": 3018,
+        "other_rows_changed": 0,
+        "new_exact_pyro_rows": [
+          "pyromod.utils.mod_filters:reacted_filter",
+          "pyromod.utils.mod_filters:reacted"
+        ],
+        "previous_sha256": "398ec2b8831adfb4b036919df1464a10e541eede77e9f44040458a9d5657116f",
+        "report_sha256": "a43818a089503f8a9852f2812832c6d293ba5eaeb9207025ceca6ff13bacc317",
+        "before": {
+          "total": 952,
+          "resolved": 708,
+          "matched": 672,
+          "changed": 36,
+          "missing": 244
+        },
+        "after": {
+          "total": 952,
+          "resolved": 708,
+          "matched": 674,
+          "changed": 34,
+          "missing": 244
+        }
+      },
+      "declarations": {
+        "exit": 0,
+        "bound": {
+          "modify": 335,
+          "pyro": 186
+        },
+        "total": 521,
+        "report_sha256": "2a45c8161195b85cabadaad7e7cc344e44f5291929ffaf39b8508f8adf77208a"
+      },
+      "regression": {
+        "test": "tests::reacted_filter_accepts_historical_arguments",
+        "passed": true,
+        "semantic_log_sha256": "2fdc833c421884de05e78a3cca09f46a37c693ec99176e17d6f45c82a4730519",
+        "message_inputs": 16,
+        "call_comparisons": 160,
+        "invalid_argument_comparisons": 17,
+        "deferred_read_comparisons": 2,
+        "calls_matched": true,
+        "signature_and_binding_metadata_matched": true,
+        "scope_differences": [
+          "annotation_getmodule.is_scoped_module",
+          "annotation_getmodule.name",
+          "callback_getmodule.is_scoped_module",
+          "callback_getmodule.name",
+          "callback_globals_are_leaf_dict",
+          "callback_globals_name",
+          "leaf_registered_by_name",
+          "message_owner_registered_by_name"
+        ],
+        "observed_scope": {
+          "leaf_registered_by_name": false,
+          "message_owner_registered_by_name": false,
+          "callback_getmodule": {
+            "name": null,
+            "is_scoped_module": false
+          },
+          "annotation_getmodule": {
+            "name": null,
+            "is_scoped_module": false
+          },
+          "callback_globals_are_leaf_dict": false,
+          "callback_globals_name": "_pagermaid_legacy_service_async"
+        },
+        "reference_report": "build/verification-reacted-filter/windows/reference.json",
+        "reference_report_sha256": "c271a4519bea9be3643cf3bc522cbcc6151dd837af1787e3d760b8783066eee0",
+        "outgoing_actions": 0
+      },
+      "previous_worker": {
+        "signature": "(_filter, _client, message)",
+        "message_observations_differed": 112,
+        "invalid_argument_observations_differed": 17,
+        "report_sha256": "45265954aeb466735616d97d3faee6c0387dc8764ee2ea6f2c377290e4c848be"
+      }
+    }
+  }
+}

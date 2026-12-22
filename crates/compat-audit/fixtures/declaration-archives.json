@@ -1,0 +1,42 @@
+{
+  "pyro": [
+    {
+      "archive": "pyro-cc82a684c63381abfa87738621e9515865f3c64a.zip",
+      "asset": false,
+      "bytes": 1683928,
+      "sha256": "e91f7a22ad08f6663717b12a54845561de772397dee226c05552c46877ba7cdb",
+      "python_files": 125,
+      "expressions": 254,
+      "sites_sha256": "effe02d3c8e10ef8ce424e2c5cd2f5b473cd1859a439de90feee7b22520309fa"
+    },
+    {
+      "archive": "legacy-asset-pyro-c1655b32a6220300bfe17e577b3c968853645ff0.zip",
+      "asset": true,
+      "bytes": 1379665,
+      "sha256": "95d41a81d5790bbac5291f583769981f67b4670a12d5b33224921038346b516a",
+      "python_files": 15,
+      "expressions": 23,
+      "sites_sha256": "da43a67c6ccda44062f051f9df3ed117fcfbdf15b21cd7a665bf3c69cd4c59cd"
+    }
+  ],
+  "modify": [
+    {
+      "archive": "modify-75d9a59ef24e2b51baf121bcc8211e62ae567cd2.zip",
+      "asset": false,
+      "bytes": 4521924,
+      "sha256": "61dae7ef6f68548036ee0b994491d012122b16ecbab89a3a839c9f969226a380",
+      "python_files": 124,
+      "expressions": 267,
+      "sites_sha256": "9677e0e9d5a1acafee10e5bb4882c8bbfa7bdb05a5f62b84a3c9ec6f7975292c"
+    },
+    {
+      "archive": "legacy-asset-modify-c3ac15017f70067d464bebe46ada87a44e088811.zip",
+      "asset": true,
+      "bytes": 4372167,
+      "sha256": "1f99e4cd73a7738805e93925d2e1a7a6f24b7d9594c91d04cd7b78cdcf7c0d63",
+      "python_files": 102,
+      "expressions": 156,
+      "sites_sha256": "c0002f7452bdf145739867f417ca20c2e5b3d2a8675b1dbd8e1df1f8372b7199"
+    }
+  ]
+}

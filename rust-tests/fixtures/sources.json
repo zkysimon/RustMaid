@@ -1,0 +1,24 @@
+{
+  "get_status.py": {
+    "repository": "https://github.com/TeamPGM/PagerMaid_Plugins_Pyro",
+    "commit": "cc82a684c63381abfa87738621e9515865f3c64a",
+    "archive": "pyro-cc82a684c63381abfa87738621e9515865f3c64a.zip",
+    "archive_sha256": "e91f7a22ad08f6663717b12a54845561de772397dee226c05552c46877ba7cdb",
+    "entry": "PagerMaid_Plugins_Pyro-cc82a684c63381abfa87738621e9515865f3c64a/get_status/main.py",
+    "source_bytes": 2309,
+    "source_sha256": "2d9ce5a786e92c43e8ff2d1db664751297fb4291d23224b808aaab817f721c46",
+    "license": null
+  },
+  "hyperlink.py": {
+    "repository": "https://github.com/TeamPGM/PagerMaid_Plugins",
+    "commit": "75d9a59ef24e2b51baf121bcc8211e62ae567cd2",
+    "archive": "modify-75d9a59ef24e2b51baf121bcc8211e62ae567cd2.zip",
+    "archive_sha256": "61dae7ef6f68548036ee0b994491d012122b16ecbab89a3a839c9f969226a380",
+    "entry": "PagerMaid_Plugins-75d9a59ef24e2b51baf121bcc8211e62ae567cd2/old_plugins/hyperlink.py",
+    "source_bytes": 594,
+    "source_sha256": "3af8ded48ab34701ffd050e23564ddd8fbfa9c78d21731a7244848400967160d",
+    "license": "MIT",
+    "license_entry": "PagerMaid_Plugins-75d9a59ef24e2b51baf121bcc8211e62ae567cd2/LICENSE",
+    "license_sha256": "0c0a777e52c81983753967ea5489c1816e8f9d54583bdccb6de589868d45a1a7"
+  }
+}

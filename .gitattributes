@@ -1,4 +1,9 @@
+# Keep the audited source and fixtures byte-identical on Windows and Linux.
+* -text
 *.sh text eol=lf
+rust-tests/fixtures/*.ndjson text eol=lf
+rust-tests/fixtures/hyperlink.py -text
+rust-tests/fixtures/LICENSE-hyperlink.txt -text
 **/utils/run text eol=lf
 **/utils/pagermaid text eol=lf
 **/assets/pagermaid text eol=lf

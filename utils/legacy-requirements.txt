@@ -1,0 +1,34 @@
+# Inputs for the optional PyO3 worker wheelhouse. Git refs are immutable.
+pyrogram @ git+https://github.com/TeamPGM/pyrogram@cdd0860a0db19e9aa14af754a33ed110c5c3f97e
+telethon @ git+https://github.com/TeamPGM/Telethon@e0143b4d8750b67da638b1f3a55881477ddeed9d
+pyaes==1.6.1
+python-socks[asyncio]==3.2.1
+rsa==4.9.1
+pyasn1==0.6.5
+async-timeout==5.0.1 ; python_version < "3.11"
+
+# Services initialized by the worker even when individual plugins use only one SDK.
+apscheduler==3.11.3
+casbin==1.43.0
+httpx2==2.14.0 ; python_version < "3.11"
+httpx2==2.16.0 ; python_version >= "3.11"
+pydantic==2.14.3
+pytz==2026.6
+pyyaml==6.0.3
+sqlitedict==2.1.0
+
+# Transitive dependencies for supported CPython versions on Linux and Windows.
+annotated-types==0.8.0
+anyio==4.16.0
+exceptiongroup==1.3.1 ; python_version < "3.11"
+h11==0.16.0
+httpcore2==2.14.0 ; python_version < "3.11"
+httpcore2==2.16.0 ; python_version >= "3.11"
+idna==3.20
+pydantic-core==2.50.4
+simpleeval==1.0.8
+truststore==0.10.5
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+tzdata==2026.6 ; sys_platform == "win32"
+tzlocal==5.4.5

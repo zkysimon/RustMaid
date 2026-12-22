@@ -6,7 +6,7 @@ web_KeyError: 出错了呜呜呜 ~ 配置文件中缺少 Web 界面配置。
 PhoneNumberInvalidError: 出错了呜呜呜 ~ 输入的电话号码无效。 请确保附加国家代码。
 module: 模块
 error: 加载出错
-start: PagerMaid 已启动。在任意聊天中使用当前前缀和帮助命令即可查看命令列表。
+start: RustMaid 已启动。在任意聊天中使用当前前缀和帮助命令即可查看命令列表。
 telegram_auth_key_invalid: Telegram 授权密钥无效，正在移除 session。
 telegram_connecting: 正在连接 Telegram...
 telegram_connection_failed: Telegram 连接失败
@@ -327,9 +327,9 @@ hitokoto_type_philosophy: 哲学
 hitokoto_type_meme: 抖机灵
 #plugin
 ## apt
-apt_des: 用于管理安装到 PagerMaid 的插件。
+apt_des: 用于管理安装到 RustMaid 的插件。
 apt_parameters: "{list|update|search|show|status|install|remove|enable|disable|upload|export} <插件名称/文件>"
-apt_name: "PagerMaid 插件管理器"
+apt_name: "RustMaid 插件管理器"
 apt_processing: 安装插件中 . . .
 apt_no_py: 出错了呜呜呜 ~ 无法从附件获取插件文件。
 apt_plugin: 插件
@@ -416,17 +416,17 @@ fbcon_no_permission: 出错了呜呜呜 ~ 运行 PagerMaid 的用户不在视频
 fbcon_caption: 绑定的帧缓冲区的屏幕截图。
 fbcon_error: 出错了呜呜呜 ~ 由于发生意外错误，导致文件生成失败。请确保已安装 apt 包 fbcat 和 imagemagick，且你的机器有显卡。
 ## status
-status_des: 输出 PagerMaid 的运行状态。
+status_des: 输出 RustMaid 的运行状态。
 status_online: 在线
 status_offline: 离线
-status_hint: PagerMaid 运行状态
+status_hint: RustMaid 运行状态
 status_name: 主机名
 status_platform: 主机平台
 status_release: Kernel 版本
 status_python: Python 版本
 status_telethon: Telethon 版本
 status_pyrogram: Pyrogram 版本
-status_pgm: PagerMaid 版本
+status_pgm: RustMaid 版本
 status_uptime: 运行时间
 status_cpu: "CPU 使用率"
 status_ram: "内存 使用率"
@@ -447,7 +447,7 @@ speedtest_processing: 执行测试脚本 . . .
 speedtest_ServerFailure: 无法确定最佳服务器。。。
 speedtest_ConnectFailure: speedtest API 服务器连接失败。。。
 ## connection
-connection_des: 显示运行 PagerMaid 的服务器和 Telegram 服务器之间的连接信息。
+connection_des: 显示运行 RustMaid 的服务器和 Telegram 服务器之间的连接信息。
 connection_hint: 连接信息
 connection_country: 地区
 connection_dc: 连接到的数据中心
@@ -460,14 +460,14 @@ pingdc_3: DC3(美国-迈阿密)
 pingdc_4: DC4(荷兰-阿姆斯特丹)
 pingdc_5: DC5(新加坡)
 ## ping
-ping_des: 计算 PagerMaid 与 Telegram 之间的封包和信息延迟。
+ping_des: 计算 RustMaid 与 Telegram 之间的封包和信息延迟。
 ## topcloud
 topcloud_des: 生成一张资源占用的词云图片。
 topcloud_processing: 生成图片中 . . .
 topcloud_caption: 正在运行的进程。
 topcloud_success: 生成了一张资源占用的词云图片。
 #sudo
-sudo_des: 允许其他用户来使用你的 PagerMaid
+sudo_des: 允许其他用户来使用你的 RustMaid
 sudo_has_enabled: Sudo 模式没有关闭
 sudo_enable: Sudo 模式开启成功
 sudo_no_sudo: '请注意：你还没有添加 Sudo 管理员'
@@ -543,12 +543,13 @@ eval_time: '耗时 {} 秒'
 ## send_log
 send_log_des: 将日志文件发送给指定用户
 send_log_not_found: 日志文件不存在。
-send_log_caption: PagerMaid 日志文件
+send_log_caption: RustMaid 日志文件
 ## restart
-restart_des: 使 PagerMaid 重新启动
-restart_processing: 尝试重启 PagerMaid...
+restart_des: 使 RustMaid 重新启动
+restart_processing: 尝试重启 RustMaid...
 restart_complete: PagerMaid 重启完成。
-restart_log: PagerMaid 重新启动。
+restart_complete_native: RustMaid 重启完成。
+restart_log: RustMaid 重新启动。
 ## trace
 trace_des: 跟踪 URL 的重定向。
 trace_processing: 跟踪重定向中 . . .

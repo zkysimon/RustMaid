@@ -1,0 +1,199 @@
+{
+  "milestone": "UserModel",
+  "baseline": "web-login.json",
+  "baseline_product_sha256": "af9ae337c054dad7a9e152f38b1bb276054ef54659e4a48ce5ef6365e7294b25",
+  "product_sha256": "f7f88ed52eb4e54d29ce2b88c07c17d9f0b1f924b1650f634b115f90ccb34064",
+  "verified_source_paths": 264,
+  "first_party_runtime_python": {
+    "files": 3,
+    "nonblank_noncomment_lines": 300
+  },
+  "model": {
+    "import_path": "pagermaid.web.api.web_login.UserModel",
+    "shared_across": [
+      "pyro",
+      "modify"
+    ],
+    "base": "pydantic.BaseModel",
+    "signature": "(*, password: str) -> None",
+    "required": [
+      "password"
+    ],
+    "explicit_empty_string_accepted": true,
+    "errors": {
+      "missing": {
+        "loc": [
+          "password"
+        ],
+        "type": "missing"
+      },
+      "null": {
+        "loc": [
+          "password"
+        ],
+        "type": "string_type"
+      },
+      "number": {
+        "loc": [
+          "password"
+        ],
+        "type": "string_type"
+      },
+      "positional": "TypeError"
+    }
+  },
+  "reference_revisions": {
+    "merged": "12727dc2ca29df4e5285cf7760dfc30bf6e02c86",
+    "pyro": "35fff9bd735c0bc07f524133e19029cea6821058",
+    "modify": "96b7e623bb036e7f193debd30c85d6c8b2a8aaf0"
+  },
+  "platforms": {
+    "linux-x86_64": {
+      "environment": {
+        "python": "3.10.22",
+        "pydantic": "2.14.3"
+      },
+      "raw_directory": "build/verification-user-model/linux/final",
+      "programs_sha256": {
+        "pagermaid": "de05e3a5e7ca0b0f1f3ac34f8e83f9d2822560c59b476b2b5d5deb527eef9d34",
+        "pagermaid-legacy-host": "4c1e03696469153b866e52d2df2af9e68ce1fe98e5980dd1bdd49f0529f25cc9",
+        "pagermaid-compat-audit": "df37391ed95a02ccb083eebb9fb43defb3be4a4302ba9297f265654708c144be"
+      },
+      "surface": {
+        "exit": 1,
+        "previous_sha256": "1d6e6aad1e1a6b4ff43e3c896f6863c60e060bfacf7b3f376a38cc35c3a8d827",
+        "report_sha256": "aebd2f2f95d049e2d46608ab9d5e991a5135e38a5575f65148bb5da680d3ebe0",
+        "rows_compared": 3018,
+        "only_new_match_in_each_dialect": "pagermaid.web.api.web_login:UserModel",
+        "other_rows_changed": 0,
+        "before": {
+          "total": 952,
+          "resolved": 703,
+          "matched": 667,
+          "changed": 36,
+          "missing": 249
+        },
+        "after": {
+          "total": 952,
+          "resolved": 705,
+          "matched": 669,
+          "changed": 36,
+          "missing": 247
+        },
+        "after_by_dialect": {
+          "pyro": {
+            "total": 525,
+            "resolved": 390,
+            "matched": 367,
+            "changed": 23,
+            "missing": 135
+          },
+          "modify": {
+            "total": 427,
+            "resolved": 315,
+            "matched": 302,
+            "changed": 13,
+            "missing": 112
+          }
+        }
+      },
+      "declarations": {
+        "exit": 0,
+        "report_sha256": "4e2d3ce23e93c7b99faabf70de950a6482b9b778f93ce70669a30d5f1551268b",
+        "bound": {
+          "pyro": 186,
+          "modify": 335
+        },
+        "total": 521
+      },
+      "validation": {
+        "test": "user_model_requires_keyword_password_in_both_dialects",
+        "passed": true,
+        "semantic_log_sha256": "097c3e88722ad03fe664f10c6cf16b35f3132603620228a02d4d628c980dbc0d",
+        "originals_compared": [
+          "merged",
+          "pyro",
+          "modify"
+        ],
+        "reference_report_sha256": "bb9a199d47e17c9c7bee7cb35b9f191851b3bc71dd14a3cfa7c1df1ee97e7318"
+      },
+      "workspace": {
+        "passed": 226,
+        "failed": 0,
+        "ignored": 0,
+        "log_sha256": "a2483c7e65b8522fb656f1ea83367f992bb4a837ff1aa8dc713322f943ff43c3"
+      },
+      "previous_worker_failed_both_imports_sha256": "2e47bb63e583382418d04ed51613d45b8461d8c95128764597baff2d57c80de7"
+    },
+    "windows-x86_64-msvc": {
+      "environment": {
+        "python": "3.13.15",
+        "pydantic": "2.14.3"
+      },
+      "raw_directory": "build/verification-user-model/windows/final",
+      "programs_sha256": {
+        "pagermaid.exe": "66549e0872aa7c66d945baea1fe8936bde45ff17b0b09e28cf5f60cca9468bcf",
+        "pagermaid-legacy-host.exe": "06d7b183efa079599ece879cad07cc5cdd7911f09fda091d410aece7209d640e",
+        "pagermaid-compat-audit.exe": "4cebca98c58ae778cda97ca57dcf821af8e94d24e3c9ea8a560c3a7543f05684"
+      },
+      "surface": {
+        "exit": 1,
+        "previous_sha256": "50635edc9ab10329957c875169f9e160025441964a4964cc957922554216d9e2",
+        "report_sha256": "be7e542d7af4b3d49efb6752c623ea13dd0228e7658e4609a28ad6f28a29a3a6",
+        "rows_compared": 3018,
+        "only_new_match_in_each_dialect": "pagermaid.web.api.web_login:UserModel",
+        "other_rows_changed": 0,
+        "before": {
+          "total": 952,
+          "resolved": 703,
+          "matched": 659,
+          "changed": 44,
+          "missing": 249
+        },
+        "after": {
+          "total": 952,
+          "resolved": 705,
+          "matched": 661,
+          "changed": 44,
+          "missing": 247
+        },
+        "after_by_dialect": {
+          "pyro": {
+            "total": 525,
+            "resolved": 390,
+            "matched": 363,
+            "changed": 27,
+            "missing": 135
+          },
+          "modify": {
+            "total": 427,
+            "resolved": 315,
+            "matched": 298,
+            "changed": 17,
+            "missing": 112
+          }
+        }
+      },
+      "declarations": {
+        "exit": 0,
+        "report_sha256": "69e9e6de0fc1344541b710937e21ab35fcd5bdb3606b45d103817c4a673ce201",
+        "bound": {
+          "pyro": 186,
+          "modify": 335
+        },
+        "total": 521
+      },
+      "validation": {
+        "test": "user_model_requires_keyword_password_in_both_dialects",
+        "passed": true,
+        "semantic_log_sha256": "080a8ae517d1f1bba90cbf96a91a7548b021b397af08e1ceb50f89a664caa4a6",
+        "originals_compared": [
+          "merged",
+          "pyro",
+          "modify"
+        ],
+        "reference_report_sha256": "3245683345ec25b24b13b73121f499f8330c6c1af3653e3ead99a820452f7dc4"
+      }
+    }
+  }
+}

@@ -1,0 +1,170 @@
+{
+  "milestone": "get_web_login",
+  "baseline": "user-model.json",
+  "baseline_product_sha256": "f7f88ed52eb4e54d29ce2b88c07c17d9f0b1f924b1650f634b115f90ccb34064",
+  "product_sha256": "814355b0ea84d1667a316d74fb89097bd60c7024090acae6870526293c6e35a6",
+  "verified_source_paths": 264,
+  "first_party_runtime_python": {
+    "files": 3,
+    "nonblank_noncomment_lines": 300
+  },
+  "getter": {
+    "import_path": "pagermaid.web.api.web_login.get_web_login",
+    "signature": "()",
+    "execution": "async",
+    "returns": "str",
+    "template": "pagermaid/web/html/web_login.html",
+    "module_attribute": "web_login_html",
+    "cached_at_module_load": true
+  },
+  "test_source": "crates/app/tests/legacy_web_login.rs",
+  "test_source_sha256": "032d96c9e839ebaa8b0bf95e9ad67d2fe67e0793fee2c00a7127f0526b8da534",
+  "reference_sources": {
+    "merged": {
+      "commit": "12727dc2ca29df4e5285cf7760dfc30bf6e02c86",
+      "handler_source_sha256": "fa51f574313fed7548f09fa797f7782cff78b787ccad1edeac627da81ff3eae8",
+      "template_helpers_sha256": "06431067e06c52eec72b8bd08afa0ec973db971912066a0fc3c7724d68ded46a"
+    },
+    "pyro": {
+      "commit": "35fff9bd735c0bc07f524133e19029cea6821058",
+      "handler_source_sha256": "0cf4fabbe93dc81db288711f06fb5b68111bfedc97df6734279d4934bb821336",
+      "template_helpers_sha256": "4e31bb40bd9f2c00d57c509b93d057ab4bf3e43fe693714ecde4fc3fd89b58b1"
+    },
+    "modify": {
+      "commit": "96b7e623bb036e7f193debd30c85d6c8b2a8aaf0",
+      "handler_source_sha256": "4a2f97e37db3b6176cb1ed22c1e5770b900e661b61740302e57d71263456df58",
+      "template_helpers_sha256": "d4d84dd586325ea66e19ba27d40234e46d2c9337e5d68d4adef9c751d878fb32"
+    }
+  },
+  "asgi_responses": {
+    "bundled": {
+      "status": 200,
+      "content_type": "text/html; charset=utf-8",
+      "length": 7762,
+      "body_sha256": "38e3ce0352723b02dbb39e906d61700a8f5ba58bb2ad0570132013a5593a8bb9"
+    },
+    "instance": {
+      "status": 200,
+      "content_type": "text/html; charset=utf-8",
+      "length": 49,
+      "body_sha256": "fa4a7b3410d007117fb1e048459db515d7fc7ea0e21e26c8b2794e8b1d08cae0"
+    },
+    "empty": {
+      "status": 200,
+      "content_type": "text/html; charset=utf-8",
+      "length": 0,
+      "body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "platforms": {
+    "linux-x86_64": {
+      "environment": {
+        "python": "3.10.22",
+        "test_starlette": "1.7.0"
+      },
+      "raw_directory": "build/verification-get-web-login/linux/final",
+      "programs_sha256": {
+        "pagermaid": "de05e3a5e7ca0b0f1f3ac34f8e83f9d2822560c59b476b2b5d5deb527eef9d34",
+        "pagermaid-legacy-host": "5b7112553cb527138489e01735a265736a4197a3e15dfdb36a271f2a24125cb7",
+        "pagermaid-compat-audit": "df37391ed95a02ccb083eebb9fb43defb3be4a4302ba9297f265654708c144be"
+      },
+      "surface": {
+        "exit": 1,
+        "before": {
+          "total": 952,
+          "resolved": 705,
+          "matched": 669,
+          "changed": 36,
+          "missing": 247
+        },
+        "after": {
+          "total": 952,
+          "resolved": 707,
+          "matched": 671,
+          "changed": 36,
+          "missing": 245
+        },
+        "rows_compared": 3018,
+        "only_new_match_in_each_dialect": "pagermaid.web.api.web_login:get_web_login",
+        "other_rows_changed": 0,
+        "previous_sha256": "aebd2f2f95d049e2d46608ab9d5e991a5135e38a5575f65148bb5da680d3ebe0",
+        "report_sha256": "eb80d3901f11de1160504cf655dc397b1a45062419b1db2aba28a71d097a42e2"
+      },
+      "declarations": {
+        "exit": 0,
+        "bound": {
+          "modify": 335,
+          "pyro": 186
+        },
+        "total": 521,
+        "report_sha256": "05748d9d5a7f281bd172bcb59e4252516c82a612f18d8e2cd6407d69f34ee5d6"
+      },
+      "html_regression": {
+        "test": "get_web_login_serves_cached_html_in_both_dialects",
+        "passed": true,
+        "semantic_log_sha256": "cec96f3cf38ec7ffa75a3a592ddcdd1468213eae1d196b4ef15ab8382c268112",
+        "replay_actions": 0,
+        "reference_report": "build/verification-get-web-login/linux/final/reference.json",
+        "reference_report_sha256": "00aaeca6c016e465d731b50e3f18a6070ba6a6bf0b7238b35f7accc14bf3360b"
+      },
+      "workspace": {
+        "passed": 227,
+        "failed": 0,
+        "ignored": 0,
+        "log_sha256": "2e74e9b7963452f4c8b62ea59ed73c77a91a49ed5cdb9431f0149a4b76446a2b"
+      },
+      "previous_worker_failed_both_imports_sha256": "d485d986f57bf5ca718d0b98e0a69b545b38289799658c178853390da5d4dc4f"
+    },
+    "windows-x86_64-msvc": {
+      "environment": {
+        "python": "3.13.15",
+        "test_starlette": "1.10.0"
+      },
+      "raw_directory": "build/verification-get-web-login/windows/final",
+      "programs_sha256": {
+        "pagermaid.exe": "54bdf6017b6f0eda03409ddfc46f99692f7b44e9b5af45c7eead9320f00cfd8b",
+        "pagermaid-legacy-host.exe": "2567f48f5f99bca27d0ec107f0ee01f1b64980c72d30639fce87cc1b304e3470",
+        "pagermaid-compat-audit.exe": "4beba91d0afa8f99ab2bc3f74483de1480eed6a5dc14cb84f31e22c691fc3725"
+      },
+      "surface": {
+        "exit": 1,
+        "before": {
+          "total": 952,
+          "resolved": 705,
+          "matched": 661,
+          "changed": 44,
+          "missing": 247
+        },
+        "after": {
+          "total": 952,
+          "resolved": 707,
+          "matched": 663,
+          "changed": 44,
+          "missing": 245
+        },
+        "rows_compared": 3018,
+        "only_new_match_in_each_dialect": "pagermaid.web.api.web_login:get_web_login",
+        "other_rows_changed": 0,
+        "previous_sha256": "be7e542d7af4b3d49efb6752c623ea13dd0228e7658e4609a28ad6f28a29a3a6",
+        "report_sha256": "f04f3f923bcd60fa8bb9cb7ddae0d62c42ebc39e0bff3ae1a933313575611ab7"
+      },
+      "declarations": {
+        "exit": 0,
+        "bound": {
+          "modify": 335,
+          "pyro": 186
+        },
+        "total": 521,
+        "report_sha256": "acd9c8216b327259d5a8cd9ad3813fcb7b0207f6934ebfb6891488e08f17f574"
+      },
+      "html_regression": {
+        "test": "get_web_login_serves_cached_html_in_both_dialects",
+        "passed": true,
+        "semantic_log_sha256": "bc335de53df7f53dd5dab322012daae19921f4f96bae2157b726471bf5ae1bdf",
+        "replay_actions": 0,
+        "reference_report": "build/verification-get-web-login/windows/reference.json",
+        "reference_report_sha256": "a61004c8b81b740260676c81b58af0da0b2c4d29c277eec357c44a3e56b0e39c"
+      }
+    }
+  }
+}

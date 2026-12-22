@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Management · RustMaid</title>
+  <link rel="stylesheet" href="/pagermaid/assets/console.css">
+  <script type="module" src="/pagermaid/assets/admin.js"></script>
+</head>
+<body>
+  <header><span class="brand">RustMaid</span><nav aria-label="Account"><a href="/web_login">Telegram login</a><a href="/web_login_passkey">Passkey login</a></nav></header>
+  <main class="console">
+    <h1>Management</h1>
+    <nav class="sections" aria-label="Console sections">
+      <a href="#overview">Overview</a><a href="#commands">Commands</a><a href="#aliases">Aliases</a><a href="#plugins">Plugins</a><a href="#groups">Groups</a><a href="#logs">Logs</a>
+    </nav>
+    <p role="status" id="notice"></p>
+    <section id="overview">
+      <h2>Status</h2><dl id="metrics"></dl>
+      <h2>Runtime health</h2><pre id="health"></pre>
+      <div class="actions"><button type="button" id="update">Update</button><button type="button" id="restart">Restart</button></div>
+    </section>
+    <section id="commands" hidden><h2>Commands</h2><div id="command-list"></div></section>
+    <section id="aliases" hidden>
+      <h2>Command aliases</h2>
+      <form id="alias-form"><div id="alias-list"></div><div class="actions"><button type="button" id="add-alias">Add alias</button><button type="submit" id="save-aliases" disabled>Save aliases</button></div></form>
+      <form id="preview"><label>Test a message <input name="message" required></label><button>Preview</button><output id="preview-result"></output></form>
+    </section>
+    <section id="plugins" hidden>
+      <button type="button" id="reload">Reload plugins</button><h2>Local plugins</h2><div id="local-plugins"></div>
+      <h2>Plugin catalog</h2><div id="remote-plugins"></div>
+    </section>
+    <section id="groups" hidden>
+      <h2>Ignored groups</h2>
+      <form id="ignore-group"><label>Telegram group ID <input name="group" pattern="-?[0-9]+" required></label><button type="submit">Ignore group</button></form>
+      <div id="group-list"></div><button type="button" id="clear-groups">Clear ignored groups</button>
+    </section>
+    <section id="logs" hidden>
+      <h2>Application log</h2><form id="tail"><label>Last lines <input type="number" name="num" value="100" min="1" max="1000" required></label><button>Refresh</button></form><pre id="log"></pre>
+    </section>
+  </main>
+</body>
+</html>

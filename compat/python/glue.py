@@ -1,0 +1,127 @@
+"""Await native SDK filters and callbacks on the worker's existing event loop."""
+import asyncio
+from functools import wraps
+from pyrogram import ContinuePropagation, StopPropagation, raw, utils
+from telethon.events import StopPropagation as TelethonStop
+from telethon.helpers import _maybe_await
+
+async def dispatch(route, event):
+    claim = None
+    try:
+        update = await route.view(event)
+        if update is None or not await route.check(update) or not route.prepare(update):
+            return "skipped"
+        if route.legacy:
+            async with route.lock:
+                claim = route.claim(update)
+            if claim is False:
+                return True if route.stop and not route.telethon else "skipped"
+        await _maybe_await(route.hook(update, "command_pre"))
+        await route.call(update, event)
+        await _maybe_await(route.hook(update, "command_post"))
+        return True if route.stop else ("continue" if route.legacy else False)
+    except (ContinuePropagation, StopPropagation, TelethonStop) as signal:
+        return "continue" if isinstance(signal, ContinuePropagation) and not route.stop else True
+    finally:
+        if claim:
+            await asyncio.shield(release(route, claim))
+
+async def release(route, claim):
+    async with route.lock:
+        route.release(claim)
+
+async def lifecycle(runtime, phase, hook_names):
+    if runtime.in_lifecycle:
+        return
+    async with runtime.lifecycle_lock:
+        with runtime.lifecycle_scope():
+            if phase != "reload_pre":
+                await _maybe_await(runtime.refresh_plugins(phase))
+            if hooks := runtime.shared.get("hooks"):
+                for name in hook_names:
+                    await getattr(hooks, name)()
+
+async def shutdown(runtime):
+    try:
+        if hooks := runtime.shared.get("hooks"):
+            await hooks.shutdown(None)
+    finally:
+        try:
+            if client := runtime.shared.get("client"):
+                await client.aclose()
+        finally:
+            runtime.detach()
+
+def _checks_cancelled(method):
+    @wraps(method)
+    def checked(self, *args, **kwargs):
+        _ensure_active(self)
+        return method(self, *args, **kwargs)
+    return checked
+
+def _send_method(name):
+    async def send(self, *args, **kwargs):
+        return await getattr(self._client, name)(self._chat_id, *args, **kwargs)
+    return send
+
+class Conversation:
+    def __init__(self, client, chat_id: int | str, once_timeout: int = 60, filters=None):
+        self._client, self._chat_id = client, chat_id
+        self._once_timeout, self._filters = once_timeout, filters
+        self._scope, self._cancelled = None, False
+
+    async def __aenter__(self):
+        peer = self._peer_chat = await self._client.resolve_peer(self._chat_id)
+        if isinstance(peer, raw.types.InputPeerSelf):
+            return self.enter((await self._client.get_chat(self._chat_id)).id)
+        return self.enter(utils.get_peer_id(peer))
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        self.cancel()
+        self._leave()
+
+    async def get_response(self, filters=None, timeout=None):
+        return await self._listen(filters, timeout)
+
+    async def ask(self, text, filters=None, timeout=None, *args, **kwargs):
+        return await self._ask(text, filters, timeout, *args, **kwargs)
+
+async def receive(store, chat, filters, timeout, send, owner=None):
+    key = chat if isinstance(chat, int) else (await store.client.get_chat(chat)).id
+    wait = store.register(key, filters, send is not None, chat, owner)
+    try:
+        if send is not None:
+            wait.request = await send(store.client)
+        try:
+            response = await asyncio.wait_for(wait.future, timeout)
+        except asyncio.TimeoutError as error:
+            raise store.timeout_error() from error
+        if send is not None:
+            response.request = wait.request
+        return response
+    finally:
+        store.remove(key, wait)
+
+async def check_wait(claim):
+    async with claim.lock():
+        return claim.available() and bool(await claim.matches()) and claim.accept()
+
+async def check_routed_handler(checker, client, update, context):
+    token = context.set((checker, asyncio.current_task()))
+    try:
+        return await _maybe_await(checker.check(client, update))
+    finally:
+        context.reset(token)
+
+async def read_forum_history(methods, client, chat_id, max_id):
+    peer = await client.resolve_peer(chat_id)
+    if (query := methods.forum_topics(peer)) is not None:
+        try:
+            for read in methods.topic_reads(peer, await client.invoke(query)):
+                await client.invoke(read)
+        except methods.BadRequest:
+            pass
+    return await client.oldread_chat_history(chat_id, max_id)
+
+def add_handler(self, handler, group: int, first: bool = False):
+    return self._pagermaid_add_handler(handler, group, first)

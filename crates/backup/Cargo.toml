@@ -1,0 +1,24 @@
+[package]
+name = "pagermaid-backup"
+description = "Offline local instance backups and restart-safe restore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pagermaid-sqlite = { path = "../sqlite" }
+anyhow.workspace = true
+flate2 = "1"
+# Use the same bundled SQLite engine as grammers-session's libsql 0.10.
+rusqlite = { package = "libsql-rusqlite", version = "=0.10.0", features = ["backup"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tar = { version = "0.4.44", default-features = false }
+tempfile.workspace = true
+tracing.workspace = true
+unicode-normalization = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem"] }

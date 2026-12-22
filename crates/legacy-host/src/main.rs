@@ -1,0 +1,116 @@
+mod buffer;
+mod endpoint;
+mod lifecycle;
+mod packet_key;
+mod peers;
+mod protocol;
+mod sdk;
+mod stdio;
+mod tl;
+mod topic;
+
+use std::ffi::CString;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use pyo3::prelude::*;
+use pyo3::types::PyModule;
+
+#[derive(Parser)]
+#[command(version, about = "CPython bridge for PagerMaid legacy plugins")]
+struct Args {
+    /// Directory containing plugins/ and data/.
+    #[arg(long)]
+    root: PathBuf,
+    /// Run one local archive/migration request without starting CPython.
+    #[arg(long, hide = true)]
+    local_files: bool,
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    if args.local_files {
+        return pagermaid_backup::legacy::serve(&args.root);
+    }
+    // Pinned SDKs can open SqliteDict during import, before the first Rust service lookup.
+    pagermaid_sqlite::initialize()?;
+    let root = args.root.canonicalize().context("open instance root")?;
+    let (input, output) = stdio::isolate().context("isolate protocol streams")?;
+    std::env::set_current_dir(&root)?;
+    let writer = protocol::Output::new(output)?;
+    let result = Python::with_gil(|py| -> PyResult<()> {
+        let run = || -> PyResult<()> {
+            let sys = py.import("sys")?;
+            if cfg!(windows) {
+                // The Python DLL can use a different CRT descriptor table from Rust.
+                let os = py.import("os")?;
+                os.call_method1("dup2", (2, 1))?;
+                let null =
+                    os.call_method1("open", (os.getattr("devnull")?, os.getattr("O_RDONLY")?))?;
+                os.call_method1("dup2", (&null, 0))?;
+                os.call_method1("close", (null,))?;
+            }
+            sys.setattr("stdout", sys.getattr("stderr")?)?;
+            if let Some(venv) = std::env::var_os("VIRTUAL_ENV") {
+                add_venv(py, Path::new(&venv))?;
+            }
+            let sdk = PyModule::from_code(
+                py,
+                &CString::new(include_str!("../../../compat/python/sdk.py")).unwrap(),
+                pyo3::ffi::c_str!("pagermaid_legacy_sdk.py"),
+                pyo3::ffi::c_str!("_pagermaid_legacy_sdk"),
+            )?;
+            let wire = Py::new(py, protocol::Wire::new(root, input, writer.clone()))?;
+            let worker = sdk.getattr("serve")?.call1((wire,))?;
+            py.import("asyncio")?.call_method1("run", (worker,))?;
+            Ok(())
+        };
+        // Display the traceback while retaining control of the worker exit status for SystemExit.
+        run().inspect_err(|error| error.display(py))
+    });
+    // CPython objects may still hold a wire reference until interpreter exit.
+    // Explicitly flush/join the protocol writer instead of relying on their drop order.
+    writer.finish()?;
+    Ok(result?)
+}
+
+fn add_venv(py: Python<'_>, root: &Path) -> PyResult<()> {
+    let version = py.version_info();
+    let site = if cfg!(windows) {
+        root.join("Lib/site-packages")
+    } else {
+        root.join(format!(
+            "lib/python{}.{}/site-packages",
+            version.major, version.minor
+        ))
+    };
+    if !site.is_dir() {
+        return Err(pyo3::exceptions::PyFileNotFoundError::new_err(format!(
+            "missing virtual environment site-packages: {}",
+            site.display()
+        )));
+    }
+    // Process .pth files for editable SDK/plugin dependencies as Python normally does.
+    let site = py
+        .import("os.path")?
+        .call_method1("abspath", (site.to_string_lossy().as_ref(),))?;
+    py.import("site")?.call_method1("addsitedir", (&site,))?;
+    let sys = py.import("sys")?;
+    let path = sys.getattr("path")?;
+    if path.contains(&site)? {
+        path.call_method1("remove", (&site,))?;
+    }
+    path.call_method1("insert", (0, &site))?;
+    let executable = root.join(if cfg!(windows) {
+        "Scripts/python.exe"
+    } else {
+        "bin/python"
+    });
+    if executable.is_file() {
+        sys.setattr("prefix", root.to_string_lossy().as_ref())?;
+        sys.setattr("exec_prefix", root.to_string_lossy().as_ref())?;
+        sys.setattr("executable", executable.to_string_lossy().as_ref())?;
+    }
+    Ok(())
+}

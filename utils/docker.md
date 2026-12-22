@@ -1,66 +1,64 @@
-# Docker 部署 PagerMaid
+# 使用 Docker 运行 RustMaid
 
-在 PagerMaid 源码根目录或完整发布目录中执行以下命令。Debian 和 Alpine 镜像都从当前目录读取相同的源码和 `uv.lock`，使用镜像内的 CPython 构建本机扩展。每个服务运行一个 `python -m pagermaid` 进程。
+在源码目录中使用支持 BuildKit 的 Docker Engine 和 Docker Compose v2。Debian 与 Alpine 的默认目标 `runtime` 运行 Rust 主程序，包含已编译的 ping 原生插件。要加载历史插件，将构建目标设为 `legacy`，构建过程会额外加入匹配的 CPython、工作进程和固定版本的 SDK wheel。
 
-## 首次安装
+## 首次启动
 
-以下命令适用于新部署。如果已有 Compose 配置只引用旧项目的远程镜像，可以运行 `bash utils/docker.sh` 并选择“重新构建并部署”。菜单会沿用现有的卷、端口和环境变量，并叠加当前目录的本地镜像构建。手动迁移时，先将旧配置中的 `image` 替换为模板里的 `build` 配置，再执行 Compose 命令。
+以下命令用于 Linux。将运行容器的 UID/GID 设为宿主机上拥有实例数据的用户。模板默认使用 10001:10001。Compose 服务键沿用 `pagermaid`，已有部署可以使用原来的项目、卷和覆盖文件。该服务运行的主程序是 `rustmaid`。在新部署中执行
 
 ```sh
-mkdir -p data plugins
+export PAGERMAID_INSTANCE_DIR="$PWD/instance"
+(umask 077; mkdir -p "$PAGERMAID_INSTANCE_DIR")
 cp -n docker-compose.gen.yml docker-compose.yml
+export PAGERMAID_UID="$(id -u)" PAGERMAID_GID="$(id -g)"
 docker compose build pagermaid
-docker compose run --rm --service-ports pagermaid
+docker compose run --rm --no-deps pagermaid init
+docker compose run --rm --no-deps pagermaid plugin install /opt/rustmaid/examples/ping
+docker compose run --rm --no-deps pagermaid plugins
 ```
 
-完成前台 Telegram 授权并按 Ctrl+C 退出，即可启动后台服务并查看日志。
+在实例目录的 `data/config.yml` 中填写 Telegram API 凭据，或通过 `API_ID` 和 `API_HASH` 传入。旧会话字符串使用 `STRING_SESSION`。先在前台授权，完成后按 Ctrl+C 退出，再启动后台服务。
 
 ```sh
-docker compose up -d pagermaid
+docker compose run --rm --no-deps --service-ports pagermaid run
+docker compose up -d --no-build pagermaid
+docker compose exec pagermaid rustmaid --version
 docker compose logs -f pagermaid
 ```
 
-使用 Alpine 时，在 Compose 项目的 `.env` 中设置 `PAGERMAID_DOCKERFILE=Dockerfile.alpine` 后重新构建。直接使用 Docker CLI 时可使用相同的挂载和本地镜像。
+将 `PAGERMAID_INSTANCE_DIR`、`PAGERMAID_UID`、`PAGERMAID_GID` 等长期选项写入 Compose 项目 `.env`。需要 Web 管理时，启用 `WEB_ENABLE` 并设置私有 `WEB_SECRET_KEY`，取消模板中的回环端口映射注释。要在网页上完成账号授权，还需启用 `WEB_LOGIN`。新模板的默认容器名和主机名为 `rustmaid`。已有部署继续使用原来的 `docker-compose.yml`。若直接使用 `docker-compose.gen.yml` 且依赖原默认容器名，在 `.env` 中设置 `PAGERMAID_CONTAINER=pagermaid`。同机多实例使用独立数据目录、`COMPOSE_PROJECT_NAME` 和 `PAGERMAID_CONTAINER`。
+
+## 镜像选项
+
+模板把本地构建的镜像标记为 `rustmaid-local:<Compose 项目名>`。
+
+| Compose 构建变量 | 默认值 | 可选值 |
+| --- | --- | --- |
+| `PAGERMAID_DOCKERFILE` | `Dockerfile`（Debian/glibc） | `Dockerfile.alpine`（Alpine/musl） |
+| `PAGERMAID_IMAGE_TARGET` | `runtime` | `legacy` |
+
+例如，选择 Alpine 兼容镜像后按同一项目重建。镜像中已准备好 `VIRTUAL_ENV=/opt/rustmaid/venv`。个别插件需要的额外包或系统工具可以装入基于该兼容镜像的自定义镜像。已有 `requirements2.txt` 的部署可在派生镜像的构建步骤中用 `/opt/rustmaid/venv/bin/python -m pip install -r /path/to/requirements2.txt` 安装。
 
 ```sh
-docker build -t pagermaid-local:release .
-docker run -dit --restart=always --name pagermaid \
-  -v "$PWD/data:/pagermaid/workdir/data" \
-  -v "$PWD/plugins:/pagermaid/workdir/plugins" pagermaid-local:release
-docker attach pagermaid
+export PAGERMAID_DOCKERFILE=Dockerfile.alpine PAGERMAID_IMAGE_TARGET=legacy
+docker compose up -d --build pagermaid
 ```
 
-完成前台授权后依次按 Ctrl+P、Ctrl+Q 可离开终端。已有会话的实例可以直接使用 `docker compose up -d --build pagermaid`。
+镜像的程序和示例位于 `/opt/rustmaid/`。镜像保留了指向该目录的 `/opt/pagermaid` 链接，以兼容已配置的工作进程和虚拟环境路径。将一个完整的宿主机实例目录挂到 `/pagermaid/workdir`，默认使用 `./instance`。该目录保存所有进程共用的实例锁和恢复状态，子目录 `data/` 保存配置、会话和存储，`plugins/` 保存用户插件。在运行中由 Web 或命令管理插件时，变更写入这些卷。当现有数据已是同一个目录下的 `data/` 和 `plugins/` 时，可把 `PAGERMAID_INSTANCE_DIR` 指向这个父目录。旧 Compose 文件若分别绑定了两个其他位置，请保留那些挂载，再给 `/pagermaid/workdir` 本身增加一个可写的持久目录。迁移菜单会给旧模板补上该挂载，并沿用原有的子目录绑定和所有者。在确认绑定的数据完整前保留旧容器和备份。
 
-## 配置和持久化
+## 更新和迁移
 
-- `data/` 保存账号、数据库和配置，`plugins/` 保存已安装插件。迁移旧实例前先停止旧进程。旧会话、数据库以及 SQLite 的附属文件要一起保留。旧根目录下的 `config.yml`、`pagermaid.session` 需随数据放入新实例绑定的 `data/`。
-- 使用环境变量登录时，把原实例的 `API_ID`、`API_HASH`、`STRING_SESSION` 放入 Compose 环境。已有 systemd `config.env` 的部署可用 `docker compose --env-file config.env up -d --build pagermaid`。不同服务使用各自的账号数据和容器名，模板支持 `PAGERMAID_CONTAINER`。
-- 需要 Web 管理时，设置 `WEB_ENABLE=true` 和私有的 `WEB_SECRET_KEY`，并启用模板里的回环端口映射。容器监听地址默认是 `0.0.0.0`。网页登录可启用 `WEB_LOGIN=true`。
-- 插件依赖可以写入 `data/requirements2.txt`，由启动脚本安装到容器的运行环境中。依赖 Redis 的插件可在该文件里单独写一行 `-r ../requirements-legacy-redis.txt`。使用旧的根目录 `requirements2.txt` 或自定义 `languages/custom.yml` 时，启用模板中的对应挂载。
-- 镜像提供 UID/GID 10001 的 `pagermaid` 用户。若设置 Compose 的 `user: "10001:10001"`，请让其能够读写绑定的数据和插件目录。
-
-## 更新
-
-替换宿主机源码或取得新版本后，从同一目录运行 `docker compose up -d --build pagermaid`。Compose 用已有的账号数据和插件重建容器。
-
-希望在聊天或 Web 管理中更新时，准备单独的 PagerMaid 源码目录，并保留镜像生成的发布清单。源码可以是带上游分支的专用 Git 检出，也可以是从本项目分发的源码解压出来的目录。该目录须包含 `build.py`、`native/`、`tools/`、`pagermaid/`、`pagermaid_compat/` 及其余发布资源。容器用户需要相应的源码、Git 元数据、构建缓存、发布目录和虚拟环境的写权限。
+使用同一个 Compose 项目执行 `docker compose up -d --build pagermaid` 会从当前源码重建并保留数据卷。若源码和实例分开，使用更新覆盖文件指定**构建上下文**。
 
 ```sh
-export PAGERMAID_SOURCE_DIR=/srv/pagermaid/source
+export PAGERMAID_SOURCE_DIR=/srv/rustmaid/source
 docker compose -f docker-compose.yml -f docker-compose.update.yml up -d --build pagermaid
 ```
 
-可将变量写入项目 `.env`。如希望菜单或默认的 `docker compose` 命令使用该挂载，且尚未配置 `docker-compose.override.yml`，可将 `docker-compose.update.yml` 复制为该文件。Docker CLI 部署则在原有 `docker run` 参数中加入 `--env PAGERMAID_SOURCE_DIR=/opt/pagermaid-source` 和 `--mount "type=bind,src=$PAGERMAID_SOURCE_DIR,dst=/opt/pagermaid-source"`。
-
-更新会用容器解释器从指定源码重建当前发布目录并更新依赖。重启保留容器可写层。替换容器前，将镜像构建上下文同步为相同版本，再重新构建镜像。[更新和强制更新说明](../INSTALL.md#更新同一个实例)
-
-## 管理现有容器
-
-`bash utils/docker.sh` 提供构建、删除、启停和持久化迁移菜单。迁移会先停止运行中的实例，然后导出数据和插件，完成后切换绑定目录。完整模式还会导出旧容器的工作目录备查，并从宿主机的当前发布目录挂载应用源码。容器使用自己的解释器编译挂载源码中的本机扩展。
-
-菜单会使用生成的 `docker-compose.storage.yml`。迁移后手动升级时，组合使用实际配置的 Compose 文件。下例包含存储覆盖文件。
+`bash utils/docker.sh` 提供原有的启停、重建和迁移菜单。迁移从已停下的容器导出到新的宿主机目录，保存 `docker-compose.storage.yml`。之后手动执行 Compose 命令时，继续传入该覆盖文件。
 
 ```sh
 docker compose -f docker-compose.yml -f docker-compose.storage.yml up -d --build pagermaid
 ```
+
+从早期安装迁移时，请先核对旧容器实际挂载的卷和工作目录，保留原会话、插件以及 SQLite 附属文件。旧镜像中的 Python 解释器、扩展及虚拟环境与新兼容包分别安装。[安装、兼容环境与回退](../INSTALL.md)

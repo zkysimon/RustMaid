@@ -1,0 +1,25 @@
+[package]
+name = "pagermaid-catalog"
+description = "Instance-local management of historical PagerMaid plugin catalogs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cap-fs-ext = "3"
+cap-std = "3"
+cap-tempfile = "3"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rustpython-ast = { version = "0.4", default-features = false, features = ["visitor", "num-bigint"] }
+rustpython-parser = { version = "0.4", default-features = false, features = ["num-bigint"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

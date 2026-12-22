@@ -1,42 +1,63 @@
-FROM astral/uv:0.11 AS uv
-FROM python:3.12-slim-bookworm AS base
-
-ENV PAGERMAID_DIR=/pagermaid \
-    VIRTUAL_ENV=/opt/pagermaid-venv \
-    PYTHONUNBUFFERED=1 \
-    SHELL=/bin/bash \
-    TZ=Asia/Shanghai
-ENV PATH="/opt/pagermaid-venv/bin:${PATH}:/usr/games"
-COPY --from=uv /uv /usr/local/bin/uv
-
-FROM base AS dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cargo git libffi-dev libssl-dev pkg-config \
-        libjpeg-dev libtiff-dev libopenjp2-7-dev libfreetype6-dev liblcms2-dev \
-        libwebp-dev libharfbuzz-dev libfribidi-dev libxcb1-dev libimagequant-dev \
-        libraqm-dev libxslt1-dev libxml2-dev tcl8.6-dev zlib1g-dev \
-    && python -m venv "$VIRTUAL_ENV"
-WORKDIR /tmp/dependencies
-COPY pyproject.toml uv.lock ./
-RUN UV_PROJECT_ENVIRONMENT="$VIRTUAL_ENV" uv sync --locked --inexact --no-cache
-
-WORKDIR /tmp/pagermaid-source
-COPY . .
-RUN python build.py --output /opt/pagermaid-release
-
-FROM base
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        bash ca-certificates curl ffmpeg figlet fortune-mod fortunes-min g++ git imagemagick \
-        iputils-ping libmagic1 libzbar0 locales neofetch openssl redis-server sudo \
-        tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng tini tzdata wget \
-    && localedef -i zh_CN -f UTF-8 zh_CN.UTF-8 \
-    && ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
-    && groupadd --gid 10001 pagermaid \
-    && useradd --uid 10001 --gid pagermaid --create-home --home-dir /pagermaid --shell /bin/bash pagermaid \
-    && install -d -o pagermaid -g pagermaid /pagermaid/workdir \
+# syntax=docker/dockerfile:1
+ARG RUST_VERSION=1.100.1
+FROM rust:${RUST_VERSION}-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends jq cmake \
     && rm -rf /var/lib/apt/lists/*
-ENV LANG=zh_CN.UTF-8
-COPY --from=dependencies --chown=pagermaid:pagermaid /opt/pagermaid-venv /opt/pagermaid-venv
+WORKDIR /src
+COPY Cargo.toml Cargo.lock config.gen.yml INSTALL.md LICENSE NOTICE.md ./
+COPY LICENSES/ LICENSES/
+COPY crates/ crates/
+COPY compat/python/ compat/python/
+COPY examples/ping/ examples/ping/
+COPY languages/built-in/ languages/built-in/
+COPY utils/ utils/
+
+FROM builder AS build-core
+RUN rustup target add wasm32-unknown-unknown \
+    && bash utils/package.sh core /tmp/core.tar.gz \
+    && mkdir /release && tar -xzf /tmp/core.tar.gz -C /release
+
+FROM builder AS build-legacy
+COPY pagermaid/assets/gm_policy.csv pagermaid/assets/gm_model.conf pagermaid/assets/
+COPY pagermaid/_legacy_emoji.txt pagermaid/_legacy_emoji.txt
+COPY pagermaid/web/html/*.html pagermaid/web/html/
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-dev python3-venv tzdata \
+    && rm -rf /var/lib/apt/lists/* && python3 -m venv /tmp/build-env
+RUN PYO3_PYTHON=/tmp/build-env/bin/python bash utils/package.sh legacy /tmp/legacy.tar.gz \
+    && mkdir /release && tar -xzf /tmp/legacy.tar.gz -C /release
+
+FROM debian:bookworm-slim AS core
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libgcc-s1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 pagermaid \
+    && useradd --uid 10001 --gid pagermaid --home-dir /pagermaid --no-create-home pagermaid \
+    && install -d -o pagermaid -g pagermaid /pagermaid/workdir \
+    && ln -s /opt/rustmaid /opt/pagermaid
+COPY --from=build-core /release/ /opt/rustmaid/
+COPY utils/docker-config.sh /usr/local/bin/rustmaid-entrypoint
+ENV PAGERMAID_ROOT=/pagermaid/workdir \
+    PATH="/opt/rustmaid/bin:${PATH}"
 WORKDIR /pagermaid/workdir
-COPY --from=dependencies --chown=pagermaid:pagermaid /opt/pagermaid-release/ ./
-ENTRYPOINT ["tini", "--", "bash", "utils/docker-config.sh"]
+USER 10001:10001
+RUN /opt/rustmaid/bin/rustmaid --version \
+    && test -r /opt/rustmaid/examples/ping/plugin.wasm \
+    && ! command -v python3 && ! command -v python \
+    && test -z "$(find /usr/lib -name 'libpython*.so*' -print -quit)"
+ENTRYPOINT ["/bin/sh", "/usr/local/bin/rustmaid-entrypoint"]
+CMD ["run"]
+
+# Selected explicitly via --target legacy.
+FROM core AS legacy
+USER root
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libpython3.11 python3-venv tzdata \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build-legacy /release/ /opt/rustmaid/
+ENV VIRTUAL_ENV=/opt/rustmaid/venv
+RUN python3 -m venv "$VIRTUAL_ENV" \
+    && "$VIRTUAL_ENV/bin/python" -m pip install --no-cache-dir --no-index --only-binary=:all: --require-hashes \
+       --find-links=/opt/rustmaid/legacy/wheels -r /opt/rustmaid/legacy/requirements.txt \
+    && /opt/rustmaid/bin/pagermaid-legacy-host --version
+ENV PATH="/opt/rustmaid/venv/bin:${PATH}"
+USER 10001:10001
+
+FROM core AS runtime

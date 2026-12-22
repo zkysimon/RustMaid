@@ -1,0 +1,386 @@
+{
+  "schema_version": 1,
+  "date_utc": "2026-12-21",
+  "platform": "Windows AMD64",
+  "windows_version": "10.0.26300",
+  "offline": true,
+  "executables": {
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "rustc": "1.100.1",
+    "version": "2.0.0-alpha.1",
+    "source_product_sha256": "fda77283545544406591b56945b99e31e842b3d08c2d5ce660d96828501cdb39",
+    "source_sha256": "94a6b645e8ec9b7bcc18fad80c12a997d84ff5153339ac086a290f8ae5675711",
+    "source_manifest_sha256": "9aa7117bf8d158f76a439eff141e9ef02ea7bf2965c0f895bd94917fbb70a4a7",
+    "verified_input_files": 308,
+    "cargo_lock_sha256": "b8dcf3545b6e9d1a54733299a24811af0d1c5dc8221666b62efaba9d3bcf7efa",
+    "sha256": {
+      "pagermaid-legacy-host.exe": "b4436bd8f20c06e4c3ad88513b7992c7a839b8959fd95891ac3491ee6e81f685",
+      "pagermaid-compat-audit.exe": "e7cb1e172672ec472f00fe01784e82d15146619740403719f9caf636121580b9"
+    },
+    "owner_evidence_directory": "build/.windows-rust-verification/logs/candidate-x86_64-pc-windows-msvc-20261221-201216",
+    "owner_evidence_sha256": {
+      "candidate.json": "dfdb51c355c5983c90270952cbac5631551323eb2f88fdcf11df1dfa8d2ce752",
+      "worker-process.json": "e7d5247d6b405240ce84fa300698ae8f083d7596226906e32aa93e65576f8e11"
+    }
+  },
+  "legacy_runtime": {
+    "python_version": "3.13.15",
+    "python_dll": "python313.dll",
+    "python_dll_sha256": "e820bf024efd2b56bb2b82791e6b6ddc7303f070f8e72cba7637482a8a906238",
+    "sdks": {
+      "pyrogram": {
+        "version": "2.0.155.dev10",
+        "source_commit": "cdd0860a0db19e9aa14af754a33ed110c5c3f97e",
+        "tl_layer": 233,
+        "wheel": "pyrogram-2.0.155.dev10-py3-none-any.whl",
+        "wheel_sha256": "caad91e0456aca6f5ca240735f12fd27397647ddc091201e80edcafaf75dfa8d",
+        "installed_python_files_verified": 4387
+      },
+      "telethon": {
+        "version": "1.45.0",
+        "source_commit": "e0143b4d8750b67da638b1f3a55881477ddeed9d",
+        "tl_layer": 233,
+        "wheel": "telethon-1.45.0-py3-none-any.whl",
+        "wheel_sha256": "ed56bdd1a74c3e53164760df6249dd4be76a4aae6afcd33f799fac5a7c9aea1b",
+        "installed_python_files_verified": 160
+      }
+    }
+  },
+  "report_notes": "Only machine-local input and executable paths use portable labels. Gzip reports retain all measured rows, failures, counts, PIDs and worker diagnostics. Group denominators overlap.",
+  "strict_api_surface": {
+    "exit": 1,
+    "worker_exit": 0,
+    "measurement_complete": true,
+    "status": "mismatch",
+    "file": "windows-rc-fda77283-worker-audit.json.gz",
+    "original_report_sha256": "7e1422f2c1a0ad65ff0e1d9a3aa333104af59027b50de17af411304203368f5e",
+    "compressed_sha256": "78983eeffa79b89e3920814570e28527e610aa4c193eaa2374018cc33359f28e",
+    "compressed_bytes": 25869,
+    "started_utc": "2026-12-21T12:21:30.8320622+00:00",
+    "finished_utc": "2026-12-21T12:21:39.9261571+00:00",
+    "counts_by_dialect": {
+      "modify": {
+        "catalog": {
+          "changed": 4,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 151,
+          "missing": 0,
+          "resolved": 155,
+          "total": 155
+        },
+        "declared_modules": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 60,
+          "missing": 23,
+          "resolved": 60,
+          "total": 83
+        },
+        "declared_symbols": {
+          "changed": 21,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 270,
+          "missing": 136,
+          "resolved": 291,
+          "total": 427
+        },
+        "decorator_signatures": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 2,
+          "missing": 0,
+          "resolved": 2,
+          "total": 2
+        },
+        "native_identities": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 103,
+          "missing": 0,
+          "resolved": 103,
+          "total": 103
+        },
+        "roles": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 11,
+          "missing": 0,
+          "resolved": 11,
+          "total": 11
+        },
+        "sdk_modules": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 4,
+          "missing": 0,
+          "resolved": 4,
+          "total": 4
+        },
+        "sdk_symbols": {
+          "changed": 6,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 226,
+          "missing": 0,
+          "resolved": 232,
+          "total": 232
+        }
+      },
+      "pyro": {
+        "catalog": {
+          "changed": 7,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 149,
+          "missing": 0,
+          "resolved": 156,
+          "total": 156
+        },
+        "declared_modules": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 64,
+          "missing": 24,
+          "resolved": 64,
+          "total": 88
+        },
+        "declared_symbols": {
+          "changed": 31,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 334,
+          "missing": 160,
+          "resolved": 365,
+          "total": 525
+        },
+        "decorator_signatures": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 3,
+          "missing": 0,
+          "resolved": 3,
+          "total": 3
+        },
+        "native_identities": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 105,
+          "missing": 0,
+          "resolved": 105,
+          "total": 105
+        },
+        "roles": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 11,
+          "missing": 0,
+          "resolved": 11,
+          "total": 11
+        },
+        "sdk_modules": {
+          "changed": 0,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 3,
+          "missing": 0,
+          "resolved": 3,
+          "total": 3
+        },
+        "sdk_symbols": {
+          "changed": 8,
+          "inspection_errors": 0,
+          "lookup_errors": 0,
+          "matched": 1102,
+          "missing": 0,
+          "resolved": 1110,
+          "total": 1110
+        }
+      }
+    },
+    "totals_by_group": {
+      "catalog": {
+        "changed": 11,
+        "inspection_errors": 0,
+        "lookup_errors": 0,
+        "matched": 300,
+        "missing": 0,
+        "resolved": 311,
+        "total": 311
+      },
+      "declared_modules": {
+        "changed": 0,
+        "inspection_errors": 0,
+        "lookup_errors": 0,
+        "matched": 124,
+        "missing": 47,
+        "resolved": 124,
+        "total": 171
+      },
+      "declared_symbols": {
+        "changed": 52,
+        "inspection_errors": 0,
+        "lookup_errors": 0,
+        "matched": 604,
+        "missing": 296,
+        "resolved": 656,
+        "total": 952
+      },
+      "decorator_signatures": {
+        "changed": 0,
+        "inspection_errors": 0,
+        "lookup_errors": 0,
+        "matched": 5,
+        "missing": 0,
+        "resolved": 5,
+        "total": 5
+      },
+      "native_identities": {
+        "changed": 0,
+        "inspection_errors": 0,
+        "lookup_errors": 0,
+        "matched": 208,
+        "missing": 0,
+        "resolved": 208,
+        "total": 208
+      },
+      "roles": {
+        "changed": 0,
+        "inspection_errors": 0,
+        "lookup_errors": 0,
+        "matched": 22,
+        "missing": 0,
+        "resolved": 22,
+        "total": 22
+      },
+      "sdk_modules": {
+        "changed": 0,
+        "inspection_errors": 0,
+        "lookup_errors": 0,
+        "matched": 7,
+        "missing": 0,
+        "resolved": 7,
+        "total": 7
+      },
+      "sdk_symbols": {
+        "changed": 14,
+        "inspection_errors": 0,
+        "lookup_errors": 0,
+        "matched": 1328,
+        "missing": 0,
+        "resolved": 1342,
+        "total": 1342
+      }
+    }
+  },
+  "archived_declarations": {
+    "exit": 0,
+    "worker_exit": 0,
+    "measurement_complete": true,
+    "status": "match",
+    "file": "windows-rc-fda77283-declaration-bindings.json.gz",
+    "original_report_sha256": "f6e7e9f39716d0301c512d7ab6ac803e10525da196e2efe2933ba99435308eb2",
+    "compressed_sha256": "227ed067b18c50ccda7ad7552cdddfbf641ba1b13f8196f2094b94ac5bbadbeb",
+    "compressed_bytes": 8825,
+    "started_utc": "2026-12-21T12:21:30.8322582+00:00",
+    "finished_utc": "2026-12-21T12:21:39.4986734+00:00",
+    "counts_by_dialect": {
+      "modify": {
+        "total": 335,
+        "bound": 335,
+        "changed": 0,
+        "failures": 0,
+        "methods": {
+          "listener": {
+            "bound": 320,
+            "changed": 0,
+            "total": 320
+          },
+          "sub_command": {
+            "bound": 15,
+            "changed": 0,
+            "total": 15
+          }
+        },
+        "binding_checks": {
+          "MessageEdited": {
+            "bound": 335,
+            "changed": 0,
+            "total": 335
+          },
+          "NewMessage": {
+            "bound": 335,
+            "changed": 0,
+            "total": 335
+          },
+          "listener": {
+            "bound": 335,
+            "changed": 0,
+            "total": 335
+          },
+          "sub_command": {
+            "bound": 15,
+            "changed": 0,
+            "total": 15
+          }
+        }
+      },
+      "pyro": {
+        "total": 186,
+        "bound": 186,
+        "changed": 0,
+        "failures": 0,
+        "methods": {
+          "listener": {
+            "bound": 172,
+            "changed": 0,
+            "total": 172
+          },
+          "raw_listener": {
+            "bound": 1,
+            "changed": 0,
+            "total": 1
+          },
+          "sub_command": {
+            "bound": 13,
+            "changed": 0,
+            "total": 13
+          }
+        },
+        "binding_checks": {
+          "listener": {
+            "bound": 185,
+            "changed": 0,
+            "total": 185
+          },
+          "raw_listener": {
+            "bound": 1,
+            "changed": 0,
+            "total": 1
+          },
+          "sub_command": {
+            "bound": 13,
+            "changed": 0,
+            "total": 13
+          }
+        }
+      }
+    },
+    "totals": {
+      "total": 521,
+      "bound": 521,
+      "changed": 0
+    }
+  }
+}

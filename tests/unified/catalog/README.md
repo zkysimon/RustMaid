@@ -1,6 +1,8 @@
 # Catalog acceptance for the merged runtime
 
-Run the audit with the same Python environment that runs PagerMaid. It requires both pinned SDKs, the compiled native extension for that interpreter, and the four local ZIP files named below. Run the command from the source root.
+This document records the Python/C++ baseline at `12727dc2ca29`. Run the historical commands below from that revision. For the Rust application use the [mixed-plugin replay](../../../docs/rust-compatibility.md) and [Rust compatibility auditor](../../../crates/compat-audit/README.md).
+
+Run the historical audit with the same Python environment that runs that revision of PagerMaid. It requires both pinned SDKs, the compiled native extension for that interpreter, and the four local ZIP files named below. Run the command from the source root.
 
 ```sh
 python tests/unified/catalog_check.py --archives ../snapshots --candidate build/PagerMaid --report ../snapshots/merged.json

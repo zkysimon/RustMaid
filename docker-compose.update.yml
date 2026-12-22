@@ -1,11 +1,7 @@
-# Opt in with -f docker-compose.update.yml or use as docker-compose.override.yml.
+# Rebuild RustMaid from a separate checkout under the existing service key and mounts.
 services:
   pagermaid:
-    environment:
-      PAGERMAID_SOURCE_DIR: /opt/pagermaid-source
-    volumes:
-      - type: bind
-        source: "${PAGERMAID_SOURCE_DIR:?Set PAGERMAID_SOURCE_DIR to the host path of the PagerMaid source checkout or archive directory}"
-        target: /opt/pagermaid-source
-        bind:
-          create_host_path: false
+    build:
+      context: ${PAGERMAID_SOURCE_DIR:?Set PAGERMAID_SOURCE_DIR to the host path of the release source}
+      dockerfile: ${PAGERMAID_DOCKERFILE:-Dockerfile}
+      target: ${PAGERMAID_IMAGE_TARGET:-runtime}

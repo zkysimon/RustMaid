@@ -1,17 +1,29 @@
-# Helpers for the host-side installers and the container entrypoint.
+#!/usr/bin/env bash
+# Shared by the Bash installers in a source checkout or extracted core archive.
+release_dir() {
+    (cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+}
+
 enter_release() {
-    cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." || return 1
-    if [[ ! -f build.py || ! -f config.gen.yml || ! -f requirements.txt || ! -f pagermaid/__main__.py ]]; then
-        echo "请在 PagerMaid 源码或发布目录中运行脚本。" >&2
+    cd -- "$(release_dir)" || return 1
+    if [[ ! -f Cargo.toml && ! -x bin/rustmaid ]]; then
+        echo "Expected a RustMaid source checkout or binary release." >&2
         return 1
     fi
 }
 
-install_requirements() {
-    local python=$1 requirements=$2
-    if command -v uv >/dev/null; then
-        uv pip install --python "$python" -r "$requirements"
+native_binary() {
+    local candidate
+    if [[ -n ${PAGERMAID_BIN:-} ]]; then
+        candidate=$PAGERMAID_BIN
+    elif [[ -f Cargo.toml ]]; then
+        candidate=${CARGO_TARGET_DIR:-target}/release/rustmaid
     else
-        "$python" -m pip install -r "$requirements"
+        candidate=bin/rustmaid
     fi
+    if [[ ! -x $candidate || -d $candidate ]]; then
+        echo "Missing $candidate. Unpack the core archive, run 'cargo build --locked --release -p rustmaid' in the source checkout, or set PAGERMAID_BIN." >&2
+        return 1
+    fi
+    printf '%s/%s\n' "$(cd -- "$(dirname -- "$candidate")" && pwd -P)" "$(basename -- "$candidate")"
 }

@@ -1,6 +1,6 @@
 # PagerMaid compatibility probe
 
-This directory contains historical controls and pinned archive fixtures. For the current **single application**, run [the unified suite](../run.py), [the mixed catalog audit](../unified/catalog/README.md) or [the API surface check](../unified/surface.md). The separate-runtime measurements below are reference observations.
+These measurements describe the Python/C++ baseline at `12727dc2ca29`. Run historical commands from a separate checkout of that revision. The Rust release is checked with the [mixed-plugin replay](../../docs/rust-compatibility.md) and the [Rust compatibility auditor](../../crates/compat-audit/README.md).
 
 Run from the workspace root with a Python environment containing the selected backend’s release dependencies, including its Telegram SDK fork. The reference and candidate must both be standalone deployment trees. The v1.5.14 baselines used here are Pyro commit `35fff9bd` and Modify commit `96b7e623`.
 

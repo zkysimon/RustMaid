@@ -1,0 +1,276 @@
+{
+  "baseline_product_sha256": "cb1a3cb85675956643728f516e34061303346348d1e7a13b691047aedc72541b",
+  "product_sha256": "136ef839f95f2dd7d6e6cd8df8e9f53263934911be5802447e47caac9d1cacb9",
+  "first_party_runtime_python": {
+    "files": 3,
+    "nonblank_noncomment_lines": 298
+  },
+  "platforms": {
+    "linux-x86_64": {
+      "profile": "debug",
+      "programs_sha256": {
+        "pagermaid": "de05e3a5e7ca0b0f1f3ac34f8e83f9d2822560c59b476b2b5d5deb527eef9d34",
+        "pagermaid-legacy-host": "bc17f607e599f55b8fc1e8215e1ab59c3f9b511403125522f6c2e719d2528f56",
+        "pagermaid-compat-audit": "df37391ed95a02ccb083eebb9fb43defb3be4a4302ba9297f265654708c144be"
+      },
+      "strict_audit": {
+        "exit": 1,
+        "baseline": "rust-tests/observed/linux-worker-audit.json.gz",
+        "raw_sha256": "e7f4ccfcbfeb6f5bfa70b5dbe6ed0ffce109050d4f66759bf3f4b5d2a5f3e1ed",
+        "declared_symbols": {
+          "pyro": {
+            "before": {
+              "resolved": 365,
+              "matched": 342,
+              "changed": 23,
+              "missing": 160,
+              "total": 525
+            },
+            "after": {
+              "resolved": 366,
+              "matched": 343,
+              "changed": 23,
+              "missing": 159,
+              "total": 525
+            },
+            "restored": {
+              "execution": "async",
+              "kind": "function",
+              "signature": {
+                "parameters": []
+              }
+            },
+            "matched_now": true
+          },
+          "modify": {
+            "before": {
+              "resolved": 291,
+              "matched": 278,
+              "changed": 13,
+              "missing": 136,
+              "total": 427
+            },
+            "after": {
+              "resolved": 292,
+              "matched": 279,
+              "changed": 13,
+              "missing": 135,
+              "total": 427
+            },
+            "restored": {
+              "execution": "async",
+              "kind": "function",
+              "signature": {
+                "parameters": []
+              }
+            },
+            "matched_now": true
+          }
+        },
+        "total_declared": {
+          "before": {
+            "resolved": 656,
+            "matched": 620,
+            "changed": 36,
+            "missing": 296,
+            "total": 952
+          },
+          "after": {
+            "resolved": 658,
+            "matched": 622,
+            "changed": 36,
+            "missing": 294,
+            "total": 952
+          }
+        },
+        "only_new_exact_match_in_each_dialect": "pagermaid.common.reload:load_all",
+        "unrelated_group_count_deltas": 0
+      },
+      "declarations": {
+        "exit": 0,
+        "raw_sha256": "a1b03e9f762b6538442dee6de5fd80ee17803057dcc2e8fd1e9ec9355a96830c",
+        "by_dialect": {
+          "pyro": {
+            "total": 186,
+            "bound": 186,
+            "changed": 0
+          },
+          "modify": {
+            "total": 335,
+            "bound": 335,
+            "changed": 0
+          }
+        }
+      },
+      "real_sdk_replay": {
+        "tests_passed": 2,
+        "failed": 0,
+        "ignored": 0,
+        "log_sha256": "7646e9dd6bb2ef253af0eea6737af8958163036737d505eed83ec78d35298e0b",
+        "editions": {
+          "v1_callback_message_ids_per_sdk": [
+            1,
+            4
+          ],
+          "v2_callback_message_ids_per_sdk": [
+            6,
+            8
+          ]
+        },
+        "expected_and_observed_state_rpcs": 8,
+        "listed_plugin_imports": 1,
+        "listed_plugin_callback_message_ids": [
+          4,
+          6
+        ]
+      },
+      "output_directory": "build/verification-load-all/linux/final",
+      "workspace": {
+        "passed": 211,
+        "failed": 0,
+        "ignored": 0,
+        "command": "cargo test --frozen --workspace --no-fail-fast -- --include-ignored",
+        "log_sha256": "ad3f77f9ed9c5142e12b6905c182313d438dad11e54d645ed21deb6f658ae401"
+      },
+      "archived_plugins_mixed_actions": 5,
+      "environment": {
+        "python": "3.10.22",
+        "pyrogram": "2.0.155.dev10",
+        "telethon": "1.45.0"
+      }
+    },
+    "windows-x86_64-msvc": {
+      "profile": "debug",
+      "programs_sha256": {
+        "pagermaid.exe": "94ae109d0ded37512e96d04450e5d90f2d98374db2ded66eef3f7eae6a21311e",
+        "pagermaid-legacy-host.exe": "3a78f5bfbcba575497ae93619edbbb80bca998b0bc55e8aa0dc13c27fd4f593d",
+        "pagermaid-compat-audit.exe": "23c59e22850a90e723cf2a9cc8b0a17112ce58675c8193a6eb4e58aac94e3424"
+      },
+      "strict_audit": {
+        "exit": 1,
+        "baseline": "rust-tests/observed/windows-rc-cb1a3cb8-worker-audit.json.gz",
+        "raw_sha256": "820196ffcb60ed6074d886444e13fa636cc1c22f75e8c6b13699b6bc761a8fa5",
+        "declared_symbols": {
+          "pyro": {
+            "before": {
+              "resolved": 365,
+              "matched": 338,
+              "changed": 27,
+              "missing": 160,
+              "total": 525
+            },
+            "after": {
+              "resolved": 366,
+              "matched": 339,
+              "changed": 27,
+              "missing": 159,
+              "total": 525
+            },
+            "restored": {
+              "execution": "async",
+              "kind": "function",
+              "signature": {
+                "parameters": []
+              }
+            },
+            "matched_now": true
+          },
+          "modify": {
+            "before": {
+              "resolved": 291,
+              "matched": 274,
+              "changed": 17,
+              "missing": 136,
+              "total": 427
+            },
+            "after": {
+              "resolved": 292,
+              "matched": 275,
+              "changed": 17,
+              "missing": 135,
+              "total": 427
+            },
+            "restored": {
+              "execution": "async",
+              "kind": "function",
+              "signature": {
+                "parameters": []
+              }
+            },
+            "matched_now": true
+          }
+        },
+        "total_declared": {
+          "before": {
+            "resolved": 656,
+            "matched": 612,
+            "changed": 44,
+            "missing": 296,
+            "total": 952
+          },
+          "after": {
+            "resolved": 658,
+            "matched": 614,
+            "changed": 44,
+            "missing": 294,
+            "total": 952
+          }
+        },
+        "only_new_exact_match_in_each_dialect": "pagermaid.common.reload:load_all",
+        "unrelated_group_count_deltas": 0
+      },
+      "declarations": {
+        "exit": 0,
+        "raw_sha256": "808c67f3c2dc5444c0da41284b09c2d67a80d57e495180db41719a71d8f90153",
+        "by_dialect": {
+          "pyro": {
+            "total": 186,
+            "bound": 186,
+            "changed": 0
+          },
+          "modify": {
+            "total": 335,
+            "bound": 335,
+            "changed": 0
+          }
+        }
+      },
+      "real_sdk_replay": {
+        "tests_passed": 2,
+        "failed": 0,
+        "ignored": 0,
+        "log_sha256": "21d98a346d3b5a331ac87d98b923c51e10e6155e9d46ff0893acfc13dabf3e69",
+        "editions": {
+          "v1_callback_message_ids_per_sdk": [
+            1,
+            4
+          ],
+          "v2_callback_message_ids_per_sdk": [
+            6,
+            8
+          ]
+        },
+        "expected_and_observed_state_rpcs": 8,
+        "listed_plugin_imports": 1,
+        "listed_plugin_callback_message_ids": [
+          4,
+          6
+        ]
+      },
+      "output_directory": "build/verification-load-all/windows/final",
+      "environment": {
+        "python": "3.13.15",
+        "pyrogram": "2.0.155.dev10",
+        "telethon": "1.45.0"
+      },
+      "archived_plugins_mixed_actions": 5
+    }
+  },
+  "verified_source_paths": 257,
+  "commands": [
+    "cargo build --frozen -p pagermaid -p pagermaid-legacy-host -p pagermaid-compat-audit",
+    "cargo test --frozen -p pagermaid --test legacy_load_all -- --include-ignored --nocapture",
+    "pagermaid-compat-audit --reference-repo . --legacy-host PATH_TO_WORKER --report surface.json",
+    "pagermaid-compat-audit --reference-repo . --legacy-host PATH_TO_WORKER --archives PATH_TO_PINNED_ZIPS --report declarations.json"
+  ]
+}

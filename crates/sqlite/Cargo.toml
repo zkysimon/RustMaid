@@ -1,0 +1,16 @@
+[package]
+name = "pagermaid-sqlite"
+description = "Shared SQLite initialization for account storage, application data and backups"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libsql = { version = "=0.10.0", default-features = false, features = ["core"] }
+rusqlite = { package = "libsql-rusqlite", version = "=0.10.0", features = ["backup"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

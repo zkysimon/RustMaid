@@ -1,0 +1,494 @@
+//! App-side JSON-lines connection to one optional legacy worker process.
+//!
+//! Clones share that process. A hot reload awaits its pre-hook before starting
+//! the replacement. An already submitted handler can finish and make RPCs after its
+//! caller drops the dispatch future. Each connection writes a request at most
+//! once and never replays work. A timeout on a submitted dispatch retires the
+//! worker because the protocol cannot cancel or confirm its effects.
+
+mod session;
+mod startup;
+mod wire;
+
+pub use startup::{RegistrationSnapshot, StartupIssue};
+
+use std::ffi::OsStr;
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use pagermaid_model::{Action, Event};
+pub use pagermaid_router::{Propagation, Registration};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::time::Instant;
+
+const MAX_DISPATCHES: usize = 32;
+const MAX_HEARTBEATS: usize = 1;
+const MAX_LIFECYCLES: usize = 1;
+const MAX_RPCS: usize = 16;
+// The host includes the terminating newline in its 16 MiB limit.
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+const QUEUED_BYTES: usize = 32 * 1024 * 1024;
+
+type RpcFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
+type Invoker = Arc<dyn Fn(Action) -> RpcFuture + Send + Sync>;
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum ClientError {
+    #[error("could not start the legacy worker: {0}")]
+    Launch(String),
+    #[error("legacy worker transport: {0}")]
+    Transport(String),
+    #[error("invalid legacy worker protocol: {0}")]
+    Protocol(String),
+    #[error("legacy worker timed out during {0}")]
+    Timeout(&'static str),
+    #[error("legacy worker is shutting down")]
+    Closed,
+    #[error("legacy worker is at capacity")]
+    Busy,
+    #[error("legacy protocol frame exceeds 16 MiB")]
+    FrameTooLarge,
+    #[error("legacy handler failed: {0}")]
+    Remote(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct DispatchResult {
+    pub actions: Vec<Action>,
+    pub stop: bool,
+    /// Supplied when the worker distinguishes an SDK filter miss or an explicit continue.
+    #[serde(default)]
+    pub propagation: Option<Propagation>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Timeouts {
+    pub startup: Duration,
+    pub dispatch: Duration,
+    pub rpc: Duration,
+    pub write: Duration,
+    /// Time to exit after EOF before forcefully stopping the process.
+    pub shutdown: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            startup: Duration::from_secs(30),
+            dispatch: Duration::from_secs(120),
+            rpc: Duration::from_secs(60),
+            write: Duration::from_secs(15),
+            shutdown: Duration::from_secs(2),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum WorkerStartup {
+    /// Run the facade's startup lifecycle after reporting ready.
+    Initial,
+    /// Import plugins and report ready, then await a Reloaded lifecycle request.
+    StagedReload,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReloadPhase {
+    ReloadPre,
+    Reloaded,
+}
+
+#[derive(Clone)]
+pub struct LegacyClient(Arc<Client>);
+
+struct Capacity {
+    slots: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+}
+
+impl Capacity {
+    fn new(slots: usize, bytes: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(slots)),
+            bytes: Arc::new(Semaphore::new(bytes)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RequestTiming {
+    Callback(Option<Instant>),
+    Heartbeat(Duration),
+    Lifecycle,
+}
+
+impl RequestTiming {
+    fn callback(budget: Option<Duration>) -> Self {
+        Self::Callback(budget.and_then(|duration| Instant::now().checked_add(duration)))
+    }
+}
+
+struct Client {
+    startup: startup::Startup,
+    requests: mpsc::Sender<session::Request>,
+    stop: watch::Sender<bool>,
+    exit: watch::Receiver<Option<session::Exit>>,
+    callbacks: Capacity,
+    heartbeats: Capacity,
+    lifecycle: Capacity,
+    next_id: Mutex<u64>,
+    timeouts: Timeouts,
+}
+
+impl LegacyClient {
+    /// Launch PROGRAM --root ROOT and wait for its registration snapshot.
+    /// The asynchronous invoker handles each worker RPC on a separate Tokio task.
+    pub async fn start<F, Fut>(
+        program: impl AsRef<OsStr>,
+        root: impl AsRef<Path>,
+        invoke: F,
+    ) -> Result<Self, ClientError>
+    where
+        F: Fn(Action) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        Self::start_with_timeouts(program, root, Timeouts::default(), invoke).await
+    }
+
+    pub async fn start_with_timeouts<F, Fut>(
+        program: impl AsRef<OsStr>,
+        root: impl AsRef<Path>,
+        timeouts: Timeouts,
+        invoke: F,
+    ) -> Result<Self, ClientError>
+    where
+        F: Fn(Action) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        Self::start_generation(program, root, timeouts, WorkerStartup::Initial, invoke).await
+    }
+
+    pub async fn start_generation<F, Fut>(
+        program: impl AsRef<OsStr>,
+        root: impl AsRef<Path>,
+        timeouts: Timeouts,
+        startup: WorkerStartup,
+        invoke: F,
+    ) -> Result<Self, ClientError>
+    where
+        F: Fn(Action) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        let mut command = Command::new(program);
+        // Keep PROGRAM --root ROOT compatible with workers using the original handshake.
+        const STAGED: &str = "PAGERMAID_LEGACY_STAGED_RELOAD";
+        match startup {
+            WorkerStartup::Initial => command.env_remove(STAGED),
+            WorkerStartup::StagedReload => command.env(STAGED, "1"),
+        };
+        let child = command
+            .arg("--root")
+            .arg(root.as_ref())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| ClientError::Launch(error.to_string()))?;
+
+        let (requests, receiver) = mpsc::channel(MAX_DISPATCHES + MAX_HEARTBEATS + MAX_LIFECYCLES);
+        let (stop, stopping) = watch::channel(false);
+        let (finished, exit) = watch::channel(None);
+        let (ready, startup) = oneshot::channel();
+        let invoke: Invoker = Arc::new(move |action| Box::pin(invoke(action)));
+        let worker = session::Worker::new(receiver, invoke, timeouts);
+
+        // Dropping the startup future also drops the last stop sender. The
+        // supervisor owns the process until it has been stopped and reaped.
+        tokio::spawn(worker.supervise(child, ready, stopping, finished));
+        let startup = startup.await.map_err(|_| ClientError::Closed)??;
+        Ok(Self(Arc::new(Client {
+            startup,
+            requests,
+            stop,
+            exit,
+            callbacks: Capacity::new(MAX_DISPATCHES, QUEUED_BYTES),
+            // A ping with a u64 ID fits in 42 bytes. Allow an acknowledged
+            // frame to finish flushing while the next probe is admitted.
+            heartbeats: Capacity::new(MAX_HEARTBEATS, 128),
+            lifecycle: Capacity::new(MAX_LIFECYCLES, 256),
+            next_id: Mutex::new(1),
+            timeouts,
+        })))
+    }
+
+    pub fn registrations(&self) -> &[Registration] {
+        &self.0.startup.registrations
+    }
+
+    /// Per-plugin startup failures in wire order. An omitted issues list is
+    /// empty. Strict loaders can check this slice before publishing the routes.
+    /// The client accepts up to 4,096 issues, with 1 KiB per plugin ID and
+    /// 16 KiB per error message, within the overall ready-frame limit.
+    pub fn issues(&self) -> &[StartupIssue] {
+        &self.0.startup.issues
+    }
+
+    /// True once this generation stops accepting work, including during cleanup.
+    pub fn is_closed(&self) -> bool {
+        *self.0.stop.borrow() || self.0.requests.is_closed()
+    }
+
+    /// Queue one invocation. Busy means the frame was never submitted.
+    /// A transport failure or timeout can leave its remote outcome unknown.
+    pub async fn dispatch(
+        &self,
+        plugin: &str,
+        handler: &str,
+        event: &Event,
+    ) -> Result<DispatchResult, ClientError> {
+        self.dispatch_matched(plugin, handler, event, None, None)
+            .await
+    }
+
+    /// Pass the router's matched prefix and command spelling alongside the
+    /// original event. Supply both for a command match, or neither for a listener.
+    pub async fn dispatch_matched(
+        &self,
+        plugin: &str,
+        handler: &str,
+        event: &Event,
+        matched_prefix: Option<&str>,
+        matched_command: Option<&str>,
+    ) -> Result<DispatchResult, ClientError> {
+        self.dispatch_with_packet(
+            plugin,
+            handler,
+            event,
+            (matched_prefix, matched_command),
+            None,
+            Some(self.0.timeouts.dispatch),
+        )
+        .await
+    }
+
+    /// Invoke one handler for a delivery previously identified by the caller.
+    /// Reuse its packet ID for observation and all handlers of this input.
+    pub async fn dispatch_packet(
+        &self,
+        plugin: &str,
+        handler: &str,
+        event: &Event,
+        matched_prefix: Option<&str>,
+        matched_command: Option<&str>,
+        packet_id: u64,
+    ) -> Result<DispatchResult, ClientError> {
+        self.dispatch_packet_with_timeout(
+            plugin,
+            handler,
+            event,
+            matched_prefix,
+            matched_command,
+            packet_id,
+            Some(self.0.timeouts.dispatch),
+        )
+        .await
+    }
+
+    /// Apply the caller's callback budget to this invocation, including queue
+    /// time. None lets it await future events until completion or worker exit.
+    /// Pipe writes and RPC invocations retain their independent deadlines.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_packet_with_timeout(
+        &self,
+        plugin: &str,
+        handler: &str,
+        event: &Event,
+        matched_prefix: Option<&str>,
+        matched_command: Option<&str>,
+        packet_id: u64,
+        budget: Option<Duration>,
+    ) -> Result<DispatchResult, ClientError> {
+        self.dispatch_with_packet(
+            plugin,
+            handler,
+            event,
+            (matched_prefix, matched_command),
+            Some(packet_id),
+            budget,
+        )
+        .await
+    }
+
+    async fn dispatch_with_packet(
+        &self,
+        plugin: &str,
+        handler: &str,
+        event: &Event,
+        matched: (Option<&str>, Option<&str>),
+        packet_id: Option<u64>,
+        budget: Option<Duration>,
+    ) -> Result<DispatchResult, ClientError> {
+        let (matched_prefix, matched_command) = matched;
+        if matched_prefix.is_some() != matched_command.is_some() {
+            return Err(ClientError::Protocol(
+                "matched_prefix and matched_command must be paired".into(),
+            ));
+        }
+        self.request(RequestTiming::callback(budget), |id| {
+            wire::Outgoing::Dispatch {
+                id,
+                packet_id,
+                plugin,
+                handler,
+                event,
+                matched_prefix,
+                matched_command,
+            }
+        })
+        .await
+    }
+
+    /// Deliver an update to the worker's conversation waiters.
+    pub async fn observe(&self, event: &Event) -> Result<DispatchResult, ClientError> {
+        self.observe_with_packet(event, None).await
+    }
+
+    /// Observe one delivery. The caller supplies a fresh packet ID for each
+    /// input, even when consecutive events have identical contents.
+    pub async fn observe_packet(
+        &self,
+        event: &Event,
+        packet_id: u64,
+    ) -> Result<DispatchResult, ClientError> {
+        self.observe_with_packet(event, Some(packet_id)).await
+    }
+
+    async fn observe_with_packet(
+        &self,
+        event: &Event,
+        packet_id: Option<u64>,
+    ) -> Result<DispatchResult, ClientError> {
+        self.request(
+            RequestTiming::callback(Some(self.0.timeouts.dispatch)),
+            |id| wire::Outgoing::Observe {
+                id,
+                packet_id,
+                event,
+            },
+        )
+        .await
+    }
+
+    /// Await a lifecycle hook on the worker loop alongside pending callbacks and RPCs.
+    pub async fn reload_phase(&self, phase: ReloadPhase) -> Result<(), ClientError> {
+        if !self.0.startup.reload_hooks {
+            return Ok(());
+        }
+        // Keep the predecessor serving if its pre-hook takes too long. Its one
+        // dedicated slot stays charged until the hook answers or the worker exits.
+        let hook = self.request(RequestTiming::Lifecycle, |id| wire::Outgoing::Lifecycle {
+            id,
+            phase,
+        });
+        let response = tokio::time::timeout(self.0.timeouts.startup, hook)
+            .await
+            .map_err(|_| ClientError::Timeout("lifecycle hook"))??;
+        if !response.actions.is_empty() || response.stop || response.propagation.is_some() {
+            return Err(ClientError::Protocol(
+                "expected an empty lifecycle result".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Probe the worker's event loop on one reserved slot. A concurrent probe
+    /// can return Busy. The reply deadline starts when the ping has been written.
+    /// A missed reply retires the generation even if the caller stops waiting.
+    pub async fn heartbeat(&self, timeout: Duration) -> Result<(), ClientError> {
+        let result = self
+            .request(RequestTiming::Heartbeat(timeout), |id| {
+                wire::Outgoing::Ping { id }
+            })
+            .await;
+        if result.is_err() && self.0.requests.is_closed() {
+            let exit = self.exit().await?;
+            exit.cleanup?;
+            return Err(exit.cause);
+        }
+        result.map(|_| ())
+    }
+
+    async fn request<'a>(
+        &self,
+        timing: RequestTiming,
+        message: impl FnOnce(u64) -> wire::Outgoing<'a>,
+    ) -> Result<DispatchResult, ClientError> {
+        let client = &self.0;
+        if *client.stop.borrow() {
+            return Err(ClientError::Closed);
+        }
+        if let Some(exit) = &*client.exit.borrow() {
+            return Err(exit.cause.clone());
+        }
+        let capacity = match timing {
+            RequestTiming::Callback(_) => &client.callbacks,
+            RequestTiming::Heartbeat(_) => &client.heartbeats,
+            RequestTiming::Lifecycle => &client.lifecycle,
+        };
+        let slot = capacity
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ClientError::Busy)?;
+        let id = {
+            let mut next = client.next_id.lock().expect("dispatch ID lock");
+            let id = *next;
+            *next = id
+                .checked_add(1)
+                .ok_or_else(|| ClientError::Protocol("dispatch ID space exhausted".into()))?;
+            id
+        };
+        let frame = wire::Frame::encode(&message(id), &capacity.bytes)?;
+        let (reply, result) = oneshot::channel();
+        let request = session::Request {
+            id,
+            frame,
+            reply,
+            timing,
+            slot,
+        };
+        match client.requests.try_send(request) {
+            Ok(()) => match result.await {
+                Ok(result) => result,
+                Err(_) => Err(self.exit().await?.cause),
+            },
+            Err(mpsc::error::TrySendError::Full(_)) => Err(ClientError::Busy),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(self.exit().await?.cause),
+        }
+    }
+
+    /// Stop admission, cancel RPC invocations, close the pipes, and reap the
+    /// child. All clones observe shutdown. Repeated calls await the same cleanup.
+    pub async fn shutdown(&self) -> Result<(), ClientError> {
+        self.0.stop.send_replace(true);
+        self.exit().await?.cleanup
+    }
+
+    async fn exit(&self) -> Result<session::Exit, ClientError> {
+        let mut exit = self.0.exit.clone();
+        let status = exit
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| ClientError::Closed)?;
+        Ok(status.as_ref().expect("waited for worker exit").clone())
+    }
+}

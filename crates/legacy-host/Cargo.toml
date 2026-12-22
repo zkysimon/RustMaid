@@ -1,0 +1,31 @@
+[package]
+name = "pagermaid-legacy-host"
+description = "Optional CPython worker for Pyrogram and Telethon plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "pagermaid-legacy-host"
+path = "src/main.rs"
+# The integration suite drives the shipped process through its real stdio pipes.
+test = false
+
+[dependencies]
+anyhow.workspace = true
+pagermaid-backup = { path = "../backup" }
+base64.workspace = true
+clap.workspace = true
+pagermaid-legacy-facade = { path = "../legacy-facade" }
+pagermaid-model.workspace = true
+pagermaid-sqlite = { path = "../sqlite" }
+pyo3 = { version = "0.24", features = ["auto-initialize"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

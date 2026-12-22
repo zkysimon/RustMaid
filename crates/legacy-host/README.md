@@ -1,0 +1,59 @@
+# Legacy worker
+
+Build `cargo build -p pagermaid-legacy-host` with CPython development headers/import library available to PyO3. The worker is a separate executable. The main application can run without CPython. Install the pinned SDKs and facade services with `python -m pip install -r crates/legacy-host/requirements.txt` and add the dependencies of the plugins you enable. The two TeamPGM SDK distributions use TL layer 233.
+
+The operating system must be able to load the selected CPython shared library at startup. On Windows, put the directory containing `python3XY.dll` on `PATH`. On Linux, install `libpython` in the loader's search path. For standalone CPython distributions, `PYTHONHOME` can identify the matching base installation. `PYO3_PYTHON` selects the build interpreter. For a virtual environment, set `VIRTUAL_ENV` to its directory when starting the executable. The worker adds that environment's site-packages, including .pth files.
+
+## Wire protocol
+
+Launch `pagermaid-legacy-host --root <instance-path>` with pipes for stdin and stdout. All frames are UTF-8 JSON objects terminated by LF. Plugin output, including file descriptor 1 and inherited child process stdout, goes to stderr. Plugin reads of process stdin see EOF. Drain stderr separately.
+
+| Direction | Frame |
+| --- | --- |
+| Worker → parent on successful discovery | `{"type":"ready","registrations":[{"plugin":"example","handler":"0","dialect":"pyro","command":"ping","kind":"message","sudo":false}]}` |
+| Parent → worker | `{"type":"dispatch","id":12,"plugin":"example","handler":"0","event":{"id":7,"chat_id":-123,"sender_id":42,"text":".ping","outgoing":true,"kind":"message"}}` |
+| Parent → worker event-loop probe | `{"type":"ping","id":13}` returns `{"type":"result","id":13,"actions":[],"stop":false}` from the asyncio loop |
+| Parent → worker before routing each update | `{"type":"observe","id":11,"event":{"id":7,"chat_id":-123,"text":"answer","kind":"message"}}` |
+| Worker → parent after dispatch or observation | `{"type":"result","id":12,"actions":[],"stop":false}` or `{"type":"error","id":12,"error":"..."}` |
+| Worker → parent during SDK calls | `{"type":"rpc","id":1,"action":{"op":"raw","chat_id":0,"text":"","extra":{"tl":"...","dc_id":2}}}` |
+| Parent → worker | `{"type":"rpc_result","id":1,"value":{"tl":"..."}}` or `{"type":"rpc_result","id":1,"error":{"code":400,"message":"MESSAGE_ID_INVALID","method":"messages.editMessage"}}` |
+
+`observe` and `dispatch` accept an optional unsigned 64-bit `packet_id`. Give all frames for one incoming update the same packet ID and allocate a fresh one for the next update, even when the update bytes repeat. The worker shares SDK views and observes waiters once per packet in a 32-entry cache. Older callers use a separate contents-hash key space.
+
+Workers advertising `"reload_hooks":true` in their ready frame accept `{"type":"lifecycle","id":14,"phase":"reload_pre"}` on the old worker and `"phase":"reloaded"` on the staged replacement. Each replies with a correlated empty result after its hooks complete. The parent sets `PAGERMAID_LEGACY_STAGED_RELOAD=1` only when launching a replacement. That worker waits for activation before serving updates.
+
+For command dispatch, optional top-level `matched_prefix` and `matched_command` strings carry the router's matched spellings, including aliases. Supply both together. The facade uses them for the SDK match object and plugin arguments.
+
+The parent observes each update so conversations can receive replies even when there is no matching handler. On SDK filter misses and explicit continuation, results also carry `"propagation":"skipped"` or `"propagation":"continue"`. A normal callback returns `stop:false` and a stop-propagation exception returns `stop:true`. A dispatch for an unknown registration returns a correlated error. Each frame can occupy at most 16 MiB including its terminating LF.
+
+The two directions allocate independent unsigned 64-bit request IDs. Service RPCs while waiting for dispatch. Multiple handlers and calls may be outstanding at once and may finish in any order. The worker accepts up to 16 outstanding SDK RPCs. A call beyond that limit raises RuntimeError before a frame is sent. The reply must echo the corresponding ID. Use exactly one of `value` and `error`. A Telegram RPC code and wire message produce the native SDK exception for the original request. The worker also accepts the Rust backend's normalized `name` and numeric `value` fields or its formatted RPC error string. Other error strings become Python RuntimeError exceptions. `extra.tl` is standard base64 of a serialized boxed request, and `value.tl` contains the serialized response bytes. The response uses the request's result type (including vectors). Absent `dc_id` selects the primary DC. Completed RPCs have already taken effect and do not appear in `result.actions`. Never automatically replay unacknowledged sends after a disconnect.
+
+The optional `event.raw` object accepts `tl` (one boxed update), `users` and `chats` (arrays of boxed entities), all standard base64. `self_id` and `dc_id` can supply account metadata. For message and edited-message fixtures without wire data the worker constructs native update and entity objects from marked peer IDs, direction, text, and optional topic ID. A raw-only update requires wire data. A bounded cache retains previously delivered peer metadata for subsequent sparse updates. Both managed clients use in-memory sessions. A plugin can explicitly read or export local SQLite files with `pagermaid.utils.SessionConvert`. The conversion runs offline and leaves the managed account connected as before.
+
+Plugin discovery loads enabled Python files and packages from the instance's `plugins/` directory. Renaming `foo.py` to `foo.py.disabled` disables it at the next discovery. The optional `data/plugin_dialects.json` maps plugin IDs to `pyro` or `modify`. The facade receives one shared managed client of each SDK type through `bridge.pyro` and `bridge.modify`. The ready frame contains the installed routes. If individual plugins fail discovery, it also includes an `issues` array, for example `[{"family":"legacy","plugin":"broken","error":"RuntimeError: import failed"}]`. Registrations from failed imports are rolled back. A failure in global discovery or configuration exits the worker before it emits `ready`. Startup and load hooks run on the managed loop and can immediately call the parent. Dispatch waits for startup to finish. On EOF the worker cancels outstanding handlers and RPC futures, runs shutdown hooks and closes the SDK's in-memory storage. Startup failure exits nonzero with diagnostics on stderr. A supervisor should apply its own deadline to callbacks and kill/restart an unresponsive process.
+
+The SDKs serialize ordinary sends, edits, media chunks and raw calls through the same RPC endpoint. Secondary DC requests carry `dc_id`. CDN redirects requiring a separate CDN session raise `NotImplementedError`. Callback-created asyncio tasks inherit forum context for sends to the originating topic.
+
+## Account lifecycle
+
+Explicit SDK lifecycle calls use ordinary RPC frames with `op` equal to `account.status`, `account.connect`, `account.start`, `account.disconnect` or `account.logout`, and an empty `extra` object. Return a status object such as `{"state":"paused","authorized":true,"connected":false,"self_id":42}`. The first three fields are required. The `initialized` flag reports whether the update loop is running. Pyrogram `initialize()` requests `account.start` for a connected client and returns `None` when the parent confirms `connected`, `authorized` and `initialized` are all true. Other operations accept replies that omit `initialized`. Both SDK views change on acknowledgement. Pyrogram stop pauses the parent connection. Start returns the calling client, Pyrogram connect returns the authorization flag, and Telethon connect and disconnect return None. Telethon logout returns False for a Telegram RPC rejection. Other transport failures reach the caller as exceptions. Logout success clears the SDK identity and peer caches.
+
+Entering a context borrows the running account or requests a start if needed. Exiting a borrowed context releases the scope. Ordinary discovery and dispatch use the already-managed account. Explicit status checks reach the parent, and synchronous callers run lifecycle transactions on the worker's owner loop.
+
+## Plugin loading
+
+A Pyro or Modify plugin can import `load_all` and `reload_all` from `pagermaid.common.reload`. Both are zero-argument coroutines returning `None`.
+
+- `await load_all()` uses the current plugin list and the worker's module cache. Newly listed enabled entrypoints publish their actual registrations to the parent over the existing RPC connection. The `pagermaid.registrations` operation carries the full `registrations` and `issues` arrays. The parent validates that additions belong to the current worker and preserves in-flight packets' routing tables. The loader refreshes the local plugin catalog, then awaits load-success and startup hooks in that order. Repeated calls keep existing modules and callbacks. Adding a file on disk alone does not select it for this pass.
+- `await reload_all()` from an authorized callback performs a hot reload. The current worker runs reload-pre hooks before the replacement imports plugin code. The replacement runs load-success hooks. The original packet finishes on its own registrations, and subsequent updates use the newly published handlers.
+- A lifecycle call nested inside a running lifecycle hook, including a child task awaited by that hook, returns immediately. Independent calls to `load_all()` are serialized on the worker loop.
+
+The integration test uses both actual import paths and SDK callbacks. Run it with the matching app, legacy worker and pinned Python environment using `cargo test -p rustmaid --test legacy_load_all -- --ignored --nocapture`. [Lifecycle regression](../app/tests/legacy_load_all.rs)
+
+## Framework calls
+
+`await bridge.wire.framework("query", method, params)` sends `op:"pagermaid.query"`. Queries can run in startup hooks. The command form sends `op:"pagermaid.command"` and requires a live dispatch with a parent-issued packet ID. Both carry `extra:{"method":"...","params":{...}}`, with `packet_id` added by the worker when the active scope supplies it. The parent authorizes commands against the original packet and validates the method allowlist. A command from a detached task after its handler completes raises PermissionError.
+
+The Rust modules own IPC, correlation, native event construction, TL codecs and peer caching. [compat/python/sdk.py](../../compat/python/sdk.py) contains the coroutine adapters for the pinned SDKs and the managed asyncio loop.
+
+Run the SDK integration test in an environment containing the optional dependencies with `cargo test -p pagermaid-legacy-host --test worker -- --ignored`. It exercises interleaved RPCs, structured errors, native raw update decoding, an incoming conversation reply, plugin stdout and stdin isolation, and cancellation on EOF.

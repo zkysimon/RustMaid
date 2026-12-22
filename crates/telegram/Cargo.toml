@@ -1,0 +1,21 @@
+[package]
+name = "pagermaid-telegram"
+description = "Single-account Telegram transport for PagerMaid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+grammers-client = { version = "=0.12.0", default-features = false, features = ["proxy"] }
+grammers-session = { version = "=0.12.0", features = ["sqlite-storage"] }
+libsql = { version = "=0.10.0", default-features = false, features = ["core"] }
+pagermaid-model.workspace = true
+rand = "0.9"
+rpassword = "7"
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "fs"] }

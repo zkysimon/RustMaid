@@ -1,28 +1,36 @@
-# 容器内自更新可选用 docker-compose.update.yml，配置方法见 utils/docker.md。
 services:
+  # Keep the service key used by existing containers and storage overrides.
   pagermaid:
+    image: rustmaid-local:${COMPOSE_PROJECT_NAME}
+    pull_policy: never
     build:
       context: .
       dockerfile: ${PAGERMAID_DOCKERFILE:-Dockerfile}
-    container_name: ${PAGERMAID_CONTAINER:-pagermaid}
-    hostname: ${PAGERMAID_CONTAINER:-pagermaid}
-    restart: always
+      target: ${PAGERMAID_IMAGE_TARGET:-runtime}
+    container_name: ${PAGERMAID_CONTAINER:-rustmaid}
+    hostname: ${PAGERMAID_CONTAINER:-rustmaid}
+    user: "${PAGERMAID_UID:-10001}:${PAGERMAID_GID:-10001}"
+    init: true
+    restart: unless-stopped
     stdin_open: true
     tty: true
     volumes:
-      - ./data:/pagermaid/workdir/data
-      - ./plugins:/pagermaid/workdir/plugins
-      # - ./languages/custom.yml:/pagermaid/workdir/languages/custom.yml:ro
-      # - ./requirements2.txt:/pagermaid/workdir/requirements2.txt:ro
+      - type: bind
+        source: ${PAGERMAID_INSTANCE_DIR:-./instance}
+        target: /pagermaid/workdir
+        bind:
+          create_host_path: false
     environment:
-      - WEB_HOST=0.0.0.0
-      - WEB_ENABLE
-      - WEB_SECRET_KEY
-      - WEB_LOGIN
-      - WEB_PORT
       - API_ID
       - API_HASH
       - STRING_SESSION
-    # 开启 Web 管理后，按需要发布对应的端口。
+      - BOT_TOKEN
+      - PHONE_NUMBER
+      - QRCODE_LOGIN
+      - WEB_LOGIN
+      - WEB_ENABLE
+      - WEB_HOST=0.0.0.0
+      - WEB_SECRET_KEY
+      - WEB_PORT
     # ports:
     #   - "127.0.0.1:3333:3333"

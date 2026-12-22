@@ -6,7 +6,7 @@ web_KeyError: Error！設定檔缺少Web介面配置。
 PhoneNumberInvalidError: Error！電話號碼無效，請確定添加了國家/地區代碼。
 module: 模組
 error: 載入錯誤
-start: PagerMaid 已啟動。在任何聊天室使用目前的前綴和說明指令即可查看指令列表。
+start: RustMaid 已啟動。在任何聊天室使用目前的前綴和說明指令即可查看指令列表。
 telegram_auth_key_invalid: Telegram 授權金鑰無效，正在移除 session。
 telegram_connecting: 正在連接 Telegram...
 telegram_connection_failed: Telegram 連接失敗
@@ -329,7 +329,7 @@ hitokoto_type_meme: 迷因
 ## apt
 apt_des: 用於管理插件。
 apt_parameters: "{list|update|search|show|status|install|remove|enable|disable|upload|export} <插件名稱/文件>"
-apt_name: "PagerMaid 插件管理器"
+apt_name: "RustMaid 插件管理器"
 apt_processing: 安裝插件中…
 apt_no_py: Error！無法獲取插件文件。
 apt_plugin: 插件
@@ -426,7 +426,7 @@ status_release: Kernel 版本
 status_python: Python 版本
 status_telethon: Telethon 版本
 status_pyrogram: Pyrogram 版本
-status_pgm: PagerMaid 版本
+status_pgm: RustMaid 版本
 status_uptime: 運行時間
 status_cpu: "CPU 使用率"
 status_ram: "記憶體 使用率"
@@ -460,14 +460,14 @@ pingdc_3: DC3(美國-邁阿密)
 pingdc_4: DC4(荷蘭-阿姆斯特丹)
 pingdc_5: DC5(新加坡)
 ## ping
-ping_des: 計算 PagerMaid 和 Telegram 之間的信息和數據包延遲。
+ping_des: 計算 RustMaid 和 Telegram 之間的信息和數據包延遲。
 ## topcloud
 topcloud_des: 產生一張佔用資源的詞雲圖片。
 topcloud_processing: 正在產生…
 topcloud_caption: 正在運行的進度。
 topcloud_success: 生成了一張圖片！
 #sudo
-sudo_des: 允許其他用戶來使用你的 PagerMaid
+sudo_des: 允許其他用戶來使用你的 RustMaid
 sudo_has_enabled: Sudo 模式沒有關閉
 sudo_enable: Sudo 模式開啟成功
 sudo_no_sudo: '請注意：你還沒有添加 Sudo 管理員'
@@ -543,12 +543,13 @@ eval_time: '耗時 {} 秒'
 ## send_log
 send_log_des: 將日誌文件發送到指定的用戶
 send_log_not_found: 日誌文件不存在
-send_log_caption: PagerMaid 日誌文件
+send_log_caption: RustMaid 日誌文件
 ## restart
 restart_des: 重新啟動
 restart_processing: 正在嘗試重新啟動
 restart_complete: PagerMaid 重新啟動完成
-restart_log: 重新啟動 PagerMaid
+restart_complete_native: RustMaid 重新啟動完成
+restart_log: 重新啟動 RustMaid
 ## trace
 trace_des: 跟蹤URL的重新導向。
 trace_processing: 跟蹤中…

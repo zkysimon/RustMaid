@@ -1,0 +1,365 @@
+//! Account and conversation commands on the application's single managed transport.
+
+mod account;
+mod avoid;
+mod backup;
+mod media;
+mod message;
+mod peer;
+mod plugin_document;
+mod prune;
+mod rpc;
+mod status;
+mod system_log;
+
+use anyhow::{anyhow, ensure, Context, Result};
+use async_trait::async_trait;
+use pagermaid_model::{Action, Event};
+use pagermaid_services::i18n::Catalog;
+use serde_json::{json, Value};
+
+pub use avoid::{is_local_operation, local_operation};
+pub use backup::confirm_backup_command;
+pub use message::complete_saved_restart;
+pub use plugin_document::{read_plugin_document, send_plugin_document};
+pub use system_log::LogChat;
+
+pub const PLUGIN: &str = "@pagermaid-account";
+
+const COMMANDS: &[(&str, &str, &str, bool)] = &[
+    (
+        "stats",
+        "Show dialog counts by conversation type.",
+        "",
+        false,
+    ),
+    (
+        "connection",
+        "Show the connected and nearest Telegram data centers.",
+        "",
+        false,
+    ),
+    (
+        "pingdc",
+        "Measure Telegram RPC latency to each advertised data center.",
+        "",
+        false,
+    ),
+    (
+        "username",
+        "Set or clear your public username.",
+        "[username]",
+        false,
+    ),
+    (
+        "name",
+        "Update your first and last name.",
+        "<first name> [last name]",
+        false,
+    ),
+    ("bio", "Set or clear your biography.", "[text]", false),
+    (
+        "pfp",
+        "Use a replied-to image as your profile photo.",
+        "(reply to an image)",
+        false,
+    ),
+    (
+        "rmpfp",
+        "Remove selected account profile photos.",
+        "[count | all]",
+        false,
+    ),
+    (
+        "profile",
+        "Show the profile of a user, group, or channel.",
+        "[username | ID | reply]",
+        false,
+    ),
+    (
+        "block",
+        "Block a Telegram user.",
+        "[username | ID | reply]",
+        true,
+    ),
+    (
+        "unblock",
+        "Unblock a Telegram user.",
+        "<username | ID | reply>",
+        true,
+    ),
+    (
+        "log",
+        "Send text or forward a reply to your log chat and remove the command.",
+        "[text | reply]",
+        false,
+    ),
+    (
+        "uslog",
+        "Send text or forward a reply to your log chat.",
+        "[text | reply]",
+        false,
+    ),
+    (
+        "re",
+        "Forward a replied-to message in its topic.",
+        "[0..100] (reply)",
+        false,
+    ),
+    (
+        "del",
+        "Delete the command and optionally its replied-to message.",
+        "[reply]",
+        true,
+    ),
+    (
+        "prune",
+        "Delete messages in the replied-to range within this topic.",
+        "(reply to start of range)",
+        true,
+    ),
+    (
+        "selfprune",
+        "Delete your recent messages by count or replied-to range.",
+        "<count | reply>",
+        true,
+    ),
+    (
+        "yourprune",
+        "Delete recent messages by the replied-to sender.",
+        "<count> (reply to sender)",
+        true,
+    ),
+    (
+        "ghost",
+        "Manage automatic read acknowledgements for this chat.",
+        "<true | false | status>",
+        false,
+    ),
+    (
+        "deny",
+        "Manage automatic removal of incoming messages from this chat.",
+        "<true | false | status>",
+        true,
+    ),
+];
+
+pub fn registrations() -> Vec<Value> {
+    registrations_for(&Catalog::default())
+}
+
+pub fn registrations_for(language: &Catalog) -> Vec<Value> {
+    let mut rows: Vec<_> = COMMANDS
+        .iter()
+        .map(|&(name, description, parameters, admin)| {
+            let stem = match name {
+                "selfprune" => "sp",
+                "yourprune" => "yp",
+                name => name,
+            };
+            let description = language.text(&format!("{stem}_des"), description);
+            let parameters = match name {
+                "selfprune" | "yourprune" => language.text("sp_parameters", parameters).to_owned(),
+                "re" => language.text("re_parameters", parameters).to_owned(),
+                "rmpfp" if language.is_configured() => {
+                    format!("[{} | all]", language.text("int", "count"))
+                }
+                _ => parameters.to_owned(),
+            };
+            let status = status::is_status(name);
+            json!({
+                "plugin": PLUGIN, "handler": name, "dialect": "pm", "command": name,
+                "kind": if status { "messages" } else { "message" }, "sudo": status, "builtin": true, "need_admin": admin,
+                "permission": format!("{}.{}", if admin { "system" } else { "modules" }, name),
+                "description": description, "parameters": parameters,
+            })
+        })
+        .collect();
+    rows.push(
+        json!({"plugin": PLUGIN, "handler": "chat_rules", "dialect": "pm",
+        "kind": "message", "sudo": false, "builtin": true}),
+    );
+    rows
+}
+
+#[async_trait]
+pub trait Host: Sync + Send {
+    async fn language(&self) -> Result<Catalog> {
+        Ok(Catalog::default())
+    }
+    async fn invoke(&self, action: Action) -> Result<Value>;
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{fallback}")]
+struct CommandError {
+    key: Option<&'static str>,
+    fallback: String,
+    prefix: bool,
+}
+
+fn invalid(s: impl Into<String>) -> anyhow::Error {
+    CommandError {
+        key: None,
+        fallback: s.into(),
+        prefix: false,
+    }
+    .into()
+}
+
+fn translated_error(key: &'static str, fallback: impl Into<String>) -> anyhow::Error {
+    CommandError {
+        key: Some(key),
+        fallback: fallback.into(),
+        prefix: false,
+    }
+    .into()
+}
+
+fn profile_error(key: &'static str, fallback: impl Into<String>) -> anyhow::Error {
+    CommandError {
+        key: Some(key),
+        fallback: fallback.into(),
+        prefix: true,
+    }
+    .into()
+}
+
+struct Command<'a> {
+    event: &'a Event,
+    host: &'a dyn Host,
+    modify: bool,
+    lang: Catalog,
+}
+
+impl Command<'_> {
+    fn response(&self, text: impl Into<String>) -> Vec<Action> {
+        vec![self.event.response(text)]
+    }
+
+    fn notice(&self, text: impl Into<String>) -> Action {
+        let mut action = self.event.response(text);
+        action.op = "send".to_owned();
+        action.message_id = None;
+        action
+    }
+
+    fn delete_permission(&self, fallback: &str) -> anyhow::Error {
+        if self.lang.is_configured() {
+            invalid(format!(
+                "{}: delete_messages",
+                self.lang.text("need_permission", "Required permission")
+            ))
+        } else {
+            invalid(fallback)
+        }
+    }
+
+    fn self_id(&self) -> Option<i64> {
+        self.event
+            .raw
+            .as_ref()?
+            .get("self_id")?
+            .as_i64()
+            .filter(|id| *id > 0)
+    }
+
+    fn command_id(&self) -> Result<i32> {
+        rpc::message_id(self.event.id)
+    }
+
+    fn topic(&self) -> Result<Option<i32>> {
+        self.event.topic_id.map(rpc::message_id).transpose()
+    }
+
+    fn raw_field(&self, field: &str) -> &Value {
+        self.event
+            .raw
+            .as_ref()
+            .and_then(|r| r.get(field))
+            .unwrap_or(&Value::Null)
+    }
+
+    fn owner(&self) -> bool {
+        self.event.outgoing
+            && !matches!(self.raw_field("forwarded"), Value::Bool(true))
+            && self.raw_field("via_bot_id").is_null()
+            && self.raw_field("post") != true
+            && self.event.sender_id >= 0
+            && self
+                .self_id()
+                .is_none_or(|owner| self.event.sender_id == 0 || self.event.sender_id == owner)
+    }
+}
+
+/// None means a direction or kind filter skipped this update. An empty action
+/// list can also mean a successful operation, for example deleting a command.
+pub async fn invoke(
+    reg: &Value,
+    event: &Event,
+    args: &str,
+    host: &dyn Host,
+) -> Result<Option<Vec<Action>>> {
+    ensure!(
+        reg["plugin"] == PLUGIN,
+        "unexpected account command registration"
+    );
+    let handler = reg["handler"]
+        .as_str()
+        .context("missing account command handler")?;
+    let mut cmd = Command {
+        event,
+        host,
+        modify: reg["matched_prefix"] == "-",
+        lang: Catalog::default(),
+    };
+    if event.id <= 0 || event.chat_id == 0 {
+        return Ok(None);
+    }
+    if status::is_status(handler) {
+        if !cmd.status_allowed(handler, reg).await? {
+            return Ok(None);
+        }
+        cmd.lang = host.language().await?;
+        cmd.command_id()?;
+        cmd.topic()?;
+        return Ok(Some(cmd.status(handler, args).await));
+    }
+    if event.kind != "message" {
+        return Ok(None);
+    }
+    if handler == "chat_rules" {
+        return cmd.incoming_rules().await;
+    }
+    if !cmd.owner() {
+        return Ok(None);
+    }
+    cmd.lang = host.language().await?;
+    cmd.command_id()?;
+    cmd.topic()?;
+    if !matches!(handler, "name" | "username" | "bio" | "rmpfp") && cmd.has_subdialog()? {
+        return Ok(Some(cmd.response(
+            "This command needs an ordinary conversation or forum topic.",
+        )));
+    }
+    let outcome = match handler {
+        "name" | "username" | "bio" => cmd.update_profile(handler, args).await,
+        "pfp" => cmd.set_photo(args).await,
+        "rmpfp" => cmd.remove_photos(args).await,
+        "profile" => cmd.profile(args).await,
+        "block" | "unblock" => cmd.block(handler == "block", args).await,
+        "re" => cmd.repeat(args).await,
+        "log" | "uslog" => cmd.log_command(handler == "log", args).await,
+        "del" => cmd.delete_reply(args).await,
+        "prune" | "selfprune" | "yourprune" => cmd.prune(handler, args).await,
+        "ghost" | "deny" => cmd.rule(handler, args).await,
+        _ => return Err(anyhow!("unknown account command {handler}")),
+    };
+    match outcome {
+        Ok(actions) => Ok(Some(actions)),
+        Err(error) => match rpc::user_error(&error, &cmd.lang) {
+            Some(message) => Ok(Some(cmd.response(message))),
+            None => Err(error),
+        },
+    }
+}

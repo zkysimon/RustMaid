@@ -1,0 +1,11 @@
+# Install only in the optional worker's CPython environment.
+pyrogram @ git+https://github.com/TeamPGM/pyrogram@cdd0860a0db19e9aa14af754a33ed110c5c3f97e
+telethon @ git+https://github.com/TeamPGM/Telethon@e0143b4d8750b67da638b1f3a55881477ddeed9d
+apscheduler==3.11.3
+casbin==1.43.0
+httpx2[socks]==2.14.0 ; python_version < "3.11"
+httpx2[socks]==2.16.0 ; python_version >= "3.11"
+pydantic==2.14.3
+pytz==2026.6
+pyyaml==6.0.3
+sqlitedict==2.1.0

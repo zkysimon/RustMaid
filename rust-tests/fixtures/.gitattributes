@@ -1,0 +1,3 @@
+hyperlink.py -text
+LICENSE-hyperlink.txt -text
+*.ndjson text eol=lf

@@ -6,7 +6,7 @@ web_KeyError: Oops ~ Web interface configuration is missing in the config file.
 PhoneNumberInvalidError: Oops ~ The phone number entered is invalid. Please make sure to append country code.
 module: module
 error: loading error
-start: PagerMaid has started. Use the help command with your configured prefix in any chat.
+start: RustMaid has started. Use the help command with your configured prefix in any chat.
 telegram_auth_key_invalid: Telegram authorization key is invalid, removing session.
 telegram_connecting: Connecting to Telegram...
 telegram_connection_failed: Telegram connection failed
@@ -327,9 +327,9 @@ hitokoto_type_philosophy: philosophy
 hitokoto_type_meme: trembling
 #plugin
 ## apt
-apt_des: Used to manage plugins installed to PagerMaid.
+apt_des: Used to manage plugins installed to RustMaid.
 apt_parameters: "{list|update|search|show|status|install|remove|enable|disable|upload|export} <plugin name/file>"
-apt_name: "PagerMaid Plugins Manager"
+apt_name: "RustMaid Plugins Manager"
 apt_processing: Installing plugins...
 apt_no_py: Something went wrong ~ Failed to get the plug-in file from the attachment.
 apt_plugin: plugin
@@ -416,17 +416,17 @@ fbcon_no_permission: Something went wrong. The user running PagerMaid is not in 
 fbcon_caption: A screenshot of the bound frame buffer.
 fbcon_error: Something went wrong ~ The file generation failed due to an unexpected error. Please make sure that the apt packages fbcat and imagemagick have been installed, and your machine has a graphics card.
 ## status
-status_des: Output the running status of PagerMaid.
+status_des: Output the running status of RustMaid.
 status_online: online
 status_offline: offline
-status_hint: PagerMaid running status
+status_hint: RustMaid running status
 status_name: Host name
 status_platform: Host platform
 status_release: Kernel version
 status_python: Python version
 status_telethon: Telethon version
 status_pyrogram: Pyrogram version
-status_pgm: PagerMaid version
+status_pgm: RustMaid version
 status_uptime: Uptime
 status_cpu: "CPU Usage"
 status_ram: "RAM Usage"
@@ -447,7 +447,7 @@ speedtest_processing: Execute test scripts...
 speedtest_ServerFailure: Enable to determine the best server.
 speedtest_ConnectFailure: Connection failure.
 ## connection
-connection_des: Display the connection information between the server running PagerMaid and the Telegram server.
+connection_des: Display the connection information between the server running RustMaid and the Telegram server.
 connection_hint: Connection information
 connection_country: Area
 connection_dc: Data center connected to
@@ -460,14 +460,14 @@ pingdc_3: DC3(Miami FL,USA)
 pingdc_4: DC4(Amsterdam,NL)
 pingdc_5: DC5(Singapore)
 ## ping
-ping_des: Estimate ping between Telegram and PagerMaid (Message and Packet)
+ping_des: Estimate ping between Telegram and RustMaid (Message and Packet)
 ## topcloud
 topcloud_des: Generate a word cloud picture of resource usage.
 topcloud_processing: generating pictures...
 topcloud_caption: The running process.
 topcloud_success: A word cloud picture of resource usage is generated.
 #sudo
-sudo_des: Allow other users to use your PagerMaid.
+sudo_des: Allow other users to use your RustMaid.
 sudo_has_enabled: Sudo Mode is not turned off.
 sudo_enable: Sudo Mode on successfully.
 sudo_no_sudo: 'Please note: You haven''t added a Sudo administrator yet.'
@@ -543,12 +543,13 @@ eval_time: 'Completed in {}s.'
 ## send_log
 send_log_des: Send the log file to the specified user.
 send_log_not_found: The log file does not exist.
-send_log_caption: Log file of PagerMaid.
+send_log_caption: Log file of RustMaid.
 ## restart
-restart_des: Restart PagerMaid
-restart_processing: Try to restart PagerMaid.
+restart_des: Restart RustMaid
+restart_processing: Try to restart RustMaid.
 restart_complete: PagerMaid has been restarted.
-restart_log: PagerMaid restarts.
+restart_complete_native: RustMaid has been restarted.
+restart_log: RustMaid restarts.
 ## trace
 trace_des: Trace the redirection of the URL.
 trace_processing: Tracking redirection...
@@ -604,7 +605,7 @@ sb_exist: This group exists in the automatic banned list.
 sb_no_exist: This group does't exist in the automatic banned list.
 sb_channel: Successfully blocked this channel in this group.
 #reload
-reload_des: Reload the PagerMaid instance.
+reload_des: Reload the RustMaid instance.
 reload_ok: Successfully reloaded.
 #conversation
 conversation_already_in_error: Another conversation is already in progress.

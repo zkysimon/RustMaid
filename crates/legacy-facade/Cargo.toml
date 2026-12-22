@@ -1,0 +1,16 @@
+[package]
+name = "pagermaid-legacy-facade"
+description = "Plugin-scoped PagerMaid API for the optional embedded Python host"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+pagermaid-legacy-services = { path = "../legacy-services" }
+pyo3 = "0.24"
+serde_json.workspace = true
+
+[dev-dependencies]
+pyo3 = { version = "0.24", features = ["auto-initialize"] }
+tempfile.workspace = true
