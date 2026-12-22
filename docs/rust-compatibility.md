@@ -11,6 +11,19 @@
 - 老插件的 `sh`、`eval` 相关接口提供只读版本查询、简单文本和有界算术。聊天回显限定在本人收藏夹。任意进程启动、Python 脚本执行和远程 shell 均未开放。[诊断实现](../crates/services/src/diagnostics.rs)
 - `attach_report()` 已从两个旧插件环境移除。旧日志函数只做本地记录，Sentry 和 Mixpanel 不再收集或发送事件。本人在收藏夹中可手动使用 `,send_log` 取回筛选过的运行记录。[日志回归](../crates/legacy-facade/tests/log_privacy.rs)
 
+### 当前版本实测
+
+每个平台逐行比较了 3,018 项。相对改名前的冻结构建，唯一失去匹配的是主动移除的 `attach_report()`，在 Pyro 和 Modify 中各计一项。两端均已解析 950/952 项历史声明，查找和检查错误均为零。[逐平台统计与二进制指纹](../rust-tests/observed/unified-apt.json)
+
+| 平台 | 全表严格匹配 | 上轮匹配、本轮失配 | 历史声明严格匹配 | 已解析但调用形态不同 | 未解析声明 | 四份归档绑定 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Windows x64 | 3,012/3,018 | 2 | 950 | 0 | 2 | 521/521 |
+| Linux x86_64 | 2,998/3,018 | 2 | 946 | 4 | 2 | 521/521 |
+
+Linux 的四条调用形态差异来自两个方言各自导出的 `CommandHandlerFunc` 和 `CommandHandlerDecorator`。同版本历史 CPython 上的 `typing.NewType` 接受相同的参数。严格接口审计保留了这些差异、托管 SDK 子类的类型名以及移除的上报入口，退出码为 1。[Windows 接口表](../rust-tests/observed/unified-apt-windows-surface.json.gz) · [Linux 接口表](../rust-tests/observed/unified-apt-linux-surface.json.gz)
+
+四份原始插件归档中的 Pyro 186 项和 Modify 335 项均按原调用方式绑定，退出码为 0。两端的混合回放均匹配全部五个有序动作。安装示例插件后，普通命令 `,ping` 返回 `pong`，停用示例后由内置命令响应。[Windows 归档绑定](../rust-tests/observed/unified-apt-windows-declarations.json.gz) · [Linux 归档绑定](../rust-tests/observed/unified-apt-linux-declarations.json.gz)
+
 ### 改名前的冻结构建
 
 Windows x64（CPython 3.13.15）和 Linux x86_64（CPython 3.10.22）分别核对了改名前保存的主程序、兼容工作进程和审计工具的 SHA-256，再用对应平台的审计工具启动工作进程。对应的源码指纹为 `d2748fd9e9015fec870d30f86fa0b06312156357b20f971d5297e35aced81702`，覆盖 351 个冻结输入，另有 7 个测试输入。全表按方言、分组和路径与上一轮逐行对比，同一路径在两个方言中各计一项。[本轮报告](../rust-tests/observed/call-shapes.json) · [上一轮基线](../rust-tests/observed/reacted-filter.json)

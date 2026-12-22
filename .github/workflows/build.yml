@@ -192,20 +192,64 @@ jobs:
           sha256sum -- "$CORE_ARCHIVE" "$LEGACY_ARCHIVE" > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
 
+      - name: Prepare a private Windows interpreter for the upgrade check
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          BUILD_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          $source = (& $env:BUILD_PYTHON -I -c 'import sys; print(sys.base_prefix)').Trim()
+          $root = Join-Path "$($env:SystemDrive)\" ("rm-qa-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+          $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+          $owner = $identity.User
+          $principal = [System.Security.Principal.WindowsPrincipal]::new($identity)
+          if ($principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $owner = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+          }
+          $acl.SetOwner($owner)
+          $acl.SetAccessRuleProtection($true, $false)
+          $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+          foreach ($sid in @($owner.Value, 'S-1-5-18', 'S-1-5-32-544') | Select-Object -Unique) {
+            $identity = [System.Security.Principal.SecurityIdentifier]::new($sid)
+            $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+              $identity, 'FullControl', $inherit, 'None', 'Allow'))
+          }
+          Set-Acl -LiteralPath $root -AclObject $acl
+          $private = Join-Path $root 'py'
+          & robocopy $source $private /E /COPY:DAT /DCOPY:DAT /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -gt 7) { throw "Copying the runner interpreter failed ($LASTEXITCODE)" }
+          "RUSTMAID_PRIVATE_QA=$root" >> $env:GITHUB_ENV
+          exit 0
+
       - name: Test the published Python API and managed update from the archives
         shell: bash
         env:
           PYO3_PYTHON: ${{ steps.python.outputs.python-path }}
         run: |
           set -euo pipefail
-          scratch=$(mktemp -d)
-          python=$PYO3_PYTHON
+          # Hosted tool caches can be writable by other accounts. Exercise the
+          # updater in a private installation, with its production checks enabled.
           suffix=
           if [[ $RUNNER_OS == Windows ]]; then
             suffix=.exe
-            python=$(cygpath -u "$python")
+            scratch=$(cygpath -u "$RUSTMAID_PRIVATE_QA")
+            python="$scratch/py/python.exe"
             cl_path=$(command -v cl.exe)
-            export PATH="${cl_path%/*}:/usr/bin:$PATH"
+            export PATH="${cl_path%/*}:/usr/bin:$scratch/py:$PATH"
+            mkdir "$scratch/tmp"
+            TMP=$(cygpath -aw "$scratch/tmp")
+            TEMP=$TMP
+            export TMP TEMP
+          else
+            scratch=$(mktemp -d /tmp/rustmaid-qa.XXXXXXXX)
+            source_prefix=$("$PYO3_PYTHON" -I -c 'import sys; print(sys.base_prefix)')
+            mkdir -m 700 "$scratch/py" "$scratch/tmp"
+            cp -RL -- "$source_prefix/." "$scratch/py/"
+            chmod -R go-w "$scratch/py"
+            python="$scratch/py/bin/python3.10"
+            export LD_LIBRARY_PATH="$scratch/py/lib" TMPDIR="$scratch/tmp"
           fi
           payload="$scratch/release"
           mkdir -p "$payload"
@@ -226,7 +270,7 @@ jobs:
             RUSTMAID_TEST_RELEASE_BIN=$(cygpath -aw "$payload/bin")
             RUSTMAID_TEST_RELEASE_WHEELS=$(cygpath -aw "$payload/legacy/wheels")
           else
-            export LD_LIBRARY_PATH="$PYTHONHOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            export LD_LIBRARY_PATH="$PYTHONHOME/lib"
             RUSTMAID_TEST_RELEASE_BIN="$payload/bin"
             RUSTMAID_TEST_RELEASE_WHEELS="$payload/legacy/wheels"
           fi
@@ -253,8 +297,24 @@ jobs:
               and (.runtime.blocked_python_audit_events | length) == 0
               and (.dialects.pyro | verified(525)) and (.dialects.modify | verified(427))
           ' "$scratch/surface.json" >/dev/null
-          cargo test --locked --release -p rustmaid-self-update --lib tests::real_packaged_legacy_release \
-            -- --exact --ignored
+          if [[ $RUNNER_OS == Windows ]]; then
+            cargo test --locked --release -p rustmaid-self-update --lib --no-run --message-format=json \
+              > "$scratch/test-build.jsonl"
+            test_bin=$(jq -esr '
+              [ .[] | select(.reason == "compiler-artifact" and .profile.test
+                              and .target.name == "rustmaid_self_update") | .executable | strings ]
+              | if length == 1 then first else error("missing update test executable") end
+            ' "$scratch/test-build.jsonl" | tr -d '\r')
+            cp -- "$(cygpath -u "$test_bin")" "$scratch/update-test.exe"
+          else
+            cargo test --locked --release -p rustmaid-self-update --lib tests::real_packaged_legacy_release \
+              -- --exact --ignored
+          fi
+
+      - name: Test the deployed update under an ordinary Windows account
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/test-windows-update.ps1
 
       - name: Upload core archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

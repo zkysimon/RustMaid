@@ -1,0 +1,575 @@
+{
+  "baseline": "call-shapes.json",
+  "baseline_product_sha256": "d2748fd9e9015fec870d30f86fa0b06312156357b20f971d5297e35aced81702",
+  "product_sha256": "5ce4a94e6a25fa0820cd24d0a7dc3b522c6f07096794db292f3ddfd2356cafb9",
+  "product_input_files": 399,
+  "additional_fixture_files": 7,
+  "command_prefixes": "unqualified; enabled native plugins win name collisions",
+  "application_update": "official GitHub releases; apt update updates packages",
+  "platforms": {
+    "linux": {
+      "python": "3.10.22",
+      "programs_sha256": {
+        "pagermaid-compat-audit": "df37391ed95a02ccb083eebb9fb43defb3be4a4302ba9297f265654708c144be",
+        "pagermaid-legacy-host": "dc2818f034dbcbf5c77c76046cf5cbbc1b129cf4704487f799e5451028874cd0",
+        "rustmaid": "f59c4bf3fe3f8a093258c63ff3bb4921903f3e2f1a3af6c72a378955ef889fbc"
+      },
+      "workspace": {
+        "passed": 410,
+        "failed": 0,
+        "ignored": 0,
+        "product_sha256": "6dfdeca4fba5baf69e643b7e2af361d45b05e1a125e3fc291263dab88aba5ff3",
+        "log_sha256": "070bd09a5a287f042a46d3ca527eedd047e1a4b5b2c170af0f9a752519db8f80"
+      },
+      "final_tests": {
+        "native-source": [
+          11,
+          0,
+          0
+        ],
+        "apt-cli": [
+          3,
+          0,
+          0
+        ],
+        "entrypoint": [
+          7,
+          0,
+          0
+        ],
+        "release-update": [
+          14,
+          0,
+          0
+        ]
+      },
+      "rechecked_input_changes": [
+        "crates/app/src/native_apt.rs",
+        "crates/self-update/Cargo.toml",
+        "crates/self-update/src/tests.rs"
+      ],
+      "mixed_ordered_actions": 5,
+      "mixed_log_sha256": "6a69b2a9080769e58390f4dedec2b08498b37c3912777390c24f5fadb3dac0dc",
+      "apt": {
+        "named_installs": 4,
+        "native_default_over_same_name": true,
+        "configured_source_without_type": true,
+        "plain_ping_after_enable": true,
+        "builtin_after_disable": true,
+        "old_qualifier_rejected": true,
+        "source_requests_during_upload": 0,
+        "updated_external_python": true,
+        "all_named_removals": true
+      },
+      "reports": {
+        "surface": {
+          "file": "unified-apt-linux-surface.json.gz",
+          "sha256": "83001cf288103f904574ff6ca8a6c34c8c7a370ef1fc865de6e9a81549caada3",
+          "gzip_sha256": "c5d3d02942b7b38347526ed70ddda682f3b620d6f74747f6c0e13708b142e0ab",
+          "exit": 1
+        },
+        "declarations": {
+          "file": "unified-apt-linux-declarations.json.gz",
+          "sha256": "61f01bb7adb33040f77118b08f4ba5ed623f60445031afaf1c3aef3195407c49",
+          "gzip_sha256": "f266e878ccdeab22caec002661de8c89e8a9ca8ff5fb6befb4c2625d89588e88",
+          "exit": 0
+        }
+      },
+      "verified_programs_input_sha256": "546a1087d6706cdc30a74e69cda81ad45a2a1f092d3fb82874bd129731301543",
+      "followup_test_only_change": {
+        "test_only_inputs": [
+          "crates/legacy-services/tests/telemetry.rs"
+        ],
+        "test": "pagermaid-legacy-services --test telemetry",
+        "passed": 3,
+        "log_sha256": "983441cb1c83272f14017bcb01ab1fb69e5984c13c7940e86d29f042caebc856"
+      },
+      "directory_alias_launch": {
+        "platform": "linux",
+        "packaged_example_selected_via_directory_alias": true,
+        "wasm_sha256": "47932ac86e0ea650e3c254f73f16ab78908e5e91f9456b7e20955ec653544e78"
+      },
+      "core_without_python": {
+        "passed": true,
+        "log_sha256": "a2a2933638db6f75295d9e6bf9d4d3171172672e36cae57168f3b3794387ee95"
+      },
+      "surface": {
+        "rows_compared": 3018,
+        "newly_unmatched": [
+          {
+            "dialect": "pyro",
+            "group": "declared_symbols",
+            "path": "pagermaid.utils.bot_utils:attach_report",
+            "before": "matched",
+            "after": "missing"
+          },
+          {
+            "dialect": "modify",
+            "group": "declared_symbols",
+            "path": "pagermaid.utils.bot_utils:attach_report",
+            "before": "matched",
+            "after": "missing"
+          }
+        ],
+        "historical_declarations": {
+          "total": 952,
+          "resolved": 950,
+          "matched": 946,
+          "changed": 4,
+          "missing": 2,
+          "lookup_errors": 0,
+          "inspection_errors": 0
+        },
+        "intentionally_removed": {
+          "modify": [
+            "pagermaid.utils.bot_utils:attach_report"
+          ],
+          "pyro": [
+            "pagermaid.utils.bot_utils:attach_report"
+          ]
+        },
+        "runtime_specific_signatures": {
+          "modify": [
+            "pagermaid.enums.command:CommandHandlerDecorator",
+            "pagermaid.enums.command:CommandHandlerFunc"
+          ],
+          "pyro": [
+            "pagermaid.enums.command:CommandHandlerDecorator",
+            "pagermaid.enums.command:CommandHandlerFunc"
+          ]
+        },
+        "per_dialect_group_counts": {
+          "modify": {
+            "catalog": {
+              "changed": 2,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 153,
+              "missing": 0,
+              "resolved": 155,
+              "total": 155
+            },
+            "declared_modules": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 83,
+              "missing": 0,
+              "resolved": 83,
+              "total": 83
+            },
+            "declared_symbols": {
+              "changed": 2,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 424,
+              "missing": 1,
+              "resolved": 426,
+              "total": 427
+            },
+            "decorator_signatures": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 2,
+              "missing": 0,
+              "resolved": 2,
+              "total": 2
+            },
+            "native_identities": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 103,
+              "missing": 0,
+              "resolved": 103,
+              "total": 103
+            },
+            "roles": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 11,
+              "missing": 0,
+              "resolved": 11,
+              "total": 11
+            },
+            "sdk_modules": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 4,
+              "missing": 0,
+              "resolved": 4,
+              "total": 4
+            },
+            "sdk_symbols": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 232,
+              "missing": 0,
+              "resolved": 232,
+              "total": 232
+            }
+          },
+          "pyro": {
+            "catalog": {
+              "changed": 10,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 146,
+              "missing": 0,
+              "resolved": 156,
+              "total": 156
+            },
+            "declared_modules": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 88,
+              "missing": 0,
+              "resolved": 88,
+              "total": 88
+            },
+            "declared_symbols": {
+              "changed": 2,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 522,
+              "missing": 1,
+              "resolved": 524,
+              "total": 525
+            },
+            "decorator_signatures": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 3,
+              "missing": 0,
+              "resolved": 3,
+              "total": 3
+            },
+            "native_identities": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 105,
+              "missing": 0,
+              "resolved": 105,
+              "total": 105
+            },
+            "roles": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 11,
+              "missing": 0,
+              "resolved": 11,
+              "total": 11
+            },
+            "sdk_modules": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 3,
+              "missing": 0,
+              "resolved": 3,
+              "total": 3
+            },
+            "sdk_symbols": {
+              "changed": 2,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 1108,
+              "missing": 0,
+              "resolved": 1110,
+              "total": 1110
+            }
+          }
+        }
+      },
+      "archive_bindings": {
+        "pyro": 186,
+        "modify": 335,
+        "changed_rows": 0,
+        "archives": 4
+      }
+    },
+    "windows": {
+      "python": "3.13.15",
+      "programs_sha256": {
+        "pagermaid-compat-audit.exe": "4af0d503766e0a24da54c5ba17d895a14f720767782549614099c291ca0eade0",
+        "pagermaid-legacy-host.exe": "549f1de1b8e02c10445518ca987fd246562ec053dbd2cd3ccf8bd375d3df66c1",
+        "rustmaid.exe": "2508b93ebad3d379d91c6eed040976ca972d0c91a0b458c8cc11b1cb29aecb09"
+      },
+      "workspace": {
+        "passed": 403,
+        "failed": 0,
+        "ignored": 0,
+        "product_sha256": "5ce4a94e6a25fa0820cd24d0a7dc3b522c6f07096794db292f3ddfd2356cafb9",
+        "log_sha256": "aa3e8d65d30bd450cbcf14cf1f0c6a23422d39c583b8cdddd7915123a9015d85",
+        "isolated_retest": {
+          "initial_full_workspace": {
+            "passed": 402,
+            "failed": 1,
+            "ignored": 0
+          },
+          "test": "tests::real_packaged_legacy_release",
+          "reason": "updater rejected another account's writable interpreter ancestor",
+          "private_fixture": "same CPython 3.13.15 and release wheel lock under private ACLs",
+          "retest_log_sha256": "5cce9543930b8efb5b534f29ba90e7d4bcee81d28405feeab4fa108d466fe226"
+        }
+      },
+      "final_tests": {
+        "workspace": [
+          403,
+          0,
+          0
+        ]
+      },
+      "rechecked_input_changes": [],
+      "mixed_ordered_actions": 5,
+      "mixed_log_sha256": "7af8a6af81e549d4e056a5a662ba2e6aafab4d1f7cb9cb567c8353a254e47fa2",
+      "apt": {
+        "named_installs": 4,
+        "native_default_over_same_name": true,
+        "configured_source_without_type": true,
+        "plain_ping_after_enable": true,
+        "builtin_after_disable": true,
+        "old_qualifier_rejected": true,
+        "source_requests_during_upload": 0,
+        "updated_external_python": true,
+        "all_named_removals": true
+      },
+      "reports": {
+        "surface": {
+          "file": "unified-apt-windows-surface.json.gz",
+          "sha256": "1a8c26d204871929d18c2f2418178911338a2f421c7234dbd52f14a3f855f36c",
+          "gzip_sha256": "95edfaca86a5497ca92e314317d2ddbc4a00f76ba7ec10579b00958da871aec5",
+          "exit": 1
+        },
+        "declarations": {
+          "file": "unified-apt-windows-declarations.json.gz",
+          "sha256": "ef16e7c4148b8b7c73e028886d582461e90554e8e8c923ee4dc68f7d65416046",
+          "gzip_sha256": "2d44624c32df57be1ed978a62b6dfca7234d0d132bfd44c3412b791c1871d85a",
+          "exit": 0
+        }
+      },
+      "verified_programs_input_sha256": "5ce4a94e6a25fa0820cd24d0a7dc3b522c6f07096794db292f3ddfd2356cafb9",
+      "directory_alias_launch": {
+        "platform": "windows",
+        "packaged_example_selected_via_directory_alias": true,
+        "wasm_sha256": "47932ac86e0ea650e3c254f73f16ab78908e5e91f9456b7e20955ec653544e78"
+      },
+      "surface": {
+        "rows_compared": 3018,
+        "newly_unmatched": [
+          {
+            "dialect": "pyro",
+            "group": "declared_symbols",
+            "path": "pagermaid.utils.bot_utils:attach_report",
+            "before": "matched",
+            "after": "missing"
+          },
+          {
+            "dialect": "modify",
+            "group": "declared_symbols",
+            "path": "pagermaid.utils.bot_utils:attach_report",
+            "before": "matched",
+            "after": "missing"
+          }
+        ],
+        "historical_declarations": {
+          "total": 952,
+          "resolved": 950,
+          "matched": 950,
+          "changed": 0,
+          "missing": 2,
+          "lookup_errors": 0,
+          "inspection_errors": 0
+        },
+        "intentionally_removed": {
+          "modify": [
+            "pagermaid.utils.bot_utils:attach_report"
+          ],
+          "pyro": [
+            "pagermaid.utils.bot_utils:attach_report"
+          ]
+        },
+        "runtime_specific_signatures": {
+          "modify": [],
+          "pyro": []
+        },
+        "per_dialect_group_counts": {
+          "modify": {
+            "catalog": {
+              "changed": 2,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 153,
+              "missing": 0,
+              "resolved": 155,
+              "total": 155
+            },
+            "declared_modules": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 83,
+              "missing": 0,
+              "resolved": 83,
+              "total": 83
+            },
+            "declared_symbols": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 426,
+              "missing": 1,
+              "resolved": 426,
+              "total": 427
+            },
+            "decorator_signatures": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 2,
+              "missing": 0,
+              "resolved": 2,
+              "total": 2
+            },
+            "native_identities": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 103,
+              "missing": 0,
+              "resolved": 103,
+              "total": 103
+            },
+            "roles": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 11,
+              "missing": 0,
+              "resolved": 11,
+              "total": 11
+            },
+            "sdk_modules": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 4,
+              "missing": 0,
+              "resolved": 4,
+              "total": 4
+            },
+            "sdk_symbols": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 232,
+              "missing": 0,
+              "resolved": 232,
+              "total": 232
+            }
+          },
+          "pyro": {
+            "catalog": {
+              "changed": 2,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 154,
+              "missing": 0,
+              "resolved": 156,
+              "total": 156
+            },
+            "declared_modules": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 88,
+              "missing": 0,
+              "resolved": 88,
+              "total": 88
+            },
+            "declared_symbols": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 524,
+              "missing": 1,
+              "resolved": 524,
+              "total": 525
+            },
+            "decorator_signatures": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 3,
+              "missing": 0,
+              "resolved": 3,
+              "total": 3
+            },
+            "native_identities": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 105,
+              "missing": 0,
+              "resolved": 105,
+              "total": 105
+            },
+            "roles": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 11,
+              "missing": 0,
+              "resolved": 11,
+              "total": 11
+            },
+            "sdk_modules": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 3,
+              "missing": 0,
+              "resolved": 3,
+              "total": 3
+            },
+            "sdk_symbols": {
+              "changed": 0,
+              "inspection_errors": 0,
+              "lookup_errors": 0,
+              "matched": 1110,
+              "missing": 0,
+              "resolved": 1110,
+              "total": 1110
+            }
+          }
+        }
+      },
+      "archive_bindings": {
+        "pyro": 186,
+        "modify": 335,
+        "changed_rows": 0,
+        "archives": 4
+      }
+    }
+  },
+  "packaging_inputs_sha256": {
+    ".github/workflows/build.yml": "3038426950ba255412d5f5daaa83932a396fe697aafc368230fb7e367067d679",
+    ".github/scripts/test-windows-update.ps1": "53df95d79bd05e742ad143c476a022f2055bdd89db85c110d5cdd16790b5f958",
+    "utils/package.sh": "d1e4295a948bfa0bc35bbb93c6e26f132a3877ee29fd9cd78c9b05d6c56c606f",
+    "utils/legacy-requirements.txt": "e459aba2790cd4297d91f8d48655d8c1437516d78e130d9c1b031a10f156179e",
+    "utils/legacy-notices.md": "7dd855b7a3d26aa48cf5ecc426b80ab7bc048b8452091f6274533f067e25e3df"
+  },
+  "runtime_python": {
+    "async_bridge.py": 70,
+    "glue.py": 111,
+    "sdk.py": 119
+  }
+}

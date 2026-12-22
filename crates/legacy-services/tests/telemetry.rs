@@ -1,4 +1,4 @@
-use std::{ffi::CStr, path::PathBuf, sync::Mutex};
+use std::{env, ffi::CStr, path::PathBuf, process::Command};
 
 use pagermaid_legacy_services::service_modules;
 use pyo3::{prelude::*, types::PyDict};
@@ -14,12 +14,25 @@ fn build_view<'py>(
     service_modules(py, &root, bridge, dialect, shared)
 }
 
-// The fixtures patch the embedded interpreter's environment and import table.
-fn exercise(case: &CStr) -> PyResult<()> {
-    static INTERPRETER: Mutex<()> = Mutex::new(());
-    let _guard = INTERPRETER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+// A worker owns one interpreter and its service objects for its entire process.
+// Keep its temporary instance directories until that process has released SQLite.
+fn exercise(test: &str, case: &CStr) -> PyResult<()> {
+    const CHILD_ROOT: &str = "RUSTMAID_TELEMETRY_TEST_CHILD_ROOT";
+    if env::var_os(CHILD_ROOT).is_none() {
+        let root = tempfile::tempdir()?;
+        let output = Command::new(env::current_exe()?)
+            .args([test, "--exact", "--nocapture"])
+            .env(CHILD_ROOT, root.path())
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        root.close()?;
+        return Ok(());
+    }
     Python::with_gil(|py| {
         let scope = PyDict::new(py);
         scope.set_item("build_view", wrap_pyfunction!(build_view, py)?)?;
@@ -34,7 +47,7 @@ import weakref
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 from unittest.mock import AsyncMock, Mock, patch
 
 loop = asyncio.new_event_loop()
@@ -69,12 +82,12 @@ class PrivateData:
 
 @contextmanager
 def worker(config=None, env=None, order=('pyro', 'modify'), config_path='data/config.yml'):
-    with TemporaryDirectory() as tmp, ExitStack() as stack:
+    with ExitStack() as stack:
         stack.enter_context(patch.dict(os.environ))
         for key in (*LEGACY_ENV, 'STRING_SESSION', 'API_ID', 'API_HASH'):
             os.environ.pop(key, None)
         os.environ.update(env or {})
-        root = Path(tmp)
+        root = Path(mkdtemp(dir=os.environ["RUSTMAID_TELEMETRY_TEST_CHILD_ROOT"]))
         if config is not None:
             path = root / config_path
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -131,8 +144,10 @@ def imported(view):
 
 #[test]
 fn direct_reporting_calls_stay_inert_with_legacy_credentials() -> PyResult<()> {
-    exercise(pyo3::ffi::c_str!(
-        r#"
+    exercise(
+        "direct_reporting_calls_stay_inert_with_legacy_credentials",
+        pyo3::ffi::c_str!(
+            r#"
 async def direct(mix, sentry):
     private = PrivateData()
     ref = weakref.ref(private)
@@ -183,13 +198,16 @@ for config, env, order, path in [
             assert getattr(sentry, '_client', None) is None
             loop.run_until_complete(direct(mix, sentry))
 "#
-    ))
+        ),
+    )
 }
 
 #[test]
 fn worker_hooks_do_not_collect_profiles_commands_or_exceptions() -> PyResult<()> {
-    exercise(pyo3::ffi::c_str!(
-        r#"
+    exercise(
+        "worker_hooks_do_not_collect_profiles_commands_or_exceptions",
+        pyo3::ffi::c_str!(
+            r#"
 async def run_hooks(runner):
     message = PrivateData()
     await runner.startup()
@@ -216,13 +234,16 @@ for order in [('pyro', 'modify'), ('modify', 'pyro')]:
                 schedule.assert_not_called()
             assert getattr(bridge, dialect).me is None
 "#
-    ))
+        ),
+    )
 }
 
 #[test]
 fn compatibility_exports_keep_call_shapes_and_dialect_specific_sdk_queries() -> PyResult<()> {
-    exercise(pyo3::ffi::c_str!(
-        r#"
+    exercise(
+        "compatibility_exports_keep_call_shapes_and_dialect_specific_sdk_queries",
+        pyo3::ffi::c_str!(
+            r#"
 import pyrogram.errors
 import pyrogram.raw as pyro
 import telethon.errors
@@ -278,5 +299,6 @@ with worker() as (views, bridge, shared):
                     else tele.functions.messages.GetSponsoredMessagesRequest)
         assert type(query) is expected and query.peer is peer
 "#
-    ))
+        ),
+    )
 }
