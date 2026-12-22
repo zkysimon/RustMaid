@@ -16,12 +16,13 @@ docker compose pull && docker compose up -d --no-build
 
 ## 从二进制包启动
 
-在 GitHub Releases 中选择要部署的版本，按操作系统和处理器架构下载 core 归档。需要 Pyro 或 Modify 插件时，再下载同一版本和平台的 legacy 归档。发布页的 `SHA256SUMS` 列出每份安装包的校验值。每次推送到 `main` 后，只有全部目标通过验证的构建才会公开为预发行版。[Releases 下载](https://github.com/zkysimon/RustMaid/releases) · [构建记录](https://github.com/zkysimon/RustMaid/actions/workflows/build.yml)
+在 GitHub Releases 中选择要部署的版本，按操作系统和处理器架构下载 core 归档。需要 Pyro 或 Modify 插件时，再下载同一版本和平台的 legacy 归档。发布页的 `SHA256SUMS` 列出每份安装包的校验值。Actions 只发布 Linux x64 和 ARM64 的预编译包；`main` 的两个目标都通过验证后才会公开预发行版。[Releases 下载](https://github.com/zkysimon/RustMaid/releases) · [构建记录](https://github.com/zkysimon/RustMaid/actions/workflows/build.yml)
 
 | 操作系统 | x64 归档标识 | ARM64 归档标识 | 兼容宿主所需 CPython |
 | --- | --- | --- | --- |
-| Windows | `x86_64-pc-windows-msvc` | `aarch64-pc-windows-msvc` | 3.13 |
 | Linux（glibc） | `x86_64-unknown-linux-gnu` | `aarch64-unknown-linux-gnu` | 3.10 |
+
+Windows 原生包不再随新版本发布，已发布的 Windows 包仍可下载。Windows 新部署可通过 WSL 2 使用 Linux 容器，也可以按下文从源码编译；原生 Windows 安装不会收到新的 Windows 安装包更新。
 
 将 core 归档解压到新的版本目录，以下命令都在该目录运行。`instance` 指向保存账号数据的实例目录，路径可以包含空格。升级时填入原实例的路径。
 

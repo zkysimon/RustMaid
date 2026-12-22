@@ -17,7 +17,7 @@
 
 `pagermaid.enums.command.CommandHandlerFunc` 和 `CommandHandlerDecorator` 在 Pyro、Modify 中都接受一个位置参数 `(x, /)`，返回传入的对象。插件应调用 `CommandHandlerFunc(callback)`。在 CPython 3.10 上，先前可用的 `CommandHandlerFunc(x=callback)` 现在会抛出 `TypeError`。这个约定只作用于这两个别名。
 
-四个发行目标都运行参数绑定回归，并用打包后的 worker 对照冻结签名。每个目标要求 Pyro 严格匹配 524/525 项声明、Modify 匹配 426/427 项，两个方言各保留主动移除的 `attach_report()` 一项缺失。[参数调用回归](../crates/legacy-services/tests/reference_types.rs) · [发行验收](https://github.com/zkysimon/RustMaid/actions/workflows/build.yml)
+当前的两个 Linux 发行目标都运行参数绑定回归，并用打包后的 worker 对照冻结签名。每个目标要求 Pyro 严格匹配 524/525 项声明、Modify 匹配 426/427 项，两个方言各保留主动移除的 `attach_report()` 一项缺失。[参数调用回归](../crates/legacy-services/tests/reference_types.rs) · [发行验收](https://github.com/zkysimon/RustMaid/actions/workflows/build.yml)
 
 提交 `e6e3f10` 的打包验收已在 Linux 和 Windows 的 x64、ARM64 四端确认上述 950 项全部严格匹配，调用形态差异为零。该次 Windows ARM64 任务随后在以普通账号启动独立的升级测试程序时被系统拒绝，整轮发行未发布。[四平台验收步骤](https://github.com/zkysimon/RustMaid/actions/runs/51059816905)
 

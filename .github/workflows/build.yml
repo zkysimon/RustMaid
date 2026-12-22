@@ -33,14 +33,6 @@ jobs:
             target: aarch64-unknown-linux-gnu
             arch: arm64
             python: '3.10'
-          - runner: windows-2022
-            target: x86_64-pc-windows-msvc
-            arch: x64
-            python: '3.13'
-          - runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            arch: arm64
-            python: '3.13'
     env:
       BUILD_ARCH: ${{ matrix.arch }}
       BUILD_TARGET: ${{ matrix.target }}
@@ -109,43 +101,6 @@ jobs:
           restore-keys: |
             cargo-${{ env.CACHE_SCOPE }}-${{ matrix.runner }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ steps.python.outputs.python-version }}-
 
-      - name: Enter the native MSVC developer environment
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $arch = $env:BUILD_ARCH
-          $component = if ($arch -eq 'arm64') { 'ARM64' } else { 'x86.x64' }
-          $vs = & $vswhere -latest -products '*' -requires "Microsoft.VisualStudio.Component.VC.Tools.$component" -property installationPath
-          if (-not $vs) { throw "The $arch MSVC toolset is missing" }
-
-          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
-          $vcarch = if ($arch -eq 'arm64') { 'arm64' } else { 'amd64' }
-          $settings = & $env:ComSpec /d /s /c "call `"$vcvars`" $vcarch >nul && set"
-          if ($LASTEXITCODE -ne 0) { throw "vcvarsall failed for $vcarch" }
-          foreach ($line in $settings) {
-            $name, $value = $line -split '=', 2
-            if ($name -and $null -ne $value -and [Environment]::GetEnvironmentVariable($name) -cne $value) {
-              [Environment]::SetEnvironmentVariable($name, $value)
-              $line >> $env:GITHUB_ENV
-            }
-          }
-          $cl = (Get-Command cl.exe -ErrorAction Stop).Source
-          if (-not $cl.EndsWith("\Host$arch\$arch\cl.exe", [StringComparison]::OrdinalIgnoreCase)) {
-            throw "Expected a native $arch compiler, found $cl"
-          }
-          Write-Host $cl
-          if ($arch -eq 'arm64') {
-            $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
-            $clang = Join-Path $llvm 'clang.exe'
-            $triple = & $clang -dumpmachine
-            if ($LASTEXITCODE -ne 0 -or $triple -notlike 'aarch64-*-windows-msvc*') {
-              throw "Expected Windows ARM64 clang, found $triple"
-            }
-            "CLANG_PATH=$clang" >> $env:GITHUB_ENV
-            "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
-          }
-
       - name: Test routing, Wasm dispatch and native CLI entrypoints
         run: >-
           cargo test --locked --release
@@ -159,22 +114,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ $RUNNER_OS == Windows ]]; then
-            # Git Bash also ships a link.exe. Use the linker beside the selected MSVC compiler.
-            cl_path=$(command -v cl.exe)
-            export PATH="${cl_path%/*}:$PATH"
-          fi
           cargo test --locked --release -p pagermaid-model --features telegram-entities --lib
           cargo test --locked --release -p pagermaid-services --lib --test native_commands --test localization --test services
           cargo test --locked --release -p pagermaid-user-commands --test offline
-          app_tests=(
-            application::apt::tests application::backup::tests application::status_tests
-            application::sudo::tests application::system::tests builtins::tests user_commands::tests
-          )
-          if [[ $RUNNER_OS != Windows ]]; then
-            app_tests+=(application::update::tests)
-          fi
-          cargo test --locked --release -p rustmaid --bin rustmaid -- "${app_tests[@]}"
+          cargo test --locked --release -p rustmaid --bin rustmaid -- \
+            application::apt::tests application::backup::tests application::status_tests \
+            application::sudo::tests application::system::tests application::update::tests \
+            builtins::tests user_commands::tests
 
       - name: Test update verification and plugin catalogs
         run: cargo test --locked --release -p rustmaid-self-update -p pagermaid-catalog
@@ -186,15 +132,6 @@ jobs:
         run: |
           set -euo pipefail
           core_binary=target/release/rustmaid
-          if [[ $RUNNER_OS == Windows ]]; then
-            core_binary+=.exe
-            # Use MSVC's link.exe and Git Bash's GNU tar, find, sort and timeout.
-            cl_path=$(command -v cl.exe)
-            export PATH="${cl_path%/*}:/usr/bin:$PATH"
-            PYO3_PYTHON=$(cygpath -u "$PYO3_PYTHON")
-            TMPDIR=$(cygpath -u "$RUNNER_TEMP")
-            export PYO3_PYTHON TMPDIR
-          fi
           tar --version | grep -F 'GNU tar'
           jq --version
 
@@ -216,37 +153,6 @@ jobs:
           sha256sum -- "$CORE_ARCHIVE" "$LEGACY_ARCHIVE" > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
 
-      - name: Prepare a private Windows interpreter for the upgrade check
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          BUILD_PYTHON: ${{ steps.python.outputs.python-path }}
-        run: |
-          $source = (& $env:BUILD_PYTHON -I -c 'import sys; print(sys.base_prefix)').Trim()
-          $root = Join-Path "$($env:SystemDrive)\" ("rm-qa-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
-          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
-          $acl = [System.Security.AccessControl.DirectorySecurity]::new()
-          $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-          $owner = $identity.User
-          $principal = [System.Security.Principal.WindowsPrincipal]::new($identity)
-          if ($principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
-            $owner = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
-          }
-          $acl.SetOwner($owner)
-          $acl.SetAccessRuleProtection($true, $false)
-          $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
-          foreach ($sid in @($owner.Value, 'S-1-5-18', 'S-1-5-32-544') | Select-Object -Unique) {
-            $identity = [System.Security.Principal.SecurityIdentifier]::new($sid)
-            $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
-              $identity, 'FullControl', $inherit, 'None', 'Allow'))
-          }
-          Set-Acl -LiteralPath $root -AclObject $acl
-          $private = Join-Path $root 'py'
-          & robocopy $source $private /E /COPY:DAT /DCOPY:DAT /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP
-          if ($LASTEXITCODE -gt 7) { throw "Copying the runner interpreter failed ($LASTEXITCODE)" }
-          "RUSTMAID_PRIVATE_QA=$root" >> $env:GITHUB_ENV
-          exit 0
-
       - name: Test the published Python API and managed update from the archives
         shell: bash
         env:
@@ -255,58 +161,38 @@ jobs:
           set -euo pipefail
           # Hosted tool caches can be writable by other accounts. Exercise the
           # updater in a private installation, with its production checks enabled.
-          suffix=
-          if [[ $RUNNER_OS == Windows ]]; then
-            suffix=.exe
-            scratch=$(cygpath -u "$RUSTMAID_PRIVATE_QA")
-            python="$scratch/py/python.exe"
-            cl_path=$(command -v cl.exe)
-            export PATH="${cl_path%/*}:/usr/bin:$scratch/py:$PATH"
-            mkdir "$scratch/tmp"
-            TMP=$(cygpath -aw "$scratch/tmp")
-            TEMP=$TMP
-            export TMP TEMP
-          else
-            scratch=$(mktemp -d /tmp/rustmaid-qa.XXXXXXXX)
-            source_prefix=$("$PYO3_PYTHON" -I -c 'import sys; print(sys.base_prefix)')
-            mkdir -m 700 "$scratch/py" "$scratch/tmp"
-            cp -RL -- "$source_prefix/." "$scratch/py/"
-            chmod -R go-w "$scratch/py"
-            python="$scratch/py/bin/python3.10"
-            export LD_LIBRARY_PATH="$scratch/py/lib" TMPDIR="$scratch/tmp"
-          fi
+          scratch=$(mktemp -d /tmp/rustmaid-qa.XXXXXXXX)
+          source_prefix=$("$PYO3_PYTHON" -I -c 'import sys; print(sys.base_prefix)')
+          mkdir -m 700 "$scratch/py" "$scratch/tmp"
+          cp -RL -- "$source_prefix/." "$scratch/py/"
+          chmod -R go-w "$scratch/py"
+          python="$scratch/py/bin/python3.10"
+          export LD_LIBRARY_PATH="$scratch/py/lib" TMPDIR="$scratch/tmp"
           payload="$scratch/release"
           mkdir -p "$payload"
           tar -xzf "dist/$CORE_ARCHIVE" -C "$payload"
           tar -xzf "dist/$LEGACY_ARCHIVE" -C "$payload"
 
-          app="$payload/bin/rustmaid$suffix"
+          app="$payload/bin/rustmaid"
           "$python" -I -B rust-tests/check-release-chat.py "$app" | tee -a "$GITHUB_STEP_SUMMARY"
 
           "$python" -I -m venv "$scratch/venv"
           pip_python="$scratch/venv/bin/python"
-          [[ -x $pip_python ]] || pip_python="$scratch/venv/Scripts/python.exe"
           "$pip_python" -I -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
             --require-hashes --find-links "$payload/legacy/wheels" -r "$payload/legacy/requirements.txt"
           export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
           VIRTUAL_ENV=$("$pip_python" -I -c 'import sys; print(sys.prefix)' | tr -d '\r')
           PYTHONHOME=$("$python" -I -c 'import sys; print(sys.base_prefix)' | tr -d '\r')
           export VIRTUAL_ENV PYTHONHOME
-          if [[ $RUNNER_OS == Windows ]]; then
-            export PATH="$(cygpath -u "$PYTHONHOME"):$PATH"
-            RUSTMAID_TEST_RELEASE_BIN=$(cygpath -aw "$payload/bin")
-            RUSTMAID_TEST_RELEASE_WHEELS=$(cygpath -aw "$payload/legacy/wheels")
-          else
-            export LD_LIBRARY_PATH="$PYTHONHOME/lib"
-            RUSTMAID_TEST_RELEASE_BIN="$payload/bin"
-            RUSTMAID_TEST_RELEASE_WHEELS="$payload/legacy/wheels"
-          fi
+          export LD_LIBRARY_PATH="$PYTHONHOME/lib"
+          RUSTMAID_TEST_RELEASE_BIN="$payload/bin"
+          RUSTMAID_TEST_RELEASE_WHEELS="$payload/legacy/wheels"
           export RUSTMAID_TEST_RELEASE_BIN RUSTMAID_TEST_RELEASE_WHEELS
 
           cargo build --locked --release -p pagermaid-compat-audit
           rc=0
-          "target/release/pagermaid-compat-audit$suffix" --reference-repo "$PWD" \
-            --legacy-host "$payload/bin/pagermaid-legacy-host$suffix" --report "$scratch/surface.json" || rc=$?
+          "target/release/pagermaid-compat-audit" --reference-repo "$PWD" \
+            --legacy-host "$payload/bin/pagermaid-legacy-host" --report "$scratch/surface.json" || rc=$?
           [[ $rc == 1 ]]
           jq -e '
             def verified($total):
@@ -335,36 +221,8 @@ jobs:
             commands::system::tests::restart_helpers_preserve_signatures_owner_and_pending_edits_in_both_sdks \
             | tee "$scratch/legacy-commands.log"
           grep -Fq 'test result: ok. 2 passed; 0 failed; 0 ignored;' "$scratch/legacy-commands.log"
-          if [[ $RUNNER_OS == Windows ]]; then
-            cargo test --locked --release -p rustmaid-self-update --lib --no-run --message-format=json \
-              > "$scratch/test-build.jsonl"
-            test_bin=$(jq -esr '
-              [ .[] | select(.reason == "compiler-artifact" and .profile.test
-                              and .target.name == "rustmaid_self_update") | .executable | strings ]
-              | if length == 1 then first else error("missing update test executable") end
-            ' "$scratch/test-build.jsonl" | tr -d '\r')
-            cp -- "$(cygpath -u "$test_bin")" "$scratch/acceptance.exe"
-            cargo test --locked --release -p rustmaid --bin rustmaid --no-run --message-format=json \
-              > "$scratch/app-test-build.jsonl"
-            app_test_bin=$(jq -esr '
-              [ .[] | select(.reason == "compiler-artifact" and .profile.test
-                              and .target.name == "rustmaid" and .target.kind == ["bin"])
-                | .executable | strings ]
-              | if length == 1 then first else error("missing RustMaid app test executable") end
-            ' "$scratch/app-test-build.jsonl" | tr -d '\r')
-            cp -- "$(cygpath -u "$app_test_bin")" "$scratch/app-update-tests.exe"
-            # Compile the test-only child before switching away from the runner's toolchain.
-            rustc --edition=2021 -C debuginfo=0 rust-tests/self-update-fixture.rs \
-              -o "$scratch/update-fixture.exe"
-          else
-            cargo test --locked --release -p rustmaid-self-update --lib tests::real_packaged_legacy_release \
-              -- --exact --ignored
-          fi
-
-      - name: Test the deployed update under an ordinary Windows account
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./.github/scripts/test-windows-update.ps1
+          cargo test --locked --release -p rustmaid-self-update --lib tests::real_packaged_legacy_release \
+            -- --exact --ignored
 
       - name: Upload core archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -423,21 +281,17 @@ jobs:
           path: checksums
           digest-mismatch: error
 
-      - name: Verify all eight archives against their build jobs
+      - name: Verify both Linux targets' archives against their build jobs
         shell: python
         run: |
           import hashlib
           from pathlib import Path
 
-          targets = (
-              "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
-              "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
-          )
+          targets = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
           archives = Path("archives")
           digests = {}
           for target in targets:
-              python = "3.13" if target.endswith("windows-msvc") else "3.10"
-              names = [f"rustmaid-core-{target}.tar.gz", f"rustmaid-legacy-{target}-py{python}.tar.gz"]
+              names = [f"rustmaid-core-{target}.tar.gz", f"rustmaid-legacy-{target}-py3.10.tar.gz"]
               lines = []
               for name in names:
                   path = archives / name
@@ -570,7 +424,7 @@ jobs:
           release = api(endpoint)
           check_draft(release, tag_exists)
           if assets(release) != local:
-              raise SystemExit(f"Draft {tag} does not contain the nine verified assets")
+              raise SystemExit(f"Draft {tag} does not contain all {len(local)} verified assets")
           result = api(endpoint, "-X", "PATCH", "-F", "draft=false",
                        "-f", "make_latest=false" if prerelease else "make_latest=legacy")
           if result["draft"]:

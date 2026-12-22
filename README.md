@@ -1,15 +1,27 @@
 # RustMaid
 
-RustMaid 是用 Rust 编写的 Telegram 用户机器人，可以在自己的账号上运行 Wasm 插件。兼容版也支持 PagerMaid-Pyro 和 PagerMaid-Modify 插件。
+RustMaid 是用 Rust 编写的 Telegram 用户机器人。它登录的是你自己的 Telegram 账号，不是 BotFather 创建的机器人账号。你可以在聊天里用内置命令管理插件、查看运行状态，也可以安装 Wasm 插件来扩展功能。已有 PagerMaid 插件的用户可以用兼容版逐步迁移，不必先重写插件。
 
-## Docker 安装
+## 选哪个版本？
 
-在装有 Git 和 Docker Compose v2 的 Linux 终端中运行以下命令。
+| | Core 原生版 | Legacy 兼容版 |
+| --- | --- | --- |
+| 内置命令、Wasm 插件 | 支持 | 支持，同一套 Rust 核心 |
+| PagerMaid 的 Python 插件 | 不支持 | 通过独立的 Python 兼容进程运行 Pyro / Modify 插件 |
+| Python 环境 | 不需要 | Docker 镜像自带；手动安装需准备匹配的 CPython |
+| Docker 标签 | `ghcr.io/zkysimon/rustmaid:latest` | `ghcr.io/zkysimon/rustmaid:legacy` |
+| Linux 下载包 | 下载 `rustmaid-core-…` | 先装 Core，再把同版本、同架构的 `rustmaid-legacy-…` 解压到同一安装目录 |
+
+**新安装、没有旧 Python 插件：选 Core。** 还在用 PagerMaid-Pyro 或 PagerMaid-Modify 的插件，就选 Legacy。兼容版不等于所有旧插件都能直接运行；第三方插件可能还需要自己的依赖，或用到了尚未适配的接口。[旧插件兼容说明](docs/rust-compatibility.md)
+
+## 快速开始
+
+推荐用 Docker Compose。以下命令在装有 Git 和 Docker Compose v2 的 Linux 终端运行。Windows 可以在 WSL 2 中用 Docker 的 Linux 容器。
 
 ```sh
 git clone --depth 1 https://github.com/zkysimon/RustMaid.git rustmaid && cd rustmaid && bash utils/docker.sh
 ```
 
-选择 `1` 初始化，在 `instance/data/config.yml` 中填入 `api_id` 和 `api_hash`。再运行 `bash utils/docker.sh`，选择 `1` 并按提示登录 Telegram。
+选择 `1` 初始化。在 `instance/data/config.yml` 中填入从 [Telegram](https://my.telegram.org/apps) 获取的 `api_id` 和 `api_hash`，再运行菜单、选择 `1` 并按提示登录。需要 Legacy 时，按 [Docker 指南](utils/docker.md#切换兼容版与回退) 将项目 `.env` 的 `RUSTMAID_IMAGE_TAG` 设为 `legacy`。
 
-[Windows 和 Linux 安装包](https://github.com/zkysimon/RustMaid/releases) · [安装指南](INSTALL.md) · [Docker 镜像与旧插件](utils/docker.md)
+[Linux x64 / ARM64 安装包](https://github.com/zkysimon/RustMaid/releases) · [二进制安装与源码编译](INSTALL.md) · [Docker 完整指南](utils/docker.md) · [Wasm 插件示例](examples/ping/)
