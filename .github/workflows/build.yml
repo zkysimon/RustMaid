@@ -281,14 +281,12 @@ jobs:
           "target/release/pagermaid-compat-audit$suffix" --reference-repo "$PWD" \
             --legacy-host "$payload/bin/pagermaid-legacy-host$suffix" --report "$scratch/surface.json" || rc=$?
           [[ $rc == 1 ]]
-          jq -e --arg runner "$RUNNER_OS" '
+          jq -e '
             def verified($total):
               .groups.declared_symbols as $s |
               $s.counts.total == $total and $s.counts.resolved == $total - 1
               and $s.counts.lookup_errors == 0 and $s.counts.inspection_errors == 0
-              and ([$s.differences | to_entries[] | select(.value.status == "changed") | .key] | sort)
-                == (if $runner == "Linux" then ["pagermaid.enums.command:CommandHandlerDecorator",
-                      "pagermaid.enums.command:CommandHandlerFunc"] else [] end)
+              and $s.counts.matched == $total - 1 and $s.counts.changed == 0
               and (.groups.roles.counts.matched == .groups.roles.counts.total)
               and (.groups.native_identities.counts.matched == .groups.native_identities.counts.total)
               and ([$s.differences | to_entries[] | select(.value.status == "missing") | .key]
@@ -297,6 +295,11 @@ jobs:
               and (.runtime.blocked_python_audit_events | length) == 0
               and (.dialects.pyro | verified(525)) and (.dialects.modify | verified(427))
           ' "$scratch/surface.json" >/dev/null
+          jq -r '.dialects | to_entries[] | .key as $dialect | .value.groups.declared_symbols.counts
+            | "- \($dialect) historical declarations: \(.matched)/\(.total) exact, \(.changed) changed, \(.missing) missing"' \
+            "$scratch/surface.json" >> "$GITHUB_STEP_SUMMARY"
+          site_packages=$("$pip_python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))' | tr -d '\r')
+          PYTHONPATH="$site_packages" cargo test --locked --release -p pagermaid-legacy-services --test reference_types
           if [[ $RUNNER_OS == Windows ]]; then
             cargo test --locked --release -p rustmaid-self-update --lib --no-run --message-format=json \
               > "$scratch/test-build.jsonl"

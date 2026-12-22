@@ -13,6 +13,12 @@
 
 ### 当前版本实测
 
+`pagermaid.enums.command.CommandHandlerFunc` 和 `CommandHandlerDecorator` 在 Pyro、Modify 中都接受一个位置参数 `(x, /)`，返回传入的对象。插件应调用 `CommandHandlerFunc(callback)`。在 CPython 3.10 上，先前可用的 `CommandHandlerFunc(x=callback)` 现在会抛出 `TypeError`。这个约定只作用于这两个别名。
+
+四个发行目标都运行参数绑定回归，并用打包后的 worker 对照冻结签名。每个目标要求 Pyro 严格匹配 524/525 项声明、Modify 匹配 426/427 项，两个方言各保留主动移除的 `attach_report()` 一项缺失。[参数调用回归](../crates/legacy-services/tests/reference_types.rs) · [发行验收](https://github.com/zkysimon/RustMaid/actions/workflows/build.yml)
+
+#### 提交 `63b48f3` 的本地审计
+
 每个平台逐行比较了 3,018 项。相对改名前的冻结构建，唯一失去匹配的是主动移除的 `attach_report()`，在 Pyro 和 Modify 中各计一项。两端均已解析 950/952 项历史声明，查找和检查错误均为零。[逐平台统计与二进制指纹](../rust-tests/observed/unified-apt.json)
 
 | 平台 | 全表严格匹配 | 上轮匹配、本轮失配 | 历史声明严格匹配 | 已解析但调用形态不同 | 未解析声明 | 四份归档绑定 |
@@ -20,7 +26,7 @@
 | Windows x64 | 3,012/3,018 | 2 | 950 | 0 | 2 | 521/521 |
 | Linux x86_64 | 2,998/3,018 | 2 | 946 | 4 | 2 | 521/521 |
 
-Linux 的四条调用形态差异来自两个方言各自导出的 `CommandHandlerFunc` 和 `CommandHandlerDecorator`。同版本历史 CPython 上的 `typing.NewType` 接受相同的参数。严格接口审计保留了这些差异、托管 SDK 子类的类型名以及移除的上报入口，退出码为 1。[Windows 接口表](../rust-tests/observed/unified-apt-windows-surface.json.gz) · [Linux 接口表](../rust-tests/observed/unified-apt-linux-surface.json.gz)
+该提交在 Linux 上的四条调用形态差异来自两个方言各自导出的 `CommandHandlerFunc` 和 `CommandHandlerDecorator`。同版本历史 CPython 上的 `typing.NewType` 接受相同的参数。严格接口审计保留了这些差异、托管 SDK 子类的类型名以及移除的上报入口，退出码为 1。[Windows 接口表](../rust-tests/observed/unified-apt-windows-surface.json.gz) · [Linux 接口表](../rust-tests/observed/unified-apt-linux-surface.json.gz)
 
 四份原始插件归档中的 Pyro 186 项和 Modify 335 项均按原调用方式绑定，退出码为 0。两端的混合回放均匹配全部五个有序动作。安装示例插件后，普通命令 `,ping` 返回 `pong`，停用示例后由内置命令响应。[Windows 归档绑定](../rust-tests/observed/unified-apt-windows-declarations.json.gz) · [Linux 归档绑定](../rust-tests/observed/unified-apt-linux-declarations.json.gz)
 

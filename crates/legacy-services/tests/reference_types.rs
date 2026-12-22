@@ -11,6 +11,8 @@ fn legacy_constructors_and_newtypes_obey_their_python_call_contracts() -> PyResu
         let event_loop = asyncio.call_method0("new_event_loop")?;
         asyncio.call_method1("set_event_loop", (&event_loop,))?;
         let scope = PyDict::new(py);
+        let newtype = py.import("typing")?.getattr("NewType")?;
+        scope.set_item("original_call", newtype.getattr("__call__")?)?;
         for dialect in ["pyro", "modify"] {
             let modules = service_modules(py, root.path(), &bridge, dialect, &shared)?;
             scope.set_item("modules", modules)?;
@@ -19,7 +21,7 @@ fn legacy_constructors_and_newtypes_obey_their_python_call_contracts() -> PyResu
                 pyo3::ffi::c_str!(
                     r#"
 from inspect import signature
-from typing import NewType
+from typing import Any, Awaitable, Callable, ForwardRef, NewType, Union
 
 def rejects(exception, function, *args, **kwargs):
     try:
@@ -91,17 +93,26 @@ class Combined(errors.QRCodeWebNeedPWDError, OtherQR):
 assert Combined(hint=marker).forwarded == "Account needs to be verified"
 
 command = modules["pagermaid.enums.command"]
-standard = NewType("Standard", object)
-for alias in (command.CommandHandlerFunc, command.CommandHandlerDecorator):
-    assert type(alias) is type(standard)
-    assert signature(alias) == signature(standard)
+assert NewType.__call__ is original_call
+handler = ForwardRef("CommandHandler")
+func = command.CommandHandlerFunc
+decorator = command.CommandHandlerDecorator
+if "previous_aliases" in globals():
+    assert previous_aliases[0] is func and previous_aliases[1] is decorator
+previous_aliases = (func, decorator)
+for alias, name, supertype in (
+    (func, "CommandHandlerFunc", Callable[[Any, Any], Awaitable[Any]]),
+    (decorator, "CommandHandlerDecorator", Callable[[Union[handler, func]], handler]),
+):
+    assert isinstance(alias, NewType)
+    assert alias.__name__ == alias.__qualname__ == name
+    assert alias.__module__ == "pagermaid.enums.command"
+    assert alias.__supertype__ == supertype
+    assert str(signature(alias)) == "(x, /)"
     assert alias(marker) is marker
-    try:
-        standard(x=marker)
-    except TypeError:
-        rejects(TypeError, alias, x=marker)
-    else:
-        assert alias(x=marker) is marker
+    rejects(TypeError, alias, x=marker)
+    rejects(TypeError, alias, marker, x=marker)
+    rejects(TypeError, alias, other=marker)
     rejects(TypeError, alias)
     rejects(TypeError, alias, marker, marker)
 "#

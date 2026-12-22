@@ -1,4 +1,4 @@
-use crate::{export, function_exports, insert_module, item, new_module};
+use crate::{class, export, function_exports, insert_module, item, new_module, sdk_types};
 use pyo3::{
     prelude::*,
     types::{PyDict, PyList, PyModule},
@@ -58,6 +58,29 @@ fn inject<'py>(
     Ok(values.into_any())
 }
 
+#[pyfunction(signature = (_alias, x, /))]
+fn command_alias_call<'py>(_alias: &Bound<'py, PyAny>, x: Bound<'py, PyAny>) -> Bound<'py, PyAny> {
+    x
+}
+
+fn command_newtype<'py>(
+    typing: &Bound<'py, PyModule>,
+    glue: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = typing.py();
+    let newtype = typing.getattr("NewType")?;
+    if py.version_info() >= (3, 11) {
+        return Ok(newtype);
+    }
+    // CPython 3.10 accepts x= on NewType. Narrow only the two plugin aliases
+    // to the positional identity call used by the frozen plugin API.
+    let attrs = PyDict::new(py);
+    attrs.set_item("__module__", "pagermaid.enums.command")?;
+    let call = sdk_types::method(glue, &wrap_pyfunction!(command_alias_call, py)?, false)?;
+    attrs.set_item("__call__", call)?;
+    class(py, "_CommandNewType", &newtype, &attrs)
+}
+
 pub(crate) fn install<'py>(
     py: Python<'py>,
     modules: &Bound<'py, PyDict>,
@@ -72,39 +95,30 @@ pub(crate) fn install<'py>(
         module.setattr("MESSAGE_PARAMETER_NAMES", ("message",))?;
     }
     module.add_function(wrap_pyfunction!(inject, &module)?)?;
-    function_exports(
-        &module,
-        &item(modules, "pagermaid.static")?.getattr("_async")?,
-        &["inject"],
-    )?;
+    let glue = item(modules, "pagermaid.static")?.getattr("_async")?;
+    function_exports(&module, &glue, &["inject"])?;
     insert_module(modules, &module)?;
 
-    // These are the original runtime NewType objects. Calling either on a
-    // callback returns it unchanged, as Python's typing contract requires.
+    // Both dialects must put the same aliases in their handler annotations.
     let aliases = match shared.get_item("_command_aliases")? {
         Some(module) => module.downcast_into::<PyModule>()?,
         None => {
             let module = new_module(py, "pagermaid.enums.command")?;
             let t = py.import("typing")?;
+            let newtype = command_newtype(&t, &glue)?;
             let any = t.getattr("Any")?;
             let callable = t.getattr("Callable")?;
             let future = t.getattr("Awaitable")?.get_item(&any)?;
-            let func = t.call_method1(
-                "NewType",
-                (
-                    "CommandHandlerFunc",
-                    callable.get_item((PyList::new(py, [&any, &any])?, future))?,
-                ),
-            )?;
+            let func = newtype.call1((
+                "CommandHandlerFunc",
+                callable.get_item((PyList::new(py, [&any, &any])?, future))?,
+            ))?;
             let handler = t.call_method1("ForwardRef", ("CommandHandler",))?;
             let arg = t.getattr("Union")?.get_item((&handler, &func))?;
-            let decorator = t.call_method1(
-                "NewType",
-                (
-                    "CommandHandlerDecorator",
-                    callable.get_item((PyList::new(py, [arg])?, handler))?,
-                ),
-            )?;
+            let decorator = newtype.call1((
+                "CommandHandlerDecorator",
+                callable.get_item((PyList::new(py, [arg])?, handler))?,
+            ))?;
             func.setattr("__module__", "pagermaid.enums.command")?;
             decorator.setattr("__module__", "pagermaid.enums.command")?;
             module.setattr("CommandHandlerFunc", func)?;
