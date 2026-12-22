@@ -2,24 +2,34 @@
 
 RustMaid 在你的 Telegram 账号上运行插件。聊天命令使用实例的前缀和插件注册的名字。例如，发送 `,apt install ping` 安装示例，再发送 `,ping` 就会收到 `pong`。
 
-GitHub Actions 为 Windows 和 Linux 的 x64、ARM64 构建并测试安装包。`main` 上的提交通过全部平台检查后，工作流会自动将归档和 SHA-256 清单发布到对应提交的预发行版。源码部署也可以拉取 `main` 重新构建。[下载安装包](https://github.com/zkysimon/RustMaid/releases) · [自动构建](https://github.com/zkysimon/RustMaid/actions/workflows/build.yml) · [升级已有实例](INSTALL.md#迁移更新与回退)
+官方 Docker 镜像面向 Linux amd64 和 arm64，部署机使用 Docker Compose 拉取。GitHub Actions 也为 Windows 和 Linux 的 x64、ARM64 构建并测试二进制安装包。`main` 的全部平台检查通过后，归档和 SHA-256 清单会发布到对应提交的预发行版。[下载安装包](https://github.com/zkysimon/RustMaid/releases) · [自动构建](https://github.com/zkysimon/RustMaid/actions/workflows/build.yml) · [升级已有实例](INSTALL.md#迁移更新与回退)
 
-## 启动实例
+## 用 Docker 启动实例
 
-基础程序可以独立于 Python 构建和运行。在源码根目录执行以下命令。Windows 使用 `target\release\rustmaid.exe`。
+默认镜像 `ghcr.io/zkysimon/rustmaid:latest` 运行 Rust 核心和 Wasm 插件。需要 PagerMaid-Pyro 或 PagerMaid-Modify 插件时，使用同仓库的 `:legacy`。两个标签跟随成功发布镜像的 `main` 构建。请从 Packages 确认所需标签已公开。公开镜像可匿名拉取。[镜像标签](https://github.com/zkysimon/RustMaid/pkgs/container/rustmaid)
 
-```sh
-cargo build --locked --release -p rustmaid
-target/release/rustmaid --root ./instance init
-```
-
-在 `instance/data/config.yml` 填写自己的 `api_id` 和 `api_hash`，或设置 `API_ID` 和 `API_HASH`。随后启动账号。
+在 Linux 主机上一个新的空目录中执行以下命令。模板将账号数据挂载在 `./instance`，容器进程使用该目录所有者的 UID 和 GID。
 
 ```sh
-target/release/rustmaid --root ./instance run
+curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/zkysimon/RustMaid/main/docker-compose.gen.yml
+mkdir -m 700 instance
+(umask 077; printf 'RUSTMAID_UID=%s\nRUSTMAID_GID=%s\nRUSTMAID_IMAGE_TAG=latest\n' "$(id -u)" "$(id -g)" > .env)
+docker compose run --rm --no-deps rustmaid init
 ```
 
-同一实例目录只允许一个 Rust 主进程持有写锁。离线管理命令在实例停止时执行。运行中的实例通过已授权的 Telegram 命令或 Web 界面管理。下文的 `rustmaid` 指安装后的命令，从源码运行时可换成刚编译的可执行文件路径。升级旧实例前先停止旧进程并备份其数据。[安装与发行说明](INSTALL.md)
+在 `instance/data/config.yml` 填写自己的 `api_id` 和 `api_hash`，或设置 `API_ID` 和 `API_HASH`。如需兼容版，将 `.env` 中的 `RUSTMAID_IMAGE_TAG` 改为 `legacy`。首次登录在前台按提示授权。
+
+```sh
+docker compose run --rm --no-deps rustmaid run
+```
+
+授权后按 Ctrl+C 停止前台进程，再启动后台服务。已有实例先停机备份，并沿用原项目和挂载。原来使用源码构建的项目可按迁移说明切换镜像来源。[旧实例迁移](utils/docker.md#现有部署与数据迁移)
+
+```sh
+docker compose pull && docker compose up -d --no-build
+```
+
+同一实例目录只允许一个 Rust 主进程持有写锁。离线管理命令在实例停止时执行，运行中的实例通过已授权的 Telegram 命令或 Web 界面管理。[Docker 部署、切换兼容版与回退](utils/docker.md) · [二进制安装与源码构建](INSTALL.md)
 
 ## 插件管理
 
@@ -38,7 +48,7 @@ target/release/rustmaid --root ./instance run
 | 读写插件的设置 | `,apt setting reminders greeting`、`,apt setting reminders greeting 到时间了` |
 | 添加软件源 | `,apt source add URL` |
 
-服务停止时，终端使用相同的命令名。可以按名称安装，也可以指定本地插件文件或目录。
+服务停止时，Docker 实例可用 `docker compose run --rm --no-deps rustmaid apt status` 查看插件状态，也可将 `apt status` 换为安装命令。二进制安装可在终端使用以下命令，按名称或本地路径安装插件。
 
 ```sh
 rustmaid --root ./instance apt install ping
@@ -50,7 +60,9 @@ rustmaid --root ./instance apt install ./my-plugin
 
 ## 更新 RustMaid
 
-在 Telegram 中用自己的账号发送 `-update`，可以更新整套 RustMaid。更新器从本项目的 GitHub Releases 选择当前系统和架构的发行包，核对校验清单，再切换到新版本并重启。已经安装的兼容工作进程随主程序一起更新。实例的配置、账号会话和已安装插件保存在原处。只更新插件时，使用 `-apt update`。[安装与回退](INSTALL.md#迁移更新与回退)
+Docker 部署在原 Compose 项目目录执行 `docker compose pull && docker compose up -d --no-build`。固定版本可选择 `build-<12sha>`、`build-<12sha>-legacy` 或已发布的 `v*` 对应标签。[切换镜像与回退](utils/docker.md#切换兼容版与回退)
+
+使用二进制发行包的部署可在 Telegram 中用自己的账号发送 `-update` 更新整套 RustMaid。更新器从本项目的 GitHub Releases 选择当前系统和架构的发行包，核对校验清单，再切换到新版本并重启。已经安装的兼容工作进程随主程序一起更新。实例的配置、账号会话和已安装插件保存在原处。只更新插件时，使用 `-apt update`。[安装与回退](INSTALL.md#迁移更新与回退)
 
 ## 开发与兼容
 

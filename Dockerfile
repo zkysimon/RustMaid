@@ -27,17 +27,19 @@ RUN PYO3_PYTHON=/tmp/build-env/bin/python bash utils/package.sh legacy /tmp/lega
     && mkdir /release && tar -xzf /tmp/legacy.tar.gz -C /release
 
 FROM debian:bookworm-slim AS core
+# The legacy parent link lets both mount destinations reach the same workdir.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libgcc-s1 \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 10001 pagermaid \
-    && useradd --uid 10001 --gid pagermaid --home-dir /pagermaid --no-create-home pagermaid \
-    && install -d -o pagermaid -g pagermaid /pagermaid/workdir \
+    && groupadd --gid 10001 rustmaid \
+    && useradd --uid 10001 --gid rustmaid --home-dir /rustmaid --no-create-home rustmaid \
+    && install -d -m 0755 /rustmaid \
+    && install -d -m 0700 -o rustmaid -g rustmaid /rustmaid/workdir \
+    && ln -s /rustmaid /pagermaid \
     && ln -s /opt/rustmaid /opt/pagermaid
 COPY --from=build-core /release/ /opt/rustmaid/
 COPY utils/docker-config.sh /usr/local/bin/rustmaid-entrypoint
-ENV PAGERMAID_ROOT=/pagermaid/workdir \
-    PATH="/opt/rustmaid/bin:${PATH}"
-WORKDIR /pagermaid/workdir
+ENV PATH="/opt/rustmaid/bin:${PATH}"
+WORKDIR /rustmaid/workdir
 USER 10001:10001
 RUN /opt/rustmaid/bin/rustmaid --version \
     && test -r /opt/rustmaid/examples/ping/plugin.wasm \

@@ -2,6 +2,18 @@
 
 标准包包含 Rust 可执行文件、Wasmtime 原生插件运行时和已编译的 ping 插件。运行标准包需要与构建时匹配的操作系统、CPU 架构和系统运行库。Linux 区分 glibc 和 musl，目标机的 libc 需要提供二进制使用的符号版本。Windows 运行库取决于归档的目标工具链，例如 MSVC 构建使用相应架构的 Visual C++ 运行库。只有启用历史 Python 插件的实例才需要可选兼容包和 CPython。
 
+## 用 Docker Compose 安装
+
+项目的 GHCR 镜像面向 Linux amd64 和 arm64。编译、镜像构建和容器运行验证由 GitHub Actions 完成，部署机拉取已公开的标签。默认的 `ghcr.io/zkysimon/rustmaid:latest` 提供原生核心与 Wasm 插件。同仓库的 `ghcr.io/zkysimon/rustmaid:legacy` 还提供 PagerMaid-Pyro 和 PagerMaid-Modify 的运行环境。公开标签可匿名拉取，实际可用版本见镜像发布记录。[镜像标签](https://github.com/zkysimon/RustMaid/pkgs/container/rustmaid) · [镜像构建记录](https://github.com/zkysimon/RustMaid/actions/workflows/images.yml)
+
+首次部署使用 Compose 模板初始化实例、填写 Telegram API 凭据并在前台授权。已有实例继续使用原项目名、挂载和覆盖文件。完成配置后，在该项目目录启动或更新服务。[首次启动步骤](utils/docker.md#首次启动) · [旧卷迁移](utils/docker.md#现有部署与数据迁移)
+
+```sh
+docker compose pull && docker compose up -d --no-build
+```
+
+`latest` 和 `legacy` 跟随成功发布的 `main`。可在项目 `.env` 的 `RUSTMAID_IMAGE_TAG` 中指定 `build-<12sha>`，兼容版使用 `build-<12sha>-legacy`，其中 `<12sha>` 是提交号的前 12 位。使用已发布的 `v*` 版本时，原生版使用版本标签，兼容版在标签后加 `-legacy`。[切换兼容版和按固定标签回退](utils/docker.md#切换兼容版与回退)
+
 ## 从二进制包启动
 
 在 GitHub Releases 中选择要部署的版本，按操作系统和处理器架构下载 core 归档。需要 Pyro 或 Modify 插件时，再下载同一版本和平台的 legacy 归档。发布页的 `SHA256SUMS` 列出每份安装包的校验值。每次推送到 `main` 后，只有全部目标通过验证的构建才会公开为预发行版。[Releases 下载](https://github.com/zkysimon/RustMaid/releases) · [构建记录](https://github.com/zkysimon/RustMaid/actions/workflows/build.yml)
@@ -72,7 +84,7 @@ rustup target add --toolchain 1.100.1 wasm32-unknown-unknown
 RUSTUP_TOOLCHAIN=1.100.1 bash utils/package.sh core ./rustmaid-core.tar.gz
 ```
 
-脚本通过 SDK 的 `pagermaid-plugin-pack` 将带有 WIT 元数据的 Wasm 模块编码为组件。RustMaid 使用原有的 WIT 接口 `pagermaid:plugin@1.0.0` 加载组件。打包脚本在临时实例中安装组件、核对注册，并回放命令验证 `pong` 回复。归档只收集明确指定的二进制、示例、安装脚本和许可证文件。将已经验证的原生可执行文件作为第三个参数传入，可以直接打包该文件。使用与该二进制一致的平台、工具链和锁定依赖，脚本会核对报告的版本、收集许可声明，并执行同样的离线验证。压缩包可解压到另一台兼容的机器上。Docker 构建和挂载的示例见 [Docker 部署说明](utils/docker.md)。
+脚本通过 SDK 的 `pagermaid-plugin-pack` 将带有 WIT 元数据的 Wasm 模块编码为组件。RustMaid 使用原有的 WIT 接口 `pagermaid:plugin@1.0.0` 加载组件。打包脚本在临时实例中安装组件、核对注册，并回放命令验证 `pong` 回复。归档只收集明确指定的二进制、示例、安装脚本和许可证文件。将已经验证的原生可执行文件作为第三个参数传入，可以直接打包该文件。使用与该二进制一致的平台、工具链和锁定依赖，脚本会核对报告的版本、收集许可声明，并执行同样的离线验证。压缩包可解压到另一台兼容的机器上。需要自行构建 Debian 或 Alpine 镜像时，可显式选用源码构建覆盖文件。[Docker 源码构建选项](utils/docker.md#显式从-debian-或-alpine-源码构建)
 
 ## 可选的 Pyro / Modify 兼容包
 
@@ -131,7 +143,7 @@ exec chpst -u rustmaid /opt/rustmaid/bin/rustmaid --root /srv/rustmaid/account r
 
 停止使用这个账号的旧进程，在一致的状态下备份整个实例，包括根目录配置、`data/`、`plugins/`、会话、SQLite 的 WAL/SHM 文件、自定义语言文件及服务环境配置。保留原安装和原始备份，在副本上验证迁移。原来的 `data/config.yml` 优先使用。只有根目录 `config.yml` 时，`init` 会将其内容复制到新的数据目录。RustMaid 使用独立的 `data/pagermaid-rust.session`。首次连接时，程序可从旧的 Pyrogram / Telethon SQLite 会话导入，也可读取 `STRING_SESSION`。保留旧会话文件及其附属文件。若存在多账号冲突，先在备份副本上确认选用的账号。对仍启用历史插件的实例先准备兼容包和插件依赖。
 
-使用官方发行包部署时，由账号本人发送 `-update` 更新应用。更新器从 `zkysimon/RustMaid` 的 Releases 获取与当前平台匹配的 core 归档。安装了配套工作进程的部署还会获取同一提交的 legacy 归档。更新器用已校验的 wheel 在新版本的私有目录离线准备依赖，已有虚拟环境继续提供插件自带的其他依赖。全部文件校验完成后才会切换版本。部署账号需要能写入发行目录下的 `.rustmaid-updates`。若其他账号也有权改写发行文件或所用的 Python 安装，更新器会报错并保留当前版本。实例配置、会话和插件目录独立保留。也可在终端执行 `rustmaid update`。成功切换后，可用 `rustmaid update --rollback` 选回上一个已验证的发行版。容器镜像或只读安装可通过宿主机部署替换版本。
+使用官方发行包部署时，由账号本人发送 `-update` 更新应用。更新器从 `zkysimon/RustMaid` 的 Releases 获取与当前平台匹配的 core 归档。安装了配套工作进程的部署还会获取同一提交的 legacy 归档。更新器用已校验的 wheel 在新版本的私有目录离线准备依赖，已有虚拟环境继续提供插件自带的其他依赖。全部文件校验完成后才会切换版本。部署账号需要能写入发行目录下的 `.rustmaid-updates`。若其他账号也有权改写发行文件或所用的 Python 安装，更新器会报错并保留当前版本。实例配置、会话和插件目录独立保留。也可在终端执行 `rustmaid update`。成功切换后，可用 `rustmaid update --rollback` 选回上一个已验证的发行版。Docker 部署在宿主机切换镜像标签，只读安装由宿主机替换发行包。
 
 `-apt update` 只检查已安装的插件。`-apt update 名称` 检查单个插件。升级使用安装时的来源，已停用的插件在更新后仍保持停用。[GitHub Releases](https://github.com/zkysimon/RustMaid/releases)
 
@@ -147,4 +159,4 @@ cargo build --locked --release -p pagermaid-legacy-host
 
 将生成的程序放入新的版本目录，按下述步骤验证并切换服务。`apt update` 更新插件包。[源码仓库](https://github.com/zkysimon/RustMaid) · [GitHub Releases](https://github.com/zkysimon/RustMaid/releases)
 
-升级时将各归档解压到新的版本目录，让 `bin/rustmaid` 使用原实例的 `--root`。自定义启动命令或 `PAGERMAID_BIN` 若指向旧主程序，请改为新文件的路径。现有 `PAGERMAID_*` 环境变量继续生效。先在停机备份的副本上运行 `apt status` 和回放，核对注册和行为，再切换服务路径。若升级涉及数据库或会话格式变更，回退时用旧程序打开升级前的备份。容器升级由宿主机重建镜像，保留已有的数据卷。
+升级时将各归档解压到新的版本目录，让 `bin/rustmaid` 使用原实例的 `--root`。自定义启动命令或 `PAGERMAID_BIN` 若指向旧主程序，请改为新文件的路径。现有 `PAGERMAID_*` 环境变量继续生效。先在停机备份的副本上运行 `apt status` 和回放，核对注册和行为，再切换服务路径。若升级涉及数据库或会话格式变更，回退时用旧程序打开升级前的备份。容器部署在宿主机拉取目标标签，用同一组 Compose 文件重建服务并挂载原数据卷。[Docker 固定版本与回退示例](utils/docker.md#切换兼容版与回退)

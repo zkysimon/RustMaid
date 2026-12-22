@@ -2,11 +2,19 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+fn instance_root_env() -> &'static str {
+    if std::env::var_os("RUSTMAID_ROOT").is_none() && std::env::var_os("PAGERMAID_ROOT").is_some() {
+        "PAGERMAID_ROOT"
+    } else {
+        "RUSTMAID_ROOT"
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(version, about = "Telegram userbot with installable packages")]
 pub struct Cli {
     /// Instance containing data/config.yml and plugins/.
-    #[arg(long, env = "PAGERMAID_ROOT", default_value = ".", global = true)]
+    #[arg(long, env = instance_root_env(), default_value = ".", global = true)]
     pub root: PathBuf,
     /// Optional package worker executable. Defaults to the worker beside rustmaid.
     #[arg(long, env = "PAGERMAID_LEGACY_HOST", global = true)]

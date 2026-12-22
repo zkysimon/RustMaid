@@ -1,23 +1,18 @@
 services:
-  # Keep the service key used by existing containers and storage overrides.
-  pagermaid:
-    image: rustmaid-local:${COMPOSE_PROJECT_NAME}
-    pull_policy: never
-    build:
-      context: .
-      dockerfile: ${PAGERMAID_DOCKERFILE:-Dockerfile}
-      target: ${PAGERMAID_IMAGE_TARGET:-runtime}
-    container_name: ${PAGERMAID_CONTAINER:-rustmaid}
-    hostname: ${PAGERMAID_CONTAINER:-rustmaid}
-    user: "${PAGERMAID_UID:-10001}:${PAGERMAID_GID:-10001}"
+  rustmaid:
+    # Source builds (including custom Dockerfiles) require -f docker-compose.update.yml.
+    image: ghcr.io/zkysimon/rustmaid:${RUSTMAID_IMAGE_TAG:-latest}
+    container_name: ${RUSTMAID_CONTAINER:-rustmaid}
+    hostname: ${RUSTMAID_CONTAINER:-rustmaid}
+    user: "${RUSTMAID_UID:-10001}:${RUSTMAID_GID:-10001}"
     init: true
     restart: unless-stopped
     stdin_open: true
     tty: true
     volumes:
       - type: bind
-        source: ${PAGERMAID_INSTANCE_DIR:-./instance}
-        target: /pagermaid/workdir
+        source: ${RUSTMAID_INSTANCE_DIR:-./instance}
+        target: /rustmaid/workdir
         bind:
           create_host_path: false
     environment:

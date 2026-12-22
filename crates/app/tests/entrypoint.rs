@@ -39,6 +39,38 @@ fn init_can_be_run_twice_without_changing_configuration() {
 }
 
 #[test]
+fn instance_root_prefers_the_explicit_flag_then_the_current_environment_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let legacy = temp.path().join("legacy");
+    let current = temp.path().join("current");
+    let explicit = temp.path().join("explicit");
+    let init = |use_current: bool, flag: Option<&Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustmaid"));
+        cmd.current_dir(temp.path())
+            .env_remove("RUSTMAID_ROOT")
+            .env("PAGERMAID_ROOT", &legacy);
+        if use_current {
+            cmd.env("RUSTMAID_ROOT", &current);
+        }
+        if let Some(path) = flag {
+            cmd.arg("--root").arg(path);
+        }
+        successful(cmd.arg("init").output().unwrap());
+    };
+
+    init(true, Some(&explicit));
+    assert!(explicit.join("data/config.yml").is_file());
+    assert!(!current.exists());
+    assert!(!legacy.exists());
+    init(true, None);
+    assert!(current.join("data/config.yml").is_file());
+    assert!(!legacy.exists());
+    init(false, None);
+    assert!(legacy.join("data/config.yml").is_file());
+    assert!(!temp.path().join("data/config.yml").exists());
+}
+
+#[test]
 fn installing_a_disabled_python_plugin_does_not_start_the_worker() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("alpha.py.disabled");

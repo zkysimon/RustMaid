@@ -27,16 +27,18 @@ RUN RUSTFLAGS='-C target-feature=-crt-static' PYO3_PYTHON=/tmp/build-env/bin/pyt
     && mkdir /release && tar -xzf /tmp/legacy.tar.gz -C /release
 
 FROM alpine:3.23 AS core
+# The legacy parent link lets both mount destinations reach the same workdir.
 RUN apk add --no-cache ca-certificates libgcc \
-    && addgroup -g 10001 -S pagermaid \
-    && adduser -D -u 10001 -G pagermaid -h /pagermaid pagermaid \
-    && mkdir /pagermaid/workdir && chown pagermaid:pagermaid /pagermaid/workdir \
+    && addgroup -g 10001 -S rustmaid \
+    && adduser -D -H -u 10001 -G rustmaid -h /rustmaid rustmaid \
+    && mkdir -p /rustmaid/workdir && chmod 0700 /rustmaid/workdir \
+    && chown rustmaid:rustmaid /rustmaid/workdir \
+    && ln -s /rustmaid /pagermaid \
     && ln -s /opt/rustmaid /opt/pagermaid
 COPY --from=build-core /release/ /opt/rustmaid/
 COPY utils/docker-config.sh /usr/local/bin/rustmaid-entrypoint
-ENV PAGERMAID_ROOT=/pagermaid/workdir \
-    PATH="/opt/rustmaid/bin:${PATH}"
-WORKDIR /pagermaid/workdir
+ENV PATH="/opt/rustmaid/bin:${PATH}"
+WORKDIR /rustmaid/workdir
 USER 10001:10001
 RUN /opt/rustmaid/bin/rustmaid --version \
     && test -r /opt/rustmaid/examples/ping/plugin.wasm \

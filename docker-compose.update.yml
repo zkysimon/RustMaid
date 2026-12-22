@@ -1,7 +1,9 @@
-# Rebuild RustMaid from a separate checkout under the existing service key and mounts.
+# Opt in to a source build from the project directory or a separate checkout.
 services:
-  pagermaid:
+  rustmaid:
+    image: rustmaid-local:${COMPOSE_PROJECT_NAME}
+    pull_policy: never
     build:
-      context: ${PAGERMAID_SOURCE_DIR:?Set PAGERMAID_SOURCE_DIR to the host path of the release source}
-      dockerfile: ${PAGERMAID_DOCKERFILE:-Dockerfile}
-      target: ${PAGERMAID_IMAGE_TARGET:-runtime}
+      context: ${RUSTMAID_SOURCE_DIR:-.}
+      dockerfile: ${RUSTMAID_DOCKERFILE:-Dockerfile}
+      target: ${RUSTMAID_IMAGE_TARGET:-runtime}
