@@ -1,0 +1,131 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.target }} / CPython ${{ matrix.python }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            python: '3.10'
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            python: '3.13'
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.target }}
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TARGET_DIR: target
+      CORE_ARCHIVE: rustmaid-core-${{ matrix.target }}.tar.gz
+      LEGACY_ARCHIVE: rustmaid-legacy-${{ matrix.target }}-py${{ matrix.python }}.tar.gz
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up CPython
+        id: python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: x64
+          cache: pip
+          cache-dependency-path: utils/legacy-requirements.txt
+
+      - name: Install Rust and the Wasm target
+        run: rustup toolchain install "${{ env.RUSTUP_TOOLCHAIN }}" --profile minimal --target wasm32-unknown-unknown
+
+      - name: Cache Cargo downloads and release builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            target/release
+            target/wasm32-unknown-unknown/release
+          key: cargo-${{ matrix.runner }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'examples/ping/Cargo.toml') }}
+          restore-keys: |
+            cargo-${{ matrix.runner }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ steps.python.outputs.python-version }}-
+
+      - name: Enter the x64 MSVC developer environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'The x64 MSVC toolset is missing' }
+
+          $before = @{}
+          Get-ChildItem Env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Get-Command cl.exe -ErrorAction Stop | Select-Object -ExpandProperty Source
+          Get-ChildItem Env: | Where-Object { $before[$_.Name] -cne $_.Value } | ForEach-Object {
+            "$($_.Name)=$($_.Value)" >> $env:GITHUB_ENV
+          }
+
+      - name: Test native CLI entrypoints
+        run: cargo test --locked --release --package rustmaid --test entrypoint
+
+      - name: Package and check Wasm ping and both legacy registrations
+        shell: bash
+        env:
+          PYO3_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          core_binary=target/release/rustmaid
+          if [[ $RUNNER_OS == Windows ]]; then
+            core_binary+=.exe
+            # Use MSVC's link.exe and Git Bash's GNU tar, find, sort and timeout.
+            cl_path=$(command -v cl.exe)
+            export PATH="${cl_path%/*}:/usr/bin:$PATH"
+            PYO3_PYTHON=$(cygpath -u "$PYO3_PYTHON")
+            TMPDIR=$(cygpath -u "$RUNNER_TEMP")
+            export PYO3_PYTHON TMPDIR
+          fi
+          tar --version | grep -F 'GNU tar'
+          jq --version
+
+          mkdir -p dist
+          bash utils/package.sh core "dist/$CORE_ARCHIVE" "$core_binary"
+          bash utils/package.sh legacy "dist/$LEGACY_ARCHIVE"
+          cd dist
+          sha256sum -- "$CORE_ARCHIVE" "$LEGACY_ARCHIVE" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+
+      - name: Upload core archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/${{ env.CORE_ARCHIVE }}
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload legacy archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/${{ env.LEGACY_ARCHIVE }}
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload archive checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SHA256SUMS-${{ matrix.target }}
+          path: dist/SHA256SUMS
+          if-no-files-found: error
