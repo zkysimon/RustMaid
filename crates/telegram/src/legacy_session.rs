@@ -28,6 +28,10 @@ const LEGACY_FILES: [&str; 4] = [
     "pagermaid.session",
     "pagermaid_telethon.session",
 ];
+const LEGACY_DC1_IPV4: [Ipv4Addr; 2] = [
+    Ipv4Addr::new(149, 154, 175, 50), // Telegram Desktop bootstrap address
+    Ipv4Addr::new(149, 154, 175, 60), // help.getConfig (gotd/td#1871)
+];
 
 struct Authorization {
     dc_id: i32,
@@ -63,6 +67,12 @@ impl Authorization {
             ));
         }
         if let Some(address) = self.endpoint {
+            let address = match (self.test, self.dc_id, address.ip(), address.port()) {
+                (None, 1, IpAddr::V4(ip), 443) if LEGACY_DC1_IPV4.contains(&ip) => {
+                    SocketAddr::V4(dc.ipv4)
+                }
+                _ => address,
+            };
             // Telethon doesn't record the environment. Only infer production for known
             // production endpoints of this DC, including those used by the old Pyro SDK.
             let historical = [

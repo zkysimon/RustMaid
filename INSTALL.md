@@ -141,7 +141,11 @@ exec chpst -u rustmaid /opt/rustmaid/bin/rustmaid --root /srv/rustmaid/account r
 
 ## 迁移、更新与回退
 
-停止使用这个账号的旧进程，在一致的状态下备份整个实例，包括根目录配置、`data/`、`plugins/`、会话、SQLite 的 WAL/SHM 文件、自定义语言文件及服务环境配置。保留原安装和原始备份，在副本上验证迁移。原来的 `data/config.yml` 优先使用。只有根目录 `config.yml` 时，`init` 会将其内容复制到新的数据目录。RustMaid 使用独立的 `data/pagermaid-rust.session`。首次连接时，程序可从旧的 Pyrogram / Telethon SQLite 会话导入，也可读取 `STRING_SESSION`。保留旧会话文件及其附属文件。若存在多账号冲突，先在备份副本上确认选用的账号。对仍启用历史插件的实例先准备兼容包和插件依赖。
+停止使用这个账号的旧进程，在一致的状态下备份整个实例，包括根目录配置、`data/`、`plugins/`、会话、SQLite 的 WAL/SHM 文件、自定义语言文件及服务环境配置。保留原安装和原始备份，在副本上验证迁移。原来的 `data/config.yml` 优先使用。只有根目录 `config.yml` 时，`init` 会将其内容复制到新的数据目录。对仍启用历史插件的实例先准备兼容包和插件依赖。
+
+连接时，非空的环境变量 `STRING_SESSION` 优先，字符串会话仅在内存中使用。未设置或留空时，RustMaid 优先使用已有的 `data/pagermaid-rust.session`。只有该文件也不存在时，程序才会在实例的 `data/` 目录查找 `pagermaid_unified.session`、`pagermaid_pyrogram.session`、`pagermaid.session` 和 `pagermaid_telethon.session`，以只读方式打开旧 SQLite 会话并导入。保留旧会话文件及其附属文件。若存在多账号冲突，先在备份副本上确认选用的账号。
+
+旧 Telethon 文件或字符串声明 DC1 且端点为 `149.154.175.50:443` 或 `149.154.175.60:443` 时，RustMaid 使用 Grammers 内置的生产 DC1 地址 `149.154.175.53:443`。测试数据中心的会话会被拒绝。
 
 使用官方发行包部署时，由账号本人发送 `-update` 更新应用。更新器从 `zkysimon/RustMaid` 的 Releases 获取与当前平台匹配的 core 归档。安装了配套工作进程的部署还会获取同一提交的 legacy 归档。更新器用已校验的 wheel 在新版本的私有目录离线准备依赖，已有虚拟环境继续提供插件自带的其他依赖。全部文件校验完成后才会切换版本。部署账号需要能写入发行目录下的 `.rustmaid-updates`。若其他账号也有权改写发行文件或所用的 Python 安装，更新器会报错并保留当前版本。实例配置、会话和插件目录独立保留。也可在终端执行 `rustmaid update`。成功切换后，可用 `rustmaid update --rollback` 选回上一个已验证的发行版。Docker 部署在宿主机切换镜像标签，只读安装由宿主机替换发行包。
 

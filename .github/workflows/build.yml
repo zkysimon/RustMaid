@@ -152,6 +152,9 @@ jobs:
           -p rustmaid -p pagermaid-router -p pagermaid-wasm
           --test entrypoint --test apt_cli --test parity --test ping
 
+      - name: Test Telegram session import
+        run: cargo test --locked --release -p pagermaid-telegram --lib session_tests
+
       - name: Test update verification and plugin catalogs
         run: cargo test --locked --release -p rustmaid-self-update -p pagermaid-catalog
 

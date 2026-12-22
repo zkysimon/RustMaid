@@ -1,4 +1,7 @@
-use std::{net::Ipv4Addr, path::Path};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::Path,
+};
 
 use base64::{
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
@@ -11,6 +14,9 @@ use crate::{
     import_legacy_sessions, legacy_session::string_session, session::open_session, Account,
     AccountConfig,
 };
+
+const DC2_ENDPOINT: &str = "149.154.167.51:443";
+const GRAMMERS_DC1_ENDPOINT: &str = "149.154.175.53:443";
 
 // All session fields in these tests are local fixtures. The sender pool is never
 // asked to connect to any Telegram DC.
@@ -26,6 +32,18 @@ pub(super) fn pyro_string(tag: u8, width: usize, modern: bool) -> String {
     URL_SAFE_NO_PAD.encode(fields)
 }
 
+fn telethon_string(dc_id: u8, endpoint: &str) -> String {
+    let endpoint: SocketAddr = endpoint.parse().unwrap();
+    let mut fields = vec![dc_id];
+    match endpoint.ip() {
+        IpAddr::V4(ip) => fields.extend(ip.octets()),
+        IpAddr::V6(ip) => fields.extend(ip.octets()),
+    }
+    fields.extend(endpoint.port().to_be_bytes());
+    fields.extend([41; 256]);
+    format!("1{}", URL_SAFE.encode(fields))
+}
+
 #[test]
 fn imports_sdk_export_string_layouts_with_an_opaque_key() {
     for value in [
@@ -38,20 +56,37 @@ fn imports_sdk_export_string_layouts_with_an_opaque_key() {
         assert!(data.dc_options[&2].auth_key == Some([17; 256]));
         assert!(data.peer_infos.contains_key(&PeerId::user(33).unwrap()));
     }
-    let mut fields = vec![2];
-    fields.extend(Ipv4Addr::new(149, 154, 167, 51).octets());
-    fields.extend(443_u16.to_be_bytes());
-    fields.extend([41; 256]);
-    let data = string_session(&format!("1{}", URL_SAFE.encode(&fields))).unwrap();
-    assert_eq!(data.dc_options[&2].ipv4.to_string(), "149.154.167.51:443");
-    assert!(data.dc_options[&2].auth_key == Some([41; 256]));
-    fields[4] = 40;
-    assert!(string_session(&format!("1{}", URL_SAFE.encode(&fields))).is_err()); // known test endpoint
+    for (dc_id, endpoint, expected) in [
+        (2, DC2_ENDPOINT, DC2_ENDPOINT),
+        (2, "149.154.167.51:80", "149.154.167.51:80"),
+        (1, "149.154.175.50:443", GRAMMERS_DC1_ENDPOINT),
+        (1, "149.154.175.60:443", GRAMMERS_DC1_ENDPOINT),
+    ] {
+        let data = string_session(&telethon_string(dc_id, endpoint)).unwrap();
+        assert_eq!(data.home_dc, i32::from(dc_id));
+        let dc = &data.dc_options[&data.home_dc];
+        assert_eq!(dc.ipv4.to_string(), expected);
+        assert!(dc.auth_key == Some([41; 256]));
+    }
     assert!(string_session("invalid").is_err());
     assert!(string_session(&pyro_string(0, 8, true)).is_err());
 }
 
 async fn sqlite_fixture(path: &Path, pyro: bool, tag: u8, owner: i64) {
+    sqlite_fixture_at(path, pyro, tag, owner, 2, DC2_ENDPOINT).await;
+}
+
+async fn sqlite_fixture_at(
+    path: &Path,
+    pyro: bool,
+    tag: u8,
+    owner: i64,
+    dc_id: i32,
+    endpoint: &str,
+) {
+    let endpoint: SocketAddr = endpoint.parse().unwrap();
+    let address = endpoint.ip().to_string();
+    let port = i64::from(endpoint.port());
     let db = Builder::new_local(path).build().await.unwrap();
     let conn = db.connect().unwrap();
     if pyro {
@@ -65,8 +100,8 @@ async fn sqlite_fixture(path: &Path, pyro: bool, tag: u8, owner: i64) {
             INSERT INTO update_state VALUES(0, 22, 8, 1234, 5),(-1000000000777, 33, 0, 1234, 0);
         ").await.unwrap();
         conn.execute(
-            "INSERT INTO sessions VALUES (2, ?1, ?2, 0, 0, '149.154.167.51', 443)",
-            libsql::params![vec![tag; 256], owner],
+            "INSERT INTO sessions VALUES (?1, ?2, ?3, 0, 0, ?4, ?5)",
+            libsql::params![dc_id, vec![tag; 256], owner, address, port],
         )
         .await
         .unwrap();
@@ -83,8 +118,8 @@ async fn sqlite_fixture(path: &Path, pyro: bool, tag: u8, owner: i64) {
             .await
             .unwrap();
         conn.execute(
-            "INSERT INTO sessions VALUES(2,'149.154.167.51',443,?1)",
-            [vec![tag; 256]],
+            "INSERT INTO sessions VALUES(?1, ?2, ?3, ?4)",
+            libsql::params![dc_id, address, port, vec![tag; 256]],
         )
         .await
         .unwrap();
@@ -93,19 +128,27 @@ async fn sqlite_fixture(path: &Path, pyro: bool, tag: u8, owner: i64) {
 
 #[tokio::test]
 async fn sqlite_import_is_atomic_preserves_sources_and_restores_cursors_and_peers() {
-    for pyro in [false, true] {
+    for (pyro, dc_id, endpoint, expected) in [
+        (false, 2, DC2_ENDPOINT, DC2_ENDPOINT),
+        (true, 2, DC2_ENDPOINT, DC2_ENDPOINT),
+        (false, 1, "149.154.175.50:443", GRAMMERS_DC1_ENDPOINT),
+        (false, 1, "149.154.175.60:443", GRAMMERS_DC1_ENDPOINT),
+        (true, 1, "149.154.175.50:443", "149.154.175.50:443"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("pagermaid.session");
         let target = dir.path().join("native.session");
-        sqlite_fixture(&source, pyro, 21, 33).await;
+        sqlite_fixture_at(&source, pyro, 21, 33, dc_id, endpoint).await;
         let before = std::fs::read(&source).unwrap();
         assert!(open_session(&source).await.is_err());
         assert!(import_legacy_sessions(dir.path(), &target).await.unwrap());
         assert_eq!(std::fs::read(&source).unwrap(), before);
         assert!(!import_legacy_sessions(dir.path(), &target).await.unwrap());
         let native = open_session(&target).await.unwrap();
-        assert_eq!(native.home_dc_id().unwrap(), 2);
-        assert!(native.dc_option(2).unwrap().unwrap().auth_key == Some([21; 256]));
+        assert_eq!(native.home_dc_id().unwrap(), dc_id);
+        let dc = native.dc_option(dc_id).unwrap().unwrap();
+        assert_eq!(dc.ipv4.to_string(), expected);
+        assert!(dc.auth_key == Some([21; 256]));
         assert_eq!(
             native
                 .peer(PeerId::self_user())
@@ -131,6 +174,34 @@ async fn sqlite_import_is_atomic_preserves_sources_and_restores_cursors_and_peer
             (22, 8, 1234, 5)
         );
         assert_eq!((cursor.channels[0].id, cursor.channels[0].pts), (777, 33));
+    }
+}
+
+#[tokio::test]
+async fn rejects_unrecognized_or_test_telethon_routes_without_creating_a_destination() {
+    for (dc_id, endpoint) in [
+        (2, "149.154.175.50:443"),
+        (2, "149.154.175.60:443"),
+        (1, "149.154.175.50:80"),
+        (1, "149.154.175.60:8443"),
+        (1, "149.154.175.10:443"),
+        (2, "149.154.167.40:443"),
+        (1, "149.154.175.59:443"),
+        (1, "[::ffff:149.154.175.50]:443"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("pagermaid_telethon.session");
+        let target = dir.path().join("native.session");
+        sqlite_fixture_at(&source, false, 21, 33, i32::from(dc_id), endpoint).await;
+        assert!(
+            import_legacy_sessions(dir.path(), &target).await.is_err(),
+            "SQLite import accepted DC {dc_id} at {endpoint}"
+        );
+        assert!(!target.exists());
+        assert!(
+            string_session(&telethon_string(dc_id, endpoint)).is_err(),
+            "String import accepted DC {dc_id} at {endpoint}"
+        );
     }
 }
 
