@@ -12,6 +12,7 @@ The worker uses the TeamPGM builds of Pyrogram and Telethon for Telegram layer 2
 | rsa | 4.9.1 | Apache-2.0 |
 | pyasn1 | 0.6.5 | BSD-2-Clause |
 | async-timeout | 5.0.1 (CPython 3.10 only) | Apache-2.0 |
+| Pillow | [12.3.0](https://pypi.org/project/Pillow/12.3.0/) (CPython 3.10), [13.0.0](https://pypi.org/project/Pillow/13.0.0/) (CPython 3.11 through 3.13) | MIT-CMU. The wheel includes bundled library notices in `*.dist-info/licenses/LICENSE`. |
 
 The worker also creates shared storage, HTTP, scheduler, permission and configuration services at startup. The wheelhouse includes their runtime dependencies for the target Python and OS. Versions are recorded in `requirements.txt`, with full notices in the wheels.
 

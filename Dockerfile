@@ -59,7 +59,8 @@ RUN python3 -m venv "$VIRTUAL_ENV" \
     && "$VIRTUAL_ENV/bin/python" -m pip install --no-cache-dir --no-index --only-binary=:all: --require-hashes \
        --find-links=/opt/rustmaid/legacy/wheels -r /opt/rustmaid/legacy/requirements.txt \
     && /opt/rustmaid/bin/pagermaid-legacy-host --version
-ENV PATH="/opt/rustmaid/venv/bin:${PATH}"
+ENV PATH="/opt/rustmaid/venv/bin:${PATH}" \
+    RUSTMAID_LEGACY_DEPS=.rustmaid-python/gnu
 USER 10001:10001
 
 FROM core AS runtime

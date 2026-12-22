@@ -169,10 +169,23 @@ print(sys.implementation.cache_tag, sysconfig.get_platform())' >"$docs/PYTHON-AB
     mkdir -p "$work/check/data" "$work/check/plugins"
     # Check the scoped compatibility modules and register both handlers at startup.
     cat >"$work/check/plugins/probe_pyro.py" <<'PYRO'
+import os
+import sys
+from pathlib import Path
+
+from PIL import Image, __version__ as pillow_version
 from pagermaid import bot
 from pyrogram import filters
 from pagermaid.web.api.login import login
 import pagermaid.utils.bot_utils as bot_utils
+
+expected_version = "12.3.0" if sys.version_info < (3, 11) else "13.0.0"
+if pillow_version != expected_version:
+    raise RuntimeError(f"Expected Pillow {expected_version}, found {pillow_version}")
+if not Path(Image.__file__).resolve().is_relative_to(Path(os.environ["VIRTUAL_ENV"]).resolve()):
+    raise RuntimeError(f"PIL.Image loaded from outside the packaged venv: {Image.__file__}")
+if Image.new("L", (1, 1), 42).convert("RGB").getpixel((0, 0)) != (42, 42, 42):
+    raise RuntimeError("Pillow grayscale to RGB conversion failed")
 
 if hasattr(bot_utils, "attach_report"):
     raise RuntimeError("Pyro bot_utils still exposes attach_report")
@@ -182,9 +195,15 @@ async def observe(client, message):
     pass
 PYRO
     cat >"$work/check/plugins/probe_modify.py" <<'MODIFY'
+from unittest.mock import patch
 from pagermaid import bot
+from pagermaid.utils import pip_install
 from telethon import events
 import pagermaid.utils.bot_utils as bot_utils
+
+with patch("subprocess.run", side_effect=AssertionError("bundled Pillow started pip")):
+    if not (pip_install("Pillow") and pip_install("pillow", alias="PIL")):
+        raise RuntimeError("pip_install did not recognize the installed PIL module")
 
 if hasattr(bot_utils, "attach_report"):
     raise RuntimeError("Modify bot_utils still exposes attach_report")
@@ -199,7 +218,9 @@ MODIFY
     jq -es 'any(.[]; .type == "ready" and ((.issues // []) | length) == 0 and
         ([.registrations[] | [.plugin, .dialect]] | sort) == [["probe_modify","modify"],["probe_pyro","pyro"]])' \
         "$work/worker-ready" >/dev/null || {
-        echo 'Optional worker failed its offline SDK startup check.' >&2; exit 1;
+        echo 'Optional worker failed its offline SDK startup check.' >&2
+        cat "$work/worker-ready" >&2
+        exit 1
     }
 fi
 

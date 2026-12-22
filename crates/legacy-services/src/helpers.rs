@@ -75,7 +75,12 @@ fn clear_emojis<'py>(module: &Bound<'py, PyModule>, target: &str) -> PyResult<Bo
 
 #[pyfunction(signature=(package, version="", alias=""))]
 fn pip_install(py: Python<'_>, package: &str, version: &str, alias: &str) -> PyResult<bool> {
-    let module = if alias.is_empty() { package } else { alias };
+    // Legacy image plugins install the Pillow distribution and import it as PIL.
+    let module = match alias {
+        "" if package.eq_ignore_ascii_case("pillow") => "PIL",
+        "" => package,
+        name => name,
+    };
     let util = py.import("importlib.util")?;
     let available = || match util.call_method1("find_spec", (module,)) {
         Ok(result) => Ok(!result.is_none()),

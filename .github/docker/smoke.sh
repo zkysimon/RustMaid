@@ -63,11 +63,16 @@ else
     in_image <<'SH'
 cat >plugins/probe_pyro.py <<'PYRO'
 import sys
+from PIL import Image, __version__ as pillow_version
 from pagermaid import bot
 from pyrogram import filters
 
 if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 10):
     raise RuntimeError(f"Unexpected embedded interpreter: {sys.version}")
+if pillow_version != "12.3.0":
+    raise RuntimeError(f"Expected Pillow 12.3.0, found {pillow_version}")
+if Image.new("L", (1, 1), 42).convert("RGB").getpixel((0, 0)) != (42, 42, 42):
+    raise RuntimeError("Pillow grayscale to RGB conversion failed")
 
 @bot.on_message(filters.command("dockerprobe"))
 async def observe(client, message):

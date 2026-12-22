@@ -1,4 +1,5 @@
 mod buffer;
+mod dependencies;
 mod endpoint;
 mod lifecycle;
 mod packet_key;
@@ -78,6 +79,7 @@ fn main() -> Result<()> {
             if let Some(venv) = std::env::var_os("VIRTUAL_ENV") {
                 add_venv(py, Path::new(&venv), usize::from(layer.is_some()))?;
             }
+            dependencies::configure(py, &root, &abi, layer.is_some())?;
             let sdk = PyModule::from_code(
                 py,
                 &CString::new(include_str!("../../../compat/python/sdk.py")).unwrap(),

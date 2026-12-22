@@ -101,4 +101,32 @@ docker compose -f docker-compose.gen.yml -f docker-compose.update.yml build rust
 
 自行选择源码部署时，构建和启动应使用同一组文件。在使用新服务键的实例目录中可将 `COMPOSE_FILE=docker-compose.yml:docker-compose.update.yml` 保存到 `.env`，有额外覆盖文件时按原顺序追加。已生成的本地镜像用 `docker compose up -d --no-build --pull never` 启动。菜单会应用显式设置的构建变量，保留 Compose 文件中的其他构建参数。对仅配置了镜像的服务，菜单检测到旧的源码构建变量时，也会启用源码覆盖文件并提示。
 
-兼容镜像的专用 Python 环境在 `/opt/rustmaid/venv`。个别插件需要额外系统包或 `requirements2.txt` 时，可以在派生镜像的构建步骤中安装，例如 `/opt/rustmaid/venv/bin/python -m pip install -r /path/to/requirements2.txt`。
+## 兼容插件的额外依赖
+
+官方 legacy 镜像及 Debian、Alpine 源码兼容镜像的 SDK 位于只读的 `/opt/rustmaid/venv`。插件调用 `pip_install`、`pip install` 或 `python -m pip install` 时，worker 默认将额外的 Python 包安装在当前实例的 `.rustmaid-python/<gnu 或 musl>/<CPython 缓存标签>-<平台>/`。同一实例重建容器后可以继续导入这些包。嵌入解释器和使用同一 Python 的子进程优先导入发行层、部署 SDK 和标准库。
+
+worker 启动期限为 30 秒。缺包需要联网下载或编译时，可在停机期间沿用原服务的普通 UID 和实例挂载预装。以下示例使用默认实例根目录，将最后的包名替换为插件要求的包或 `-r 实例内的依赖文件`。服务使用自定义 `--root` 时，在 `compose run` 的选项中加上 `-w 容器内的实例根目录`。
+
+```sh
+docker compose stop rustmaid
+docker compose run --rm --no-deps --entrypoint sh rustmaid -ec \
+  'exec python -m pip install --target "${PIP_TARGET:-$RUSTMAID_LEGACY_DEPS/$(tr " " - </opt/rustmaid/legacy/PYTHON-ABI.txt)}" "$@"' sh redis==7.4.1
+docker compose start rustmaid
+```
+
+`RUSTMAID_LEGACY_DEPS` 指定存放各 ABI 子目录的基目录，相对路径以 worker 的实例根目录为准，设为空可关闭镜像默认值。显式 `PIP_TARGET` 直接指定安装和导入目录。非容器部署可按需设置其中一个变量。插件需要的系统程序和动态库可在派生镜像的构建阶段安装。
+
+## 旧版兼容镜像缺少 Pillow 时
+
+已部署的官方 CPython 3.10 legacy 镜像可以用原服务账号把 Pillow 安装到实例的持久卷。示例使用服务名 `rustmaid`，以及容器内已挂载的实例目录 `/rustmaid/workdir`。旧项目请换成原服务名和实际挂载目录。
+
+```sh
+docker compose stop rustmaid
+docker compose run --rm --no-deps --pull never --entrypoint /opt/rustmaid/venv/bin/python rustmaid \
+  -I -m pip install --no-cache-dir --only-binary=:all: --no-deps \
+  --target /rustmaid/workdir/.pillow-12.3.0-cp310 Pillow==12.3.0
+```
+
+把 `PYTHONPATH=/rustmaid/workdir/.pillow-12.3.0-cp310` 加入原服务的 `environment`（已有 `PYTHONPATH` 时，将该目录追加到原路径列表），再执行 `docker compose up -d --no-build --pull never rustmaid`。换用内置 Pillow 的正式镜像时，从服务的 `PYTHONPATH` 中移除临时路径。
+
+若已从日志定位到触发安装的插件，也可在停机时临时停用它，再启动原服务。将实例 `plugins/` 中对应的 `name.py` 改名为 `name.py.disabled`，包目录 `name/` 则改为 `name.disabled/`。更新镜像后可在停机时改回原名。

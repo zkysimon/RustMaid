@@ -35,5 +35,6 @@ RUN --network=none /usr/bin/python3.10 -m venv "$VIRTUAL_ENV" \
        -r /opt/rustmaid/legacy/requirements.txt \
     && "$VIRTUAL_ENV/bin/python" -I -m pip check
 ENV PYTHONHOME=/usr \
+    RUSTMAID_LEGACY_DEPS=.rustmaid-python/gnu \
     PATH="$VIRTUAL_ENV/bin:$PATH"
 USER 10001:10001

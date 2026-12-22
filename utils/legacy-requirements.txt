@@ -7,6 +7,10 @@ rsa==4.9.1
 pyasn1==0.6.5
 async-timeout==5.0.1 ; python_version < "3.11"
 
+# Historical image support used by plugins and the profile photo helper.
+pillow==12.3.0 ; python_version < "3.11"
+pillow==13.0.0 ; python_version >= "3.11"
+
 # Services initialized by the worker even when individual plugins use only one SDK.
 apscheduler==3.11.3
 casbin==1.43.0

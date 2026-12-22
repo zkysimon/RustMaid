@@ -40,10 +40,17 @@ fn package_install_command(
     python: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Vec<String>> {
     let python = interpreter(py, python)?;
-    let prefer_uv = !py
-        .import("shutil")?
-        .call_method1("which", ("uv",))?
-        .is_none();
+    // uv has its own install scheme and does not use pip's configured target.
+    let pip_target = py
+        .import("os")?
+        .getattr("environ")?
+        .call_method1("get", ("PIP_TARGET",))?
+        .is_truthy()?;
+    let prefer_uv = !pip_target
+        && !py
+            .import("shutil")?
+            .call_method1("which", ("uv",))?
+            .is_none();
     let mut command = if prefer_uv {
         vec![
             "uv".into(),
