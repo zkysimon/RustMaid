@@ -308,7 +308,7 @@ jobs:
                               and .target.name == "rustmaid_self_update") | .executable | strings ]
               | if length == 1 then first else error("missing update test executable") end
             ' "$scratch/test-build.jsonl" | tr -d '\r')
-            cp -- "$(cygpath -u "$test_bin")" "$scratch/update-test.exe"
+            cp -- "$(cygpath -u "$test_bin")" "$scratch/acceptance.exe"
           else
             cargo test --locked --release -p rustmaid-self-update --lib tests::real_packaged_legacy_release \
               -- --exact --ignored

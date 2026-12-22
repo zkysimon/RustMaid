@@ -6,8 +6,26 @@ if ((Split-Path $root -Parent) -ne "$($env:SystemDrive)\" -or
     (Split-Path $root -Leaf) -notmatch '^rm-qa-[0-9a-f]{8}$') {
     throw 'Expected the private release-test directory created by this job'
 }
-$test = Join-Path $root 'update-test.exe'
+$test = Join-Path $root 'acceptance.exe'
 if (-not (Test-Path -LiteralPath $test -PathType Leaf)) { throw 'Missing compiled update test' }
+
+# Give the Cargo test copy an explicit execution level before the ordinary user starts it.
+$manifest = Join-Path $root 'acceptance.manifest'
+@'
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="RustMaid.Acceptance" version="1.0.0.0" processorArchitecture="*"/>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>
+'@ | Set-Content -LiteralPath $manifest -Encoding ascii
+& mt.exe -nologo -manifest $manifest "-outputresource:$test;#1"
+if ($LASTEXITCODE -ne 0) { throw "Embedding the acceptance test manifest failed (exit $LASTEXITCODE)" }
+
 $runtime = @{
     PYTHONHOME = (Join-Path $root 'py')
     VIRTUAL_ENV = (Join-Path $root 'venv')
@@ -56,7 +74,7 @@ try {
     $run = Start-Process @launch
     Get-Content -LiteralPath $stdout
     Get-Content -LiteralPath $stderr
-    if ($run.ExitCode -ne 0 -or -not (Select-String -Path $stdout -SimpleMatch '1 passed; 0 failed; 0 ignored;' -Quiet)) {
+    if ($run.ExitCode -ne 0 -or -not (Select-String -LiteralPath $stdout -Pattern '^test result: ok\. 1 passed; 0 failed; 0 ignored;' -Quiet)) {
         throw "Packaged upgrade test failed (exit $($run.ExitCode))"
     }
 } finally {
