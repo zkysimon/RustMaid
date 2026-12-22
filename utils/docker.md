@@ -13,8 +13,8 @@ cp -n docker-compose.gen.yml docker-compose.yml
 export PAGERMAID_UID="$(id -u)" PAGERMAID_GID="$(id -g)"
 docker compose build pagermaid
 docker compose run --rm --no-deps pagermaid init
-docker compose run --rm --no-deps pagermaid plugin install /opt/rustmaid/examples/ping
-docker compose run --rm --no-deps pagermaid plugins
+docker compose run --rm --no-deps pagermaid apt install ping
+docker compose run --rm --no-deps pagermaid apt status
 ```
 
 在实例目录的 `data/config.yml` 中填写 Telegram API 凭据，或通过 `API_ID` 和 `API_HASH` 传入。旧会话字符串使用 `STRING_SESSION`。先在前台授权，完成后按 Ctrl+C 退出，再启动后台服务。

@@ -6,6 +6,7 @@ The worker uses the TeamPGM builds of Pyrogram and Telethon for Telegram layer 2
 | --- | --- | --- |
 | Pyrogram | [TeamPGM/pyrogram 1.5.14](https://github.com/TeamPGM/pyrogram/tree/cdd0860a0db19e9aa14af754a33ed110c5c3f97e) | LGPL-3.0-or-later. See COPYING, COPYING.lesser and NOTICE in the wheel. |
 | Telethon | [TeamPGM/Telethon 1.5.0](https://github.com/TeamPGM/Telethon/tree/e0143b4d8750b67da638b1f3a55881477ddeed9d) | MIT |
+| AMIS-Python | [TeamPGM/amis-python, historical pinned commit](https://github.com/TeamPGM/amis-python/tree/5ba7aac5b793f471e6818aefe21107a1b2088e8c) | Apache-2.0 |
 | pyaes | 1.6.1 | MIT |
 | python-socks | 3.2.1 | Apache-2.0 |
 | rsa | 4.9.1 | Apache-2.0 |
@@ -16,9 +17,9 @@ The worker also creates shared storage, HTTP, scheduler, permission and configur
 
 | Distributions | License |
 | --- | --- |
-| APScheduler, tzlocal, pytz, simpleeval, PyYAML, anyio, exceptiongroup, h11, truststore, pydantic, pydantic-core, annotated-types, typing-inspection | MIT |
-| casbin, sqlitedict, tzdata | Apache-2.0 (tzdata also includes IANA time zone data) |
-| httpx2, httpcore2, idna | BSD-3-Clause |
+| APScheduler, tzlocal, pytz, simpleeval, PyYAML, anyio, exceptiongroup, h11, truststore, pydantic, pydantic-core, annotated-types, typing-inspection, FastAPI, annotated-doc | MIT |
+| casbin, sqlitedict, tzdata, opentelemetry-api | Apache-2.0 (tzdata also includes IANA time zone data) |
+| httpx2, httpcore2, idna, Starlette, Jinja2, MarkupSafe | BSD-3-Clause |
 | typing-extensions | PSF-2.0 |
 
 The system supplies CPython and its standard library under the PSF License Agreement. Each additional plugin and its dependencies carry their own licenses.

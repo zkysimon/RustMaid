@@ -3,7 +3,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use qrcode::{render::svg, QrCode};
 use serde::{de::DeserializeOwned, Deserialize};
@@ -23,10 +23,10 @@ pub(crate) fn routes() -> Router<Shared> {
             "/get_local_plugins",
             get(|State(s)| rows(s, Query::LocalPlugins, "name")),
         )
-        .route(
-            "/get_remote_plugins",
-            get(|State(s)| rows(s, Query::RemotePlugins, "name")),
-        )
+        .route("/get_remote_plugins", get(remote_plugins))
+        .route("/get_remote_plugin", get(remote_plugin))
+        .route("/update_plugin", post(update_plugin))
+        .route("/plugin_setting", post(plugin_setting))
         .route("/set_local_plugin_status", post(set_local))
         .route("/remove_local_plugin", post(remove_local))
         .route("/set_remote_plugin_status", post(set_remote))
@@ -112,7 +112,10 @@ async fn snapshot(state: Shared, query: Query) -> WebResult<Json<Value>> {
 }
 
 async fn rows(state: Shared, query: Query, key: &str) -> WebResult<Json<Value>> {
-    let mut data = state.backend.query(query).await?;
+    sorted_rows(state.backend.query(query).await?, key)
+}
+
+fn sorted_rows(mut data: Value, key: &str) -> WebResult<Json<Value>> {
     let rows = data.as_array_mut().ok_or(ManagementError::Unavailable)?;
     if rows.iter().any(|row| !row[key].is_string()) {
         return Err(ManagementError::Unavailable);
@@ -182,6 +185,70 @@ fn plugin_id(id: String) -> WebResult<String> {
         return Err(ManagementError::Rejected("Invalid plugin name"));
     }
     Ok(id)
+}
+
+#[derive(Deserialize)]
+struct Search {
+    query: Option<String>,
+}
+
+async fn remote_plugins(
+    State(s): State<Shared>,
+    Parameters(search): Parameters<Search>,
+    forwarded: Option<Extension<crate::legacy::Forwarded>>,
+) -> WebResult<Json<Value>> {
+    if forwarded.is_some() {
+        return sorted_rows(s.backend.legacy_remote_plugins().await?, "name");
+    }
+    match search.query.as_deref().filter(|query| !query.is_empty()) {
+        Some(query) => sorted_rows(s.backend.search_plugins(query).await?, "name"),
+        None => rows(s, Query::RemotePlugins, "name").await,
+    }
+}
+
+async fn remote_plugin(
+    State(s): State<Shared>,
+    Parameters(f): Parameters<Plugin>,
+) -> WebResult<Json<Value>> {
+    let name = plugin_id(f.plugin)?;
+    let plugin = s.backend.show_plugin(&name).await?;
+    if plugin.is_null() {
+        return Err(ManagementError::Rejected("Plugin not found"));
+    }
+    if !plugin["name"].is_string() {
+        return Err(ManagementError::Unavailable);
+    }
+    Ok(envelope(plugin))
+}
+
+async fn update_plugin(State(s): State<Shared>, Input(f): Input<Plugin>) -> WebResult<Json<Value>> {
+    let plugin = plugin_id(f.plugin)?;
+    s.backend.update_plugin(&plugin).await?;
+    Ok(Json(json!({ "status": 0, "msg": "ok" })))
+}
+
+#[derive(Deserialize)]
+struct Setting {
+    plugin: String,
+    key: String,
+    value: Option<String>,
+    #[serde(default)]
+    unset: bool,
+}
+
+async fn plugin_setting(
+    State(s): State<Shared>,
+    Input(f): Input<Setting>,
+) -> WebResult<Json<Value>> {
+    let plugin = plugin_id(f.plugin)?;
+    if f.value.is_some() && f.unset {
+        return Err(ManagementError::Rejected("Choose either a value or unset"));
+    }
+    let value = s
+        .backend
+        .plugin_setting(&plugin, &f.key, f.value.as_deref(), f.unset)
+        .await?;
+    Ok(envelope(json!({"value":value})))
 }
 
 async fn set_local(

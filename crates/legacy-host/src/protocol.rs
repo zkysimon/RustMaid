@@ -16,6 +16,8 @@ use serde_json::{json, Value};
 use crate::packet_key::PacketKey;
 use crate::tl::{self, Dialect};
 
+mod web_lifecycle;
+
 const MAX_FRAME: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -165,9 +167,9 @@ struct Pending {
     boxed_reply: bool,
 }
 
-// Sync file helpers return on the SDK thread. The protocol reader delivers
+// Synchronous helpers return on the SDK thread. The protocol reader delivers
 // only their receipts directly, so that thread need not pump its asyncio loop.
-type FileReplies = Arc<Mutex<HashMap<u64, mpsc::SyncSender<serde_json::Map<String, Value>>>>>;
+type SyncReplies = Arc<Mutex<HashMap<u64, mpsc::SyncSender<serde_json::Map<String, Value>>>>>;
 
 #[pyclass]
 pub struct Wire {
@@ -175,7 +177,7 @@ pub struct Wire {
     input: Option<File>,
     output: Output,
     next_rpc: u64,
-    file_replies: FileReplies,
+    sync_replies: SyncReplies,
     views: VecDeque<(PacketKey, Py<PyDict>)>,
     peers: crate::peers::Peers,
     running: Option<Running>,
@@ -245,10 +247,28 @@ impl Wire {
             output,
             running: None,
             next_rpc: 1,
-            file_replies: Default::default(),
+            sync_replies: Default::default(),
             views: VecDeque::new(),
             peers: Default::default(),
         }
+    }
+
+    fn forward_view(
+        &mut self,
+        py: Python<'_>,
+        view: &str,
+        data: &Bound<'_, PyAny>,
+        headers: &Bound<'_, PyDict>,
+    ) -> PyResult<Py<PyAny>> {
+        let action = Action {
+            op: "pagermaid.web_view".into(),
+            chat_id: 0,
+            message_id: None,
+            text: String::new(),
+            extra: json!({"view":view, "data":from_python::<Value>(data)?,
+                "headers":from_python::<Value>(headers.as_any())?}),
+        };
+        self.rpc(py, action, None, false)
     }
 
     fn running(&mut self) -> PyResult<&mut Running> {
@@ -265,12 +285,12 @@ impl Wire {
         decoder: Option<(Dialect, Py<PyAny>)>,
         boxed_reply: bool,
     ) -> PyResult<Py<PyAny>> {
-        let files = self
-            .file_replies
+        let synchronous = self
+            .sync_replies
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len();
-        if self.running()?.pending.len() + files >= 16 {
+        if self.running()?.pending.len() + synchronous >= 16 {
             return Err(PyRuntimeError::new_err(
                 "account endpoint has 16 outstanding RPCs",
             ));
@@ -511,7 +531,7 @@ impl Wire {
         let deliver = slf.getattr("deliver")?.unbind();
         let eof = slf.getattr("eof")?.unbind();
         let output = wire.output.clone();
-        let file_replies = wire.file_replies.clone();
+        let sync_replies = wire.sync_replies.clone();
         let event_loop = event_loop.unbind();
         ready["type"] = "ready".into();
         ready["reload_hooks"] = true.into();
@@ -523,11 +543,11 @@ impl Wire {
             .name("protocol-reader".into())
             .spawn(move || {
                 if let Err(err) =
-                    read_requests(input, &output, &event_loop, &deliver, &file_replies)
+                    read_requests(input, &output, &event_loop, &deliver, &sync_replies)
                 {
                     eprintln!("legacy worker input: {err}");
                 }
-                file_replies
+                sync_replies
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
@@ -774,15 +794,21 @@ impl Wire {
         data: &Bound<'_, PyAny>,
         headers: &Bound<'_, PyDict>,
     ) -> PyResult<Py<PyAny>> {
-        let action = Action {
-            op: "pagermaid.web_view".into(),
-            chat_id: 0,
-            message_id: None,
-            text: String::new(),
-            extra: json!({"view":view, "data":from_python::<Value>(data)?,
-                "headers":from_python::<Value>(headers.as_any())?}),
-        };
-        self.rpc(py, action, None, false)
+        if pagermaid_legacy_facade::WebChange::requires_route(view) {
+            return Err(PyPermissionError::new_err(
+                "Original Web management request required",
+            ));
+        }
+        self.forward_view(py, view, data, headers)
+    }
+
+    fn web_change(
+        slf: &Bound<'_, Self>,
+        change: &mut pagermaid_legacy_facade::WebChange,
+    ) -> PyResult<Py<PyAny>> {
+        let (view, data, headers) = change.take(slf.as_any())?;
+        slf.borrow_mut()
+            .forward_view(slf.py(), &view, &data, &headers)
     }
 
     /// The reply has already been delivered. The parent can now retire this worker.
@@ -848,53 +874,54 @@ impl Wire {
         )
     }
 
+    fn web_start(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let request = self.web_listener_request(py, "pagermaid.web_start")?;
+        self.rpc(py, request, None, false)
+    }
+
+    fn web_stop(slf: &Bound<'_, Self>) -> PyResult<()> {
+        let request = slf
+            .borrow_mut()
+            .web_listener_request(slf.py(), "pagermaid.web_stop")?;
+        Self::sync_unit_request(slf, request, "Web listener stop")
+    }
+
     /// Disk staging only. The parent takes its mutation lock without waiting for
     /// this worker's reload hooks. Its reader can thus acknowledge on a sync call.
     fn plugin_file(slf: &Bound<'_, Self>, operation: &str, selection: &str) -> PyResult<()> {
         if !matches!(operation, "move" | "remove") {
             return Err(PyValueError::new_err("unknown plugin file helper"));
         }
-        let py = slf.py();
-        let (tx, rx) = mpsc::sync_channel(1);
-        let (id, pending) = {
-            let mut wire = slf.borrow_mut();
-            let packet = wire.running()?.packet(py)?.ok_or_else(|| {
-                PyPermissionError::new_err("plugin file helper needs an active owner command")
-            })?;
-            let id = wire.next_rpc;
-            wire.next_rpc = id
-                .checked_add(1)
-                .ok_or_else(|| PyRuntimeError::new_err("RPC id overflow"))?;
-            let pending = wire.file_replies.clone();
-            {
-                let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-                if pending.len() + wire.running()?.pending.len() >= 16 {
-                    return Err(PyRuntimeError::new_err("too many outstanding RPCs"));
-                }
-                pending.insert(id, tx);
-                let frame = json!({"type":"rpc","id":id,"action":{"op":"pagermaid.command","chat_id":0,"extra":{
-                    "method":format!("apt.{operation}"),"packet_id":packet,"params":{"arguments":selection,"parameters":[selection],"stage_file":true}
-                }}});
-                if let Err(error) = wire.output.emit(frame) {
-                    pending.remove(&id);
-                    return Err(error);
-                }
-            }
-            (id, pending)
-        };
-        let response =
-            py.allow_threads(move || rx.recv_timeout(std::time::Duration::from_secs(30)));
-        pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
-        let body = response
-            .map_err(|e| PyRuntimeError::new_err(format!("parent file transaction: {e}")))?;
-        match (body.get("value"), body.get("error")) {
-            (Some(Value::Null), None) => Ok(()),
-            (None, Some(e)) => Err(tl::rpc_error(py, None, e)),
-            _ => Err(PyValueError::new_err("invalid file transaction receipt")),
+        let packet = slf.borrow_mut().running()?.packet(slf.py())?.ok_or_else(|| {
+            PyPermissionError::new_err("plugin file helper needs an active owner command")
+        })?;
+        let action = json!({"op":"pagermaid.command","chat_id":0,"extra":{
+            "method":format!("apt.{operation}"),"packet_id":packet,"params":{"arguments":selection,"parameters":[selection],"stage_file":true}
+        }});
+        Self::sync_unit_request(slf, action, "file transaction")
+    }
+
+    /// Request a login DC on the parent-owned session. The parent verifies the
+    /// current login phase and chooses the endpoint from its own session.
+    fn migrate_to_dc(&mut self, py: Python<'_>, dc_id: i32) -> PyResult<Py<PyAny>> {
+        if dc_id <= 0 {
+            return Err(PyValueError::new_err("Invalid Telegram login data center"));
         }
+        let request = py
+            .import("pyrogram.raw.functions.help")?
+            .call_method0("GetNearestDc")?;
+        self.rpc(
+            py,
+            Action {
+                op: "account.migrate_to_dc".into(),
+                chat_id: 0,
+                message_id: None,
+                text: String::new(),
+                extra: json!({"dc_id":dc_id}),
+            },
+            Some((Dialect::Pyro, request.unbind())),
+            false,
+        )
     }
 
     /// Facade services can also submit an ordinary model Action.
@@ -1151,7 +1178,7 @@ fn read_requests(
     output: &Output,
     event_loop: &Py<PyAny>,
     deliver: &Py<PyAny>,
-    file_replies: &FileReplies,
+    sync_replies: &SyncReplies,
 ) -> anyhow::Result<()> {
     let mut reader = BufReader::new(input);
     let mut line = Vec::new();
@@ -1173,7 +1200,7 @@ fn read_requests(
         match serde_json::from_slice::<Request>(&line) {
             Ok(mut request) => {
                 if let Request::RpcResult { id, body } = &mut request {
-                    let sender = file_replies
+                    let sender = sync_replies
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(id);

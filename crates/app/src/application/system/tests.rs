@@ -13,6 +13,7 @@ struct Account {
 #[async_trait]
 impl Transport for Account {
     async fn invoke(&self, action: Action) -> Result<Value> {
+        self.calls.lock().unwrap().push(action.clone());
         anyhow::bail!("unbound system action {}", action.op)
     }
 
@@ -79,7 +80,7 @@ async fn authorized_restart_waits_for_dispatch_and_keeps_unconfirmed_edits_acros
     let dir = tempfile::tempdir()?;
     fs::write(dir.path().join("config.yml"), "application_language: en\n")?;
     let account = Arc::new(Account::default());
-    let message = event(",pm:restart", -7, 10);
+    let message = event(",restart", -7, 10);
     {
         let app = open(dir.path(), account.clone())?;
         app.start_plugins().await?;
@@ -90,7 +91,7 @@ async fn authorized_restart_waits_for_dispatch_and_keeps_unconfirmed_edits_acros
             account: account.clone(),
         };
         for bad in [
-            event(",pm:help", -7, 10),
+            event(",help", -7, 10),
             Event {
                 outgoing: false,
                 ..message.clone()
@@ -184,6 +185,248 @@ async fn authorized_restart_waits_for_dispatch_and_keeps_unconfirmed_edits_acros
     Ok(())
 }
 
+#[allow(dead_code)]
+#[path = "../../../tests/support/backup.rs"]
+mod telegram_fixture;
+
+fn diagnostic_request(packet: u64, name: &str) -> Action {
+    let mut action = command(packet, name);
+    action.chat_id = 0;
+    action.message_id = None;
+    action
+}
+
+fn with_telegram_message(event: &Event, message: grammers_tl_types::types::Message) -> Event {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use grammers_tl_types::{enums::Update, types::UpdateNewMessage, Serializable};
+    let update = Update::from(UpdateNewMessage {
+        message: message.into(),
+        pts: 1,
+        pts_count: 1,
+    });
+    let mut event = event.clone();
+    event.raw.as_mut().unwrap()["tl"] = STANDARD.encode(update.to_bytes()).into();
+    event
+}
+
+#[tokio::test]
+async fn saved_diagnostics_edit_from_the_original_route_once_even_after_a_lost_ack() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let account = Arc::new(Account::default());
+    let app = open(dir.path(), account.clone())?;
+    app.start_plugins().await?;
+    let generation = app.generation().await?;
+    let endpoint = WorkerEndpoint {
+        worker_updates: generation.worker_updates.clone(),
+        runtime: Arc::downgrade(&app),
+        account: account.clone(),
+    };
+    for (id, text, expected) in [
+        (
+            10,
+            ",sh version",
+            format!("RustMaid {}", env!("CARGO_PKG_VERSION")),
+        ),
+        (11, ",sh echo 'hello  world'", "hello  world".into()),
+        (12, ",eval (6 + 2) * 3", "24".into()),
+    ] {
+        let (event, _) = telegram_fixture::packet(id, text, None);
+        app.dispatch(event).await?;
+        assert_eq!(
+            account.edits.lock().unwrap()[&(42, i64::from(id))],
+            expected
+        );
+    }
+    app.builtins.services().set_alias("eval", "calc")?;
+    let (event, _) = telegram_fixture::packet(13, ",calc print(7 / 2)", None);
+    let delivery = app.deliveries.pin(Arc::new(event), generation.clone())?;
+    let (worker, native) = tokio::join!(
+        endpoint.invoke(diagnostic_request(delivery.id, "eval")),
+        app.run_system(delivery.id, "eval", None)
+    );
+    worker?;
+    native?;
+    assert_eq!(account.edits.lock().unwrap()[&(42, 13)], "3.5");
+
+    let (event, _) = telegram_fixture::packet(14, ",sh echo once", None);
+    let lost = app.deliveries.pin(Arc::new(event), generation)?;
+    account
+        .lose_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..2 {
+        assert!(endpoint
+            .invoke(diagnostic_request(lost.id, "sh"))
+            .await
+            .is_err());
+    }
+    assert_eq!(account.edits.lock().unwrap()[&(42, 14)], "once");
+    let calls = account.calls.lock().unwrap();
+    assert_eq!(calls.len(), 5);
+    assert!(calls
+        .iter()
+        .all(|a| a.op == "edit" && a.chat_id == 42 && a.extra.is_null()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_diagnostics_issue_no_outbound_actions() -> Result<()> {
+    use grammers_tl_types::{types as t, Deserializable};
+
+    let dir = tempfile::tempdir()?;
+    let account = Arc::new(Account::default());
+    let app = open(dir.path(), account.clone())?;
+    app.start_plugins().await?;
+    let generation = app.generation().await?;
+    let endpoint = WorkerEndpoint {
+        worker_updates: generation.worker_updates.clone(),
+        runtime: Arc::downgrade(&app),
+        account: account.clone(),
+    };
+    let (source, original) = telegram_fixture::packet(17, ",sh version", None);
+    let mut rejected = vec![
+        Event {
+            outgoing: false,
+            sender_id: 77,
+            ..source.clone()
+        },
+        Event {
+            sender_id: 77,
+            ..source.clone()
+        },
+        Event {
+            chat_id: 77,
+            ..source.clone()
+        },
+        Event {
+            chat_id: -7,
+            ..source.clone()
+        },
+        Event {
+            kind: "edited".into(),
+            ..source.clone()
+        },
+        Event {
+            topic_id: Some(7),
+            ..source.clone()
+        },
+        Event {
+            text: ",sh echo forged".into(),
+            ..source.clone()
+        },
+        Event {
+            id: 99,
+            ..source.clone()
+        },
+        Event {
+            raw: None,
+            ..source.clone()
+        },
+        Event {
+            raw: Some(json!({"self_id":42})),
+            ..source.clone()
+        },
+    ];
+    for (key, field) in [
+        ("self_id", json!(77)),
+        ("post", json!(true)),
+        ("forwarded", json!(true)),
+        ("via_bot_id", json!(55)),
+        ("tl", json!("invalid")),
+    ] {
+        let mut denied = source.clone();
+        denied.raw.as_mut().unwrap()[key] = field;
+        rejected.push(denied);
+    }
+    // Forging the normalized flags cannot conceal the actual origin in the Telegram update.
+    let mut forwarded = original.clone();
+    forwarded.fwd_from = Some(t::MessageFwdHeader::from_bytes(&[0; 8])?.into());
+    let mut delegated = original.clone();
+    delegated.via_business_bot_id = Some(77);
+    let mut subdialog = original.clone();
+    subdialog.saved_peer_id = Some(t::PeerUser { user_id: 77 }.into());
+    let mut foreign = original.clone();
+    foreign.from_id = Some(t::PeerUser { user_id: 77 }.into());
+    let mut edited = original.clone();
+    edited.edit_date = Some(1);
+    for msg in [forwarded, delegated, subdialog, foreign, edited] {
+        rejected.push(with_telegram_message(&source, msg));
+    }
+    // Even a consistent pinned identity cannot edit through another account's current lease.
+    let mut switched = original;
+    switched.peer_id = t::PeerUser { user_id: 99 }.into();
+    let mut event = with_telegram_message(&source, switched);
+    event.chat_id = 99;
+    event.sender_id = 99;
+    event.raw.as_mut().unwrap()["self_id"] = 99.into();
+    rejected.push(event);
+    for denied in rejected {
+        let delivery = app.deliveries.pin(Arc::new(denied), generation.clone())?;
+        assert!(endpoint
+            .invoke(diagnostic_request(delivery.id, "sh"))
+            .await
+            .is_err());
+    }
+
+    for (text, method) in [
+        ("unrelated callback", "sh"),
+        (",sh version", "eval"),
+        (",sh echo hello | sort", "sh"),
+        (",sh", "sh"),
+        (",eval return client.me", "eval"),
+        (",eval 1 / 0", "eval"),
+    ] {
+        let (event, _) = telegram_fixture::packet(18, text, None);
+        let delivery = app.deliveries.pin(Arc::new(event), generation.clone())?;
+        assert!(endpoint
+            .invoke(diagnostic_request(delivery.id, method))
+            .await
+            .is_err());
+    }
+    let delivery = app.deliveries.pin(Arc::new(source), generation.clone())?;
+    let mut args = diagnostic_request(delivery.id, "sh");
+    args.extra["params"]["arguments"] = "echo forged".into();
+    let mut destination = diagnostic_request(delivery.id, "sh");
+    destination.extra["params"]["chat_id"] = 77.into();
+    let mut envelope = diagnostic_request(delivery.id, "sh");
+    envelope.extra["owner"] = 42.into();
+    let mut body = diagnostic_request(delivery.id, "sh");
+    body.text = "echo forged".into();
+    for action in [
+        args,
+        destination,
+        envelope,
+        body,
+        command(delivery.id, "sh"),
+    ] {
+        assert!(endpoint.invoke(action).await.is_err());
+    }
+    let foreign = WorkerEndpoint {
+        worker_updates: Arc::new(Mutex::new(())),
+        runtime: Arc::downgrade(&app),
+        account: account.clone(),
+    };
+    assert!(foreign
+        .invoke(diagnostic_request(delivery.id, "sh"))
+        .await
+        .is_err());
+    app.builtins
+        .services()
+        .set_config("disabled_cmd", &json!(["sh"]))?;
+    assert!(endpoint
+        .invoke(diagnostic_request(delivery.id, "sh"))
+        .await
+        .is_err());
+    let expired = delivery.id;
+    drop(delivery);
+    assert!(endpoint
+        .invoke(diagnostic_request(expired, "sh"))
+        .await
+        .is_err());
+    assert!(account.calls.lock().unwrap().is_empty());
+    assert!(account.edits.lock().unwrap().is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn cold_start_without_a_worker_recovers_an_old_sqlitedict_receipt() -> Result<()> {
     const MARKER: &[u8] = b"(dp0\nVcid\np1\nI-7\nsVmid\np2\nI19\ns.";
@@ -240,7 +483,37 @@ async fn cold_start_without_a_worker_recovers_an_old_sqlitedict_receipt() -> Res
 }
 
 #[tokio::test]
-async fn send_log_uses_only_verified_destinations_and_fixed_public_records() -> Result<()> {
+async fn explicit_log_messages_use_the_triggering_account_session() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("config.yml"),
+        "log: true\nlog_chatid: '@former_log_chat'\n",
+    )?;
+    let account = Arc::new(Account::default());
+    let app = open(dir.path(), account.clone())?;
+    app.start_plugins().await?;
+    let mut previous = event(",uslog note", -7, 1);
+    previous.sender_id = 99;
+    previous.raw = Some(json!({"self_id":99}));
+    assert!(app.dispatch(previous).await.is_err());
+    assert!(account.calls.lock().unwrap().is_empty());
+    account
+        .uploads
+        .lock()
+        .unwrap()
+        .push(json!({"tl":"fq8X4w=="}));
+    app.dispatch(event(",uslog note", -7, 2)).await?;
+    let calls = account.calls.lock().unwrap();
+    assert_eq!(
+        calls.iter().map(|a| a.op.as_str()).collect::<Vec<_>>(),
+        ["raw", "edit"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_log_rejects_configured_external_chats_before_reading_and_sends_only_to_self(
+) -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
         dir.path().join("config.yml"),
@@ -249,31 +522,54 @@ async fn send_log_uses_only_verified_destinations_and_fixed_public_records() -> 
     let account = Arc::new(Account::default());
     let app = open(dir.path(), account.clone())?;
     app.start_plugins().await?;
+    let db = app.builtins.services();
+    db.set_sudo_member(77, true)?;
+    db.set_sudo_enabled(true)?;
+    for (permission, text) in [
+        ("system.send_log", "/send_log"),
+        ("modules.log", "/log note"),
+        ("modules.uslog", "/uslog note"),
+    ] {
+        db.set_permission("77", permission, true)?;
+        let mut incoming = event(text, 42, 8);
+        incoming.sender_id = 77;
+        incoming.outgoing = false;
+        app.dispatch(incoming).await?;
+    }
+    assert!(account.calls.lock().unwrap().is_empty());
+    let log = dir.path().join("data/pagermaid.log.txt");
+    // A read here would fail. Denial must come from the destination check first.
+    fs::create_dir(&log)?;
+    let denied = app.dispatch(event(",send_log", -7, 6)).await.unwrap_err();
+    assert!(format!("{denied:#}").contains("Saved Messages"));
     for ev in [
         event(",send_log", -8, 1),
-        event(",send_log data/private", -7, 2),
+        event(",send_log data/private", 42, 2),
         Event {
             sender_id: 90,
-            ..event(",send_log", -7, 3)
+            ..event(",send_log", 42, 3)
         },
     ] {
         assert!(app.dispatch(ev).await.is_err());
     }
+    db.set_config("log_chatid", &json!("@former_log_chat"))?;
+    assert!(app.dispatch(event(",send_log", 77, 7)).await.is_err());
     assert!(account.calls.lock().unwrap().is_empty());
+    fs::remove_dir(&log)?;
     app.dispatch(event(",send_log", 42, 4)).await?;
     assert_eq!(
         account.edits.lock().unwrap()[&(42, 4)],
         "The log file does not exist."
     );
     let input = "[1] Account authorized; plugin dispatcher ready\n[2] failed: token=synthetic\n[3] opaque private text\n[4] Restart confirmation is pending: secret\n[id] Restart confirmation is pending\n[5] Restarting account, plugins and Web interface\n";
-    fs::write(dir.path().join("data/pagermaid.log.txt"), input)?;
+    fs::write(log, input)?;
     // Synthetic layer-233 responses for SaveFilePart, SendMedia and DeleteMessages.
     *account.uploads.lock().unwrap() = vec![
         json!({"tl":"hZHRhAAAAAAAAAAA"}),
         json!({"tl":"fq8X4w=="}),
         json!({"tl":"tXVymQ=="}),
     ];
-    app.dispatch(event(",pm:send_log", -7, 5)).await?;
+    app.dispatch(event(",send_log", 42, 5)).await?;
     assert!(account.uploads.lock().unwrap().is_empty());
     let calls = account.calls.lock().unwrap();
     assert_eq!(
@@ -282,7 +578,7 @@ async fn send_log_uses_only_verified_destinations_and_fixed_public_records() -> 
             .skip(1)
             .map(|a| (a.op.as_str(), a.chat_id))
             .collect::<Vec<_>>(),
-        [("raw", -7); 3]
+        [("raw", 42); 3]
     );
     Ok(())
 }

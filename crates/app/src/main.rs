@@ -10,22 +10,28 @@ mod health;
 mod instance;
 mod journal;
 mod live;
+mod local_apt;
+mod native_apt;
+mod package_exchange;
 mod packages;
 mod plugin_settings;
 mod replay;
 mod routing;
+mod self_update;
 mod transport;
 mod user_commands;
 
 use anyhow::Result;
-use clap::Parser;
 
-use cli::{Cli, Command};
+use cli::Command;
 use instance::Instance;
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = self_update::entry()?;
     let command = cli.command.unwrap_or(Command::Run);
+    if let Command::Update { rollback } = command {
+        return self_update::cli(cli.legacy_host.as_deref(), rollback);
+    }
     if matches!(command, Command::CommandSnapshot) {
         use std::io::{self, IsTerminal};
         let stdout = io::stdout();

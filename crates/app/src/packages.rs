@@ -1,9 +1,14 @@
 use std::{
-    fs,
+    io::Read,
     path::{Component, Path, PathBuf},
 };
 
 use anyhow::{bail, ensure, Context, Result};
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -22,9 +27,102 @@ pub struct Package {
     pub path: PathBuf,
 }
 
+#[cfg(windows)]
+fn reject_reparse(meta: &cap_std::fs::Metadata) -> std::io::Result<()> {
+    use cap_std::fs::MetadataExt;
+    if meta.file_attributes() & 0x400 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unexpected package reparse point",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn open_child(directory: &Dir, name: impl AsRef<Path>) -> std::io::Result<Dir> {
+    let name = name.as_ref();
+    #[cfg(windows)]
+    reject_reparse(&directory.symlink_metadata(name)?)?;
+    let child = directory.open_dir_nofollow(name)?;
+    #[cfg(windows)]
+    reject_reparse(&child.dir_metadata()?)?;
+    Ok(child)
+}
+
+/// Start at the filesystem root and open each path component without following
+/// links. In particular a saved CLI path cannot be redirected by replacing a
+/// parent with a junction/symlink between installation and a later chat update.
+pub(crate) fn open_directory(path: &Path) -> Result<Dir> {
+    let path = std::path::absolute(path)?;
+    #[cfg(windows)]
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        use std::path::Prefix;
+        ensure!(
+            matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
+            "expected a local disk directory"
+        );
+    }
+    let base = path.ancestors().last().context("missing filesystem root")?;
+    let mut dir = Dir::open_ambient_dir(base, ambient_authority())?;
+    for component in path.strip_prefix(base)?.components() {
+        dir = match component {
+            Component::Normal(name) => open_child(&dir, name)
+                .with_context(|| format!("open package directory {}", path.display()))?,
+            Component::ParentDir => dir.open_parent_dir(ambient_authority())?,
+            Component::CurDir => continue,
+            _ => bail!("invalid package directory {}", path.display()),
+        };
+    }
+    Ok(dir)
+}
+
+pub(crate) fn inspect_file(dir: &Dir, name: &str, limit: usize) -> Result<cap_std::fs::File> {
+    ensure!(
+        pagermaid_user_commands::is_package_component(name),
+        "expected a direct package filename"
+    );
+    // Inspect before opening: opening a FIFO could block. The open itself is
+    // relative to the approved directory and refuses symlinks.
+    let entry = dir.symlink_metadata(name)?;
+    #[cfg(windows)]
+    reject_reparse(&entry)?;
+    ensure!(entry.is_file(), "{name} must be a regular file");
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let file = dir.open_with(name, &options)?;
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    reject_reparse(&meta)?;
+    ensure!(
+        meta.is_file() && meta.nlink() == 1,
+        "refusing linked or special file {name}"
+    );
+    ensure!(
+        meta.len() <= limit as u64,
+        "{name} exceeds the package size limit"
+    );
+    Ok(file)
+}
+
+pub(crate) fn read_file(dir: &Dir, name: &str, limit: usize) -> Result<Vec<u8>> {
+    let file = inspect_file(dir, name, limit)?;
+    let mut bytes = Vec::new();
+    file.take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= limit,
+        "{name} exceeds the package size limit"
+    );
+    Ok(bytes)
+}
+
 pub fn discover(directory: &Path) -> Result<Vec<Package>> {
+    inventory(&open_directory(directory)?, directory)
+}
+
+fn inventory(dir: &Dir, directory: &Path) -> Result<Vec<Package>> {
     let mut entries = Vec::new();
-    for item in fs::read_dir(directory)? {
+    for item in dir.entries()? {
         let item = item?;
         let name = item.file_name();
         let Some(name) = name.to_str() else {
@@ -38,10 +136,21 @@ pub fn discover(directory: &Path) -> Result<Vec<Package>> {
             None => (name, true),
         };
         let kind = item.file_type()?;
-        let (family, name) = if kind.is_dir() && item.path().join("plugin.toml").is_file() {
-            (Family::Native, base)
-        } else if kind.is_dir() && item.path().join("__init__.py").is_file() {
-            (Family::Legacy, base)
+        let path = directory.join(name);
+        let (family, name) = if kind.is_dir() {
+            let Ok(child) = open_child(dir, name) else {
+                continue;
+            };
+            if child
+                .symlink_metadata("plugin.toml")
+                .is_ok_and(|m| m.is_file() || m.is_symlink())
+            {
+                (Family::Native, base)
+            } else if child.metadata("__init__.py").is_ok_and(|m| m.is_file()) {
+                (Family::Legacy, base)
+            } else {
+                continue;
+            }
         } else if kind.is_file() {
             let Some(stem) = base.strip_suffix(".py") else {
                 continue;
@@ -57,34 +166,21 @@ pub fn discover(directory: &Path) -> Result<Vec<Package>> {
             name: name.to_owned(),
             family,
             enabled,
-            path: item.path(),
+            path,
         });
     }
     entries.sort_by(|a, b| (&a.name, a.family, a.enabled).cmp(&(&b.name, b.family, b.enabled)));
     Ok(entries)
 }
 
-fn valid_name(name: &str) -> Result<()> {
+pub(crate) fn valid_name(name: &str) -> Result<()> {
     ensure!(
-        !name.is_empty()
+        pagermaid_user_commands::is_package_component(name)
             && !name.starts_with('.')
-            && !name.ends_with(".disabled")
-            && !name
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
-            && matches!(
-                Path::new(name).components().collect::<Vec<_>>().as_slice(),
-                [Component::Normal(_)]
-            ),
+            && !name.ends_with(".disabled"),
         "invalid plugin name {name:?}"
     );
     Ok(())
-}
-
-fn filename(name: &str, family: Family, enabled: bool) -> String {
-    let ext = if family == Family::Legacy { ".py" } else { "" };
-    let disabled = if enabled { "" } else { ".disabled" };
-    format!("{name}{ext}{disabled}")
 }
 
 #[derive(Debug)]
@@ -98,59 +194,89 @@ impl std::fmt::Display for NotInstalled {
 impl std::error::Error for NotInstalled {}
 
 pub(crate) fn find(directory: &Path, selector: &str) -> Result<Package> {
+    find_in(&open_directory(directory)?, directory, selector)
+}
+
+fn find_in(dir: &Dir, directory: &Path, selector: &str) -> Result<Package> {
     let (family, name) = match selector.split_once(':') {
-        Some(("pm", name)) => (Some(Family::Native), name),
+        Some(("pm" | "native", name)) => (Some(Family::Native), name),
         Some(("legacy", name)) => (Some(Family::Legacy), name),
-        Some(_) => bail!("select a plugin as pm:NAME or legacy:NAME"),
+        Some(_) => bail!("invalid plugin selector {selector:?}"),
         None => (None, selector),
     };
     valid_name(name)?;
-    let mut matches = discover(directory)?
+    let mut matches = inventory(dir, directory)?
         .into_iter()
         .filter(|p| p.name == name && family.is_none_or(|f| f == p.family));
     let package = matches
         .next()
         .ok_or_else(|| NotInstalled(selector.to_owned()))?;
-    ensure!(matches.next().is_none(), "ambiguous plugin {selector:?}; inspect the enabled and disabled copies and use pm:NAME or legacy:NAME");
+    // The inventory sorts native before legacy, matching command dispatch.
+    ensure!(
+        !matches.any(|other| other.family == package.family),
+        "multiple installed copies of {selector:?}; inspect the plugin files"
+    );
     Ok(package)
 }
 
+fn vacant(directory: &Dir, name: &str) -> Result<()> {
+    match directory.symlink_metadata(name) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => bail!("destination {name:?} already exists"),
+    }
+}
+
+fn installed_filename(package: &Package) -> Result<&str> {
+    package
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("invalid installed filename")
+}
+
+fn entry_identity(dir: &Dir, name: &str) -> Result<(u64, u64)> {
+    let meta = if dir.symlink_metadata(name)?.is_dir() {
+        open_child(dir, name)?.dir_metadata()?
+    } else {
+        inspect_file(dir, name, usize::MAX)?.metadata()?
+    };
+    Ok((meta.dev(), meta.ino()))
+}
+
 pub struct StateChange {
-    original: PathBuf,
-    current: PathBuf,
+    directory: Dir,
+    identity: (u64, u64),
+    original: String,
+    current: String,
     pending: bool,
 }
 
 impl StateChange {
     pub fn stage(directory: &Path, selector: &str, enabled: bool) -> Result<Option<Self>> {
-        let package = find(directory, selector)?;
+        let dir = open_directory(directory)?;
+        let package = find_in(&dir, directory, selector)?;
         if enabled == package.enabled {
             return Ok(None);
         }
-        let present = package
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .context("invalid installed filename")?;
-        let next = if enabled {
-            present
+        let original = installed_filename(&package)?.to_owned();
+        let current = if enabled {
+            original
                 .strip_suffix(".disabled")
                 .context("missing disabled filename suffix")?
                 .to_owned()
         } else {
-            format!("{present}.disabled")
+            format!("{original}.disabled")
         };
-        let dest = directory.join(next);
-        ensure!(
-            !dest.try_exists()?,
-            "destination {} already exists",
-            dest.display()
-        );
-        fs::rename(&package.path, &dest)
-            .with_context(|| format!("change state of {}", package.path.display()))?;
+        let identity = entry_identity(&dir, &original)?;
+        vacant(&dir, &current)?;
+        dir.rename(&original, &dir, &current)
+            .with_context(|| format!("change state of {original:?}"))?;
         Ok(Some(Self {
-            original: package.path,
-            current: dest,
+            directory: dir,
+            identity,
+            original,
+            current,
             pending: true,
         }))
     }
@@ -163,15 +289,17 @@ impl StateChange {
 impl Drop for StateChange {
     fn drop(&mut self) {
         if self.pending {
-            let reverted = self.original.try_exists().and_then(|exists| {
-                if exists {
-                    Err(std::io::ErrorKind::AlreadyExists.into())
-                } else {
-                    fs::rename(&self.current, &self.original)
-                }
+            let restored = vacant(&self.directory, &self.original).and_then(|()| {
+                ensure!(
+                    entry_identity(&self.directory, &self.current)? == self.identity,
+                    "plugin was replaced before rollback"
+                );
+                Ok(self
+                    .directory
+                    .rename(&self.current, &self.directory, &self.original)?)
             });
-            if let Err(err) = reverted {
-                eprintln!("Could not restore {}: {err}", self.original.display());
+            if let Err(error) = restored {
+                eprintln!("Could not restore {:?}: {error:#}", self.original);
             }
         }
     }
@@ -187,20 +315,22 @@ pub fn set_enabled(directory: &Path, selector: &str, enabled: bool) -> Result<bo
 
 /// A removed package stays recoverable until the caller has activated the new registry.
 pub struct Removal {
-    staging: Option<tempfile::TempDir>,
-    original: PathBuf,
+    directory: Dir,
+    staging: Option<cap_tempfile::TempDir>,
+    original: String,
 }
 
 impl Removal {
     pub fn stage(directory: &Path, selector: &str) -> Result<Self> {
-        let package = find(directory, selector)?;
-        let staging = tempfile::Builder::new()
-            .prefix(".pagermaid-uninstall-")
-            .tempdir_in(directory)?;
-        fs::rename(&package.path, staging.path().join("package"))?;
+        let dir = open_directory(directory)?;
+        let package = find_in(&dir, directory, selector)?;
+        let original = installed_filename(&package)?.to_owned();
+        let staging = cap_tempfile::TempDir::new_in(&dir)?;
+        dir.rename(&original, &staging, "package")?;
         Ok(Self {
+            directory: dir,
             staging: Some(staging),
-            original: package.path,
+            original,
         })
     }
 
@@ -212,17 +342,14 @@ impl Removal {
         let Some(staging) = self.staging.take() else {
             return Ok(());
         };
-        let directory = staging.keep();
-        let backup = directory.join("package");
-        ensure!(
-            !self.original.try_exists()?,
-            "cannot restore {}; previous package is at {}",
-            self.original.display(),
-            backup.display()
-        );
-        fs::rename(&backup, &self.original)
-            .with_context(|| format!("restore package from {}", backup.display()))?;
-        fs::remove_dir(directory)?;
+        let result = vacant(&self.directory, &self.original)
+            .and_then(|()| Ok(staging.rename("package", &self.directory, &self.original)?));
+        if let Err(error) = result {
+            staging.into_dir()?;
+            return Err(error)
+                .context("previous package retained in the plugins staging directory");
+        }
+        staging.close()?;
         Ok(())
     }
 
@@ -242,172 +369,24 @@ impl Drop for Removal {
     }
 }
 
-fn available(directory: &Path, name: &str, family: Family) -> Result<()> {
-    valid_name(name)?;
-    ensure!(
-        !discover(directory)?
-            .iter()
-            .any(|p| p.name == name && p.family == family),
-        "plugin {name:?} is already installed"
-    );
-    for enabled in [true, false] {
-        let dest = directory.join(filename(name, family, enabled));
-        ensure!(!dest.try_exists()?, "{} already exists", dest.display());
-    }
-    Ok(())
-}
-
-/// Stage a Python package with its relative imports and data files.
-pub fn install_python_package(directory: &Path, source: &Path) -> Result<String> {
-    let original_name = source
-        .file_name()
-        .and_then(|n| n.to_str())
-        .context("invalid package directory")?;
-    let name = original_name
-        .strip_suffix(".disabled")
-        .unwrap_or(original_name);
-    available(directory, name, Family::Legacy)?;
-    let destination = directory.join(original_name);
-    ensure!(
-        !destination.try_exists()?,
-        "{} already exists",
-        destination.display()
-    );
-    let source = source.canonicalize()?;
-    ensure!(
-        !directory.canonicalize()?.starts_with(&source),
-        "package source contains the installation directory"
-    );
-    ensure!(
-        fs::symlink_metadata(source.join("__init__.py")).is_ok_and(|m| m.is_file()),
-        "Python plugin packages need an __init__.py file"
-    );
-    let staged = tempfile::Builder::new()
-        .prefix(".pagermaid-stage-")
-        .tempdir_in(directory)?;
-    let mut pending = vec![PathBuf::new()];
-    while let Some(relative) = pending.pop() {
-        for entry in fs::read_dir(source.join(&relative))? {
-            let entry = entry?;
-            if entry.file_name() == "__pycache__" || entry.file_name() == ".git" {
-                continue;
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                ensure!(
-                    entry.metadata()?.file_attributes() & 0x400 == 0,
-                    "package contains a reparse point"
-                );
-            }
-            let child = relative.join(entry.file_name());
-            let target = staged.path().join(&child);
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                fs::create_dir(&target)?;
-                pending.push(child);
-            } else if kind.is_file() {
-                fs::copy(entry.path(), target)?;
-            } else {
-                bail!(
-                    "package entry {} is not a regular file or directory",
-                    child.display()
-                );
-            }
-        }
-    }
-    fs::rename(staged.path(), destination)?;
-    Ok(name.to_owned())
-}
-
-/// Install a historical plugin byte for byte. User-managed dependencies stay in the worker environment.
-pub fn install_python(directory: &Path, source: &Path) -> Result<String> {
-    let file_name = source
-        .file_name()
-        .and_then(|n| n.to_str())
-        .context("invalid plugin filename")?;
-    let (base, enabled) = file_name
-        .strip_suffix(".disabled")
-        .map_or((file_name, true), |n| (n, false));
-    let name = base
-        .strip_suffix(".py")
-        .context("expected a .py or .py.disabled plugin")?;
-    ensure!(
-        !name.ends_with("__init__"),
-        "package initializers are not plugin entrypoints"
-    );
-    available(directory, name, Family::Legacy)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(directory)?;
-    let mut original = fs::File::open(source)?;
-    std::io::copy(&mut original, &mut tmp)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(directory.join(filename(name, Family::Legacy, enabled)))?;
-    Ok(name.to_owned())
-}
-
-/// Stage a manifest and its referenced component on the destination filesystem before publication.
-pub fn install_native(
-    directory: &Path,
-    source: &Path,
-    name: &str,
-    component: &Path,
-    validate: impl FnOnce(&Path) -> Result<()>,
-) -> Result<()> {
-    available(directory, name, Family::Native)?;
-    ensure!(
-        component
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-            && component.file_name().is_some(),
-        "component path must be relative to its package"
-    );
-    let source = source.canonicalize()?;
-    let wasm = source
-        .join(component)
-        .canonicalize()
-        .context("locate plugin component")?;
-    let manifest = source.join("plugin.toml").canonicalize()?;
-    ensure!(
-        wasm.starts_with(&source) && manifest.starts_with(&source),
-        "plugin files must reside within their package"
-    );
-    let staged = tempfile::Builder::new()
-        .prefix(".pagermaid-stage-")
-        .tempdir_in(directory)?;
-    fs::copy(&manifest, staged.path().join("plugin.toml"))?;
-    let target = staged.path().join(component);
-    fs::create_dir_all(target.parent().unwrap())?;
-    fs::copy(wasm, target)?;
-    validate(staged.path())?;
-    let destination = directory.join(name);
-    ensure!(
-        !destination.try_exists()?,
-        "{} already exists",
-        destination.display()
-    );
-    fs::rename(staged.path(), destination)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn python_package_toggles_restore_relative_imports_and_data() {
         let scratch = tempfile::tempdir().unwrap();
-        let src = scratch.path().join("library");
-        let dest = scratch.path().join("installed");
+        let dest = scratch.path();
+        let src = dest.join("library");
         fs::create_dir(&src).unwrap();
-        fs::create_dir(&dest).unwrap();
         fs::write(src.join("__init__.py"), b"from .command import hello\n").unwrap();
         fs::write(src.join("command.py"), b"hello = 'world'\n").unwrap();
         fs::write(src.join("local.txt"), b"payload").unwrap();
-        assert_eq!(install_python_package(&dest, &src).unwrap(), "library");
-        assert_eq!(discover(&dest).unwrap()[0].family, Family::Legacy);
-        set_enabled(&dest, "legacy:library", false).unwrap();
+        assert_eq!(discover(dest).unwrap()[0].family, Family::Legacy);
+        set_enabled(dest, "legacy:library", false).unwrap();
         assert!(dest.join("library.disabled/command.py").is_file());
-        assert!(!discover(&dest).unwrap()[0].enabled);
-        set_enabled(&dest, "legacy:library", true).unwrap();
+        assert!(!discover(dest).unwrap()[0].enabled);
+        set_enabled(dest, "legacy:library", true).unwrap();
         assert_eq!(
             fs::read(dest.join("library/local.txt")).unwrap(),
             b"payload"
@@ -415,37 +394,80 @@ mod tests {
     }
 
     #[test]
-    fn collision_between_dialects_is_explicit_and_toggles_preserve_contents() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir(dir.path().join("ping")).unwrap();
-        fs::write(dir.path().join("ping/plugin.toml"), b"native").unwrap();
-        fs::write(dir.path().join("ping.py"), b"async def ping(): pass").unwrap();
-        assert!(set_enabled(dir.path(), "ping", false).is_err());
-        set_enabled(dir.path(), "legacy:ping", false).unwrap();
-        assert!(dir.path().join("ping/plugin.toml").is_file());
-        assert!(dir.path().join("ping.py.disabled").is_file());
-        set_enabled(dir.path(), "legacy:ping", true).unwrap();
-        assert_eq!(discover(dir.path()).unwrap().len(), 2);
+    fn bare_name_targets_native_then_the_remaining_python_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let plugins = dir.path();
+        fs::create_dir(plugins.join("ping"))?;
+        fs::write(plugins.join("ping/plugin.toml"), b"native")?;
+        fs::write(plugins.join("ping.py"), b"async def ping(): pass")?;
+
+        assert_eq!(find(plugins, "ping")?.family, Family::Native);
+        assert!(set_enabled(plugins, "ping", false)?);
+        assert!(!find(plugins, "ping")?.enabled);
+        assert!(find(plugins, "legacy:ping")?.enabled);
+        assert!(plugins.join("ping.disabled/plugin.toml").is_file());
+
+        Removal::stage(plugins, "ping")?.rollback()?;
+        assert!(!find(plugins, "ping")?.enabled);
+        Removal::stage(plugins, "ping")?.commit()?;
+        assert_eq!(find(plugins, "ping")?.family, Family::Legacy);
+        assert!(set_enabled(plugins, "ping", false)?);
+        assert_eq!(
+            fs::read(plugins.join("ping.py.disabled"))?,
+            b"async def ping(): pass"
+        );
+        Ok(())
     }
 
     #[test]
-    fn broken_install_leaves_no_active_package_and_existing_files_survive() {
-        let root = tempfile::tempdir().unwrap();
-        let src = root.path().join("source");
-        let dest = root.path().join("dest");
-        fs::create_dir(&src).unwrap();
-        fs::create_dir(&dest).unwrap();
-        fs::write(src.join("plugin.toml"), b"manifest").unwrap();
-        fs::write(src.join("plug.wasm"), b"component").unwrap();
-        let rejected = install_native(&dest, &src, "sample", Path::new("plug.wasm"), |_| {
-            bail!("invalid component")
-        });
-        assert!(rejected.is_err());
-        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
-        install_native(&dest, &src, "sample", Path::new("plug.wasm"), |_| Ok(())).unwrap();
-        assert!(install_native(&dest, &src, "sample", Path::new("plug.wasm"), |_| Ok(())).is_err());
-        assert!(
-            install_native(&dest, &src, "../sample", Path::new("plug.wasm"), |_| Ok(())).is_err()
+    fn conflicting_active_and_disabled_copies_are_never_overwritten() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for file in ["ping.py", "ping.py.disabled"] {
+            fs::write(dir.path().join(file), file)?;
+        }
+        assert!(find(dir.path(), "ping").is_err());
+        assert!(StateChange::stage(dir.path(), "ping", false).is_err());
+        assert!(Removal::stage(dir.path(), "ping").is_err());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_toggle_does_not_enable_a_replacement_file() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let plugins = root.path();
+        fs::write(plugins.join("ping.py"), b"old")?;
+        let change = StateChange::stage(plugins, "ping", false)?;
+        fs::rename(plugins.join("ping.py.disabled"), plugins.join("saved"))?;
+        fs::write(plugins.join("ping.py.disabled"), b"replacement")?;
+        drop(change);
+        assert!(!plugins.join("ping.py").exists());
+        assert_eq!(fs::read(plugins.join("ping.py.disabled"))?, b"replacement");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_and_removal_cannot_write_through_a_linked_parent_or_destination() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir()?;
+        let external = tempfile::tempdir()?;
+        fs::write(external.path().join("ping.py"), b"user file")?;
+        let plugins = root.path().join("plugins");
+        symlink(external.path(), &plugins)?;
+        assert!(StateChange::stage(&plugins, "ping", false).is_err());
+        assert!(Removal::stage(&plugins, "ping").is_err());
+        assert_eq!(fs::read(external.path().join("ping.py"))?, b"user file");
+        fs::remove_file(&plugins)?;
+        fs::create_dir(&plugins)?;
+        fs::write(plugins.join("ping.py"), b"managed")?;
+        symlink("missing", plugins.join("ping.py.disabled"))?;
+        assert!(StateChange::stage(&plugins, "ping", false).is_err());
+        assert_eq!(fs::read(plugins.join("ping.py"))?, b"managed");
+        assert_eq!(
+            fs::read_link(plugins.join("ping.py.disabled"))?,
+            Path::new("missing")
         );
+        Ok(())
     }
 }

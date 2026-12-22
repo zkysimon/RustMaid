@@ -25,18 +25,25 @@ const QUEUED: usize = 256;
 enum Exit {
     Stop,
     Restart,
+    Switch(crate::self_update::Switch),
+    SwitchFailed(crate::self_update::Switch, anyhow::Error),
     Restore(Restore, File),
 }
 
 pub fn run(instance: Instance, worker: Option<&Path>) -> Result<()> {
-    supervise(instance, |instance, notice| cycle(instance, worker, notice))
+    if supervise(instance, |instance, notice| cycle(instance, worker, notice))? {
+        // supervise returned only after the executor, account and instance lock
+        // were dropped. The original launcher reaps us before starting the next binary.
+        std::process::exit(crate::self_update::RELAUNCH);
+    }
+    Ok(())
 }
 
 // The instance lock outlives every account cycle and its entire executor.
 fn supervise<F: std::future::Future<Output = Result<Exit>>>(
     instance: Instance,
     mut account_cycle: impl FnMut(Arc<Instance>, Option<(i64, Action)>) -> F,
-) -> Result<()> {
+) -> Result<bool> {
     let instance = Arc::new(instance);
     let mut notice = None;
     loop {
@@ -46,8 +53,31 @@ fn supervise<F: std::future::Future<Output = Result<Exit>>>(
         let exit = tokio::runtime::Runtime::new()?
             .block_on(account_cycle(instance.clone(), notice.take()))?;
         match exit {
-            Exit::Stop => return Ok(()),
+            Exit::Stop => return Ok(false),
             Exit::Restart => {}
+            Exit::Switch(selection) => {
+                match Arc::try_unwrap(instance) {
+                    Ok(owner) => drop(owner),
+                    Err(leaked) => {
+                        eprintln!(
+                            "RustMaid update aborted: {} instance references survived shutdown",
+                            Arc::strong_count(&leaked)
+                        );
+                        selection.abort()?;
+                        return Ok(true);
+                    }
+                }
+                if let Err(error) = selection.activate() {
+                    eprintln!("RustMaid release selection failed: {error:#}");
+                }
+                return Ok(true);
+            }
+            Exit::SwitchFailed(selection, error) => {
+                eprintln!("RustMaid update aborted while draining: {error:#}");
+                drop(instance);
+                selection.abort()?;
+                return Ok(true);
+            }
             Exit::Restore(request, session_lease) => {
                 let mut response = request.notice;
                 if let Err(error) = request.archive.restore() {
@@ -88,6 +118,7 @@ async fn cycle(
             .context("load plugin registrations")?;
         let pending = runtime.pending_restarts(owner).await?;
         runtime.record("Account authorized; plugin dispatcher ready");
+        runtime.confirm_release_ready().await?;
         if let Some((owner, response)) = notice {
             if let Err(error) = account.invoke_as_owner(owner, response).await {
                 runtime.record(format!("Delivering recovery result: {error:#}"));
@@ -102,16 +133,23 @@ async fn cycle(
         tokio::try_join!(dispatch, runtime.complete_restarts(owner, pending))?;
         Ok(())
     };
+    enum End {
+        Stop,
+        Restart,
+        Switch(crate::self_update::Switch, Option<i64>),
+    }
     let mut web_done = false;
-    let result: Result<bool> = tokio::select! {
-        result = work => result.map(|()| false),
+    let result: Result<End> = tokio::select! {
+        result = work => result.map(|()| End::Stop),
         () = account.track_connection(&runtime.health) => Err(anyhow::anyhow!("account health monitor stopped")),
         result = &mut web => {
             web_done = true;
-            result.context("Web interface task").and_then(|r| r.context("Web interface")).map(|()| false)
+            result.context("Web interface task").and_then(|r| r.context("Web interface")).map(|()| End::Stop)
         }
-        () = runtime.restarting() => Ok(true),
-        result = shutdown_signal() => result.map(|()| false),
+        (plan, owner) = runtime.updating() => Ok(End::Switch(crate::self_update::Switch::Prepared(plan), owner)),
+        changed = crate::self_update::changed() => changed.map(|selection| End::Switch(selection, None)),
+        () = runtime.restarting() => Ok(End::Restart),
+        result = shutdown_signal() => result.map(|()| End::Stop),
     };
     runtime.health.set_connected(false);
     runtime.stop_web();
@@ -129,7 +167,7 @@ async fn cycle(
     };
     // The IPC client reaps each child, including retired generations.
     let plugins = runtime.close_plugins().await;
-    let restore = if matches!(result, Ok(true)) {
+    let restore = if matches!(result, Ok(End::Restart)) {
         runtime.take_restore().await
     } else {
         None
@@ -145,14 +183,26 @@ async fn cycle(
         plugins?;
         return Ok(Exit::Restore(request, lease));
     }
-    let closed = time::timeout(Duration::from_secs(15), account.close())
+    let close = async {
+        if let Ok(End::Switch(_, Some(owner))) = &result {
+            return account.close_for_restore(*owner).await.map(drop);
+        }
+        account.close().await
+    };
+    let closed = time::timeout(Duration::from_secs(15), close)
         .await
         .context("Telegram connection shutdown timed out")
         .and_then(|r| r);
-    let restart = result?;
+    let end = result?;
+    if let End::Switch(selection, _) = end {
+        if let Err(error) = web_closed.and(plugins).and(closed) {
+            return Ok(Exit::SwitchFailed(selection, error));
+        }
+        return Ok(Exit::Switch(selection));
+    }
     plugins?;
     closed?;
-    Ok(if restart {
+    Ok(if matches!(end, End::Restart) {
         runtime.record("Restarting account, plugins and Web interface");
         Exit::Restart
     } else {

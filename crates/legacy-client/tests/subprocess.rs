@@ -409,7 +409,7 @@ async fn matched_conversation() {
     let mut command = event(20);
     command.kind = "message".into();
     command.outgoing = true;
-    command.text = "👩‍💻!pYrO:PoNg  next\nline".into();
+    command.text = "👩‍💻!PoNg  next\nline".into();
 
     for (prefix, spelling) in [(Some("👩‍💻!"), None), (None, Some("PoNg"))] {
         assert!(matches!(
@@ -463,7 +463,7 @@ async fn packet_identity() {
 
     for packet_id in [0, u64::MAX] {
         let mut delivery = event(42);
-        delivery.text = "!!pyro:PoNg".into();
+        delivery.text = "!!PoNg".into();
         delivery.outgoing = true;
         let observed = client.observe_packet(&delivery, packet_id).await.unwrap();
         assert!(observed.actions.is_empty());

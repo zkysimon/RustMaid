@@ -32,7 +32,7 @@ fn message() -> Event {
         chat_id: -1_000_000_000_321,
         sender_id: 13,
         outgoing: true,
-        text: ".pm:ping".into(),
+        text: ",ping".into(),
         kind: "message".into(),
         topic_id: Some(19),
         raw: None,
@@ -59,6 +59,8 @@ fn compiled_rust_ping_executes_in_wasmtime() -> Result<()> {
     let plugin = Plugin::load(&dir)?;
     let mut event = message();
     assert_eq!(plugin.dispatch(&event)?, expected(&event));
+    event.text = ",pm:ping".into();
+    assert!(plugin.dispatch(&event)?.is_empty());
     // The router resolved a custom prefix/alias. The guest gets the same event.
     event.text = "🛠check with args".into();
     event.outgoing = false;

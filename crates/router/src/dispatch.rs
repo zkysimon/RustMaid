@@ -13,7 +13,7 @@ pub struct Invocation {
     pub registration: Arc<Registration>,
     /// Actual owner prefix or slash. Empty for a passive subscription.
     pub prefix: String,
-    /// Original matched command spelling, excluding prefix and qualifier.
+    /// Original matched command spelling, excluding the prefix.
     pub matched_command: String,
     /// Unmodified capture after the command's first separating ASCII space.
     pub arguments: String,

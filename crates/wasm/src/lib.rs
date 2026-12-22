@@ -125,8 +125,7 @@ impl Plugin {
                 .text
                 .split(char::is_whitespace)
                 .next()
-                .and_then(|token| token.strip_prefix(['-', ',', '，', '.']))
-                .map(|name| name.strip_prefix("pm:").unwrap_or(name));
+                .and_then(|token| token.strip_prefix(['-', ',', '，', '.']));
             if let Some(name) =
                 command.filter(|name| self.metadata.commands.iter().any(|c| c == name))
             {

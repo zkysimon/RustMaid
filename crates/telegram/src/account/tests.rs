@@ -1,5 +1,5 @@
 use super::*;
-use base64::engine::general_purpose::STANDARD;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use grammers_client::tl::Deserializable;
 
 pub(super) fn user(id: i64, is_self: bool) -> tl::enums::User {

@@ -12,6 +12,7 @@ fn run(root: &Path, args: &[&str]) -> Output {
         .arg(root)
         // Default/native-only flows must never start a Python interpreter.
         .env("PAGERMAID_LEGACY_HOST", root.join("absent-worker"))
+        .env("PGM_LANGUAGE", "en")
         .args(args)
         .output()
         .unwrap()
@@ -44,10 +45,11 @@ fn installing_a_disabled_python_plugin_does_not_start_the_worker() {
     fs::write(&source, b"# archived plugin\n").unwrap();
     successful(run(
         root.path(),
-        &["plugin", "install", source.to_str().unwrap()],
+        &["apt", "install", source.to_str().unwrap()],
     ));
-    successful(run(root.path(), &["plugins"]));
-    successful(run(root.path(), &["plugin", "enable", "legacy:alpha"]));
+    let status = successful(run(root.path(), &["apt", "status"]));
+    assert!(status.lines().any(|line| line == "alpha\tdisabled"));
+    successful(run(root.path(), &["apt", "enable", "alpha"]));
     assert!(root.path().join("plugins/alpha.py").is_file());
     successful(run(root.path(), &["plugin", "disable", "legacy:alpha"]));
     assert_eq!(
@@ -70,11 +72,8 @@ fn offline_backup_does_not_initialize_configuration_through_a_link() {
     assert!(!archive.exists());
 }
 
-#[test]
-fn inventory_keeps_a_healthy_package_visible_and_reports_initial_errors() {
-    let root = tempfile::tempdir().unwrap();
-    successful(run(root.path(), &["init"]));
-    let install = root.path().join("plugins/ping");
+fn install_ping_fixture(root: &Path) {
+    let install = root.join("plugins/ping");
     fs::create_dir(&install).unwrap();
     fs::write(
         install.join("plugin.wasm"),
@@ -86,6 +85,67 @@ fn inventory_keeps_a_healthy_package_visible_and_reports_initial_errors() {
         include_bytes!("../../../examples/ping/plugin.toml"),
     )
     .unwrap();
+}
+
+#[test]
+fn installed_ping_and_builtin_ping_have_distinct_replay_actions() {
+    let root = tempfile::tempdir().unwrap();
+    successful(run(root.path(), &["init"]));
+    install_ping_fixture(root.path());
+    let input = root.path().join("events.ndjson");
+    let mut updates = String::new();
+    for (i, text) in [
+        ",ping",
+        ",apt disable ping",
+        ",ping",
+        ",apt enable ping",
+        ",ping",
+    ]
+    .iter()
+    .enumerate()
+    {
+        updates.push_str(
+            &json!({"id":i+1, "chat_id":-7, "sender_id":42, "outgoing":true,
+            "text":text, "topic_id":19})
+            .to_string(),
+        );
+        updates.push('\n');
+    }
+    fs::write(&input, updates).unwrap();
+    let stdout = successful(run(root.path(), &["replay", input.to_str().unwrap()]));
+    let actions: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let expected = [
+        ("reply", "pong"),
+        ("edit", "plugin ping disabled"),
+        ("edit", "Pong!"),
+        ("edit", "plugin ping enabled"),
+        ("reply", "pong"),
+    ];
+    assert_eq!(actions.len(), expected.len());
+    for (i, (frame, (op, text))) in actions.iter().zip(expected).enumerate() {
+        assert_eq!(
+            *frame,
+            json!({"type":"action","action":{"op":op,"text":text,
+            "chat_id":-7,"message_id":i+1,"extra":{"topic_id":19}}})
+        );
+    }
+}
+
+#[test]
+fn inventory_keeps_a_healthy_package_visible_and_reports_initial_errors() {
+    let root = tempfile::tempdir().unwrap();
+    successful(run(root.path(), &["init"]));
+    install_ping_fixture(root.path());
+    let good: Value =
+        serde_json::from_str(&successful(run(root.path(), &["apt", "status", "--json"]))).unwrap();
+    let count = good["registrations"].as_array().unwrap().len();
+    assert_eq!(
+        successful(run(root.path(), &["apt", "reload"])).trim(),
+        format!("Validated {count} registrations.")
+    );
     fs::create_dir(root.path().join("plugins/broken")).unwrap();
     fs::write(
         root.path().join("plugins/broken/plugin.toml"),
@@ -97,9 +157,23 @@ fn inventory_keeps_a_healthy_package_visible_and_reports_initial_errors() {
         b"# optional worker is absent",
     )
     .unwrap();
-    let out = run(root.path(), &["plugins"]);
+    assert!(!run(root.path(), &["apt", "reload"]).status.success());
+    let status = run(root.path(), &["apt", "status"]);
+    assert!(!status.status.success());
+    let status = std::str::from_utf8(&status.stdout).unwrap();
+    assert!(status
+        .lines()
+        .any(|line| line.starts_with("broken\tfailed\t")));
+    assert!(status.lines().any(|line| line == "ping\tenabled"));
+    let out = run(root.path(), &["apt", "status", "--json"]);
     assert!(!out.status.success());
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let compatible = run(root.path(), &["plugins"]);
+    assert_eq!(compatible.status.code(), out.status.code());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&compatible.stdout).unwrap(),
+        report
+    );
     assert!(report["registrations"]
         .as_array()
         .unwrap()
@@ -147,4 +221,32 @@ fn offline_builtin_uses_the_production_dispatcher_and_same_topic() {
         assert_eq!(record["type"], "action");
         assert!(record["action"]["text"].as_str().unwrap().contains(','));
     }
+}
+
+#[test]
+fn apt_is_the_only_public_package_entrypoint() {
+    let root = tempfile::tempdir().unwrap();
+    let help = successful(run(root.path(), &["--help"]));
+    assert!(help.lines().any(|l| l.trim_start().starts_with("apt ")));
+    for old in ["plugin ", "plugins "] {
+        assert!(!help.lines().any(|l| l.trim_start().starts_with(old)));
+    }
+    let help = successful(run(root.path(), &["apt", "--help"]));
+    assert!(help.contains("apt"));
+    for command in [
+        "install", "status", "reload", "list", "search", "show", "export", "upload", "update",
+        "enable", "disable", "remove", "setting", "source",
+    ] {
+        assert!(
+            help.lines()
+                .any(|l| l.trim_start().starts_with(&format!("{command} "))),
+            "{help}"
+        );
+    }
+    assert!(!help.lines().any(|l| l.trim_start().starts_with("fetch ")));
+    let source = successful(run(root.path(), &["apt", "source", "add", "--help"]));
+    assert!(source.contains("<URL>"));
+    assert!(!source.contains("modify") && !source.contains("pyro"));
+    assert!(successful(run(root.path(), &["plugins", "--help"])).contains("apt status --json"));
+    assert!(successful(run(root.path(), &["plugin", "fetch", "--help"])).contains("apt install"));
 }

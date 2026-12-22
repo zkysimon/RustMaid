@@ -81,7 +81,7 @@ pub fn run(root: &Path) {
                     let matched = request(&mut input, "0");
                     assert_eq!(matched["matched_prefix"], "👩‍💻!");
                     assert_eq!(matched["matched_command"], "PoNg");
-                    assert_eq!(matched["event"]["text"], "👩‍💻!pYrO:PoNg  next\nline");
+                    assert_eq!(matched["event"]["text"], "👩‍💻!PoNg  next\nline");
                     fs::write(root.join("waiting"), []).unwrap();
 
                     let observed = line(&mut input);

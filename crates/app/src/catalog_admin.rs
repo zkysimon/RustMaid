@@ -8,6 +8,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use pagermaid_catalog::{Applied, Catalog};
 use serde_json::{json, Value};
 
+use crate::{local_apt::LocalChange, native_apt::NativeChange};
+
 pub(crate) async fn open(root: &Path) -> Result<Catalog> {
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || Catalog::new(root)).await?
@@ -15,11 +17,45 @@ pub(crate) async fn open(root: &Path) -> Result<Catalog> {
 
 /// Hold undo tokens in publication order until the parent accepts the generation.
 #[derive(Default)]
-pub(crate) struct Changes(Vec<Applied>);
+pub(crate) struct Changes(Vec<Change>);
+
+enum Change {
+    Legacy(Applied),
+    Native(NativeChange),
+    Local(LocalChange),
+}
+
+impl Change {
+    fn changed(&self) -> bool {
+        match self {
+            Self::Legacy(change) => change.changed(),
+            Self::Native(change) => change.changed(),
+            Self::Local(change) => change.changed(),
+        }
+    }
+
+    fn accept(self) {
+        match self {
+            Self::Legacy(change) => {
+                change.accept();
+            }
+            Self::Native(change) => change.accept(),
+            Self::Local(change) => change.accept(),
+        }
+    }
+
+    async fn rollback(self) -> Result<()> {
+        match self {
+            Self::Legacy(change) => change.rollback().await,
+            Self::Native(change) => change.rollback(),
+            Self::Local(change) => change.rollback(),
+        }
+    }
+}
 
 impl From<Applied> for Changes {
     fn from(change: Applied) -> Self {
-        Self(vec![change])
+        Self(vec![Change::Legacy(change)])
     }
 }
 
@@ -34,7 +70,15 @@ impl Drop for Changes {
 
 impl Changes {
     pub fn push(&mut self, change: Applied) {
-        self.0.push(change);
+        self.0.push(Change::Legacy(change));
+    }
+
+    pub fn push_native(&mut self, change: NativeChange) {
+        self.0.push(Change::Native(change));
+    }
+
+    pub fn push_local(&mut self, change: LocalChange) {
+        self.0.push(Change::Local(change));
     }
 
     pub async fn activate<F, Fut>(mut self, reload: F) -> Result<()>
@@ -42,12 +86,19 @@ impl Changes {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<()>>,
     {
-        if self.0.iter().any(Applied::changed) {
+        if self.0.iter().any(Change::changed) {
             if let Err(error) = reload().await {
+                let mut failures = Vec::new();
                 while let Some(change) = self.0.pop() {
                     if let Err(rollback) = change.rollback().await {
-                        return Err(anyhow!("plugin reload failed ({error:#}); restoring the catalog also failed ({rollback:#})"));
+                        failures.push(format!("{rollback:#}"));
                     }
+                }
+                if !failures.is_empty() {
+                    return Err(anyhow!(
+                        "plugin reload failed ({error:#}); restoring plugin files also failed ({})",
+                        failures.join(", ")
+                    ));
                 }
                 return Err(error).context("plugin reload failed; restored previous catalog files");
             }

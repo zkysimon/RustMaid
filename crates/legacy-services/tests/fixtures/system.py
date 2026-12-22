@@ -1,6 +1,8 @@
 """Two worker lifetimes over one synthetic instance. No SDK connects to Telegram."""
 import asyncio
 import inspect
+from contextlib import redirect_stdout
+from io import StringIO
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
@@ -86,6 +88,42 @@ async def exercise():
         assert common is modules["pagermaid.common"].system
         assert system is modules["pagermaid.modules"].system
         assert system.process_exit is common.process_exit
+        assert system.run_eval is common.run_eval
+        assert str(inspect.signature(common.run_eval)) == "(cmd: str, message=None) -> str"
+        assert str(inspect.signature(common.aexec)) == "(code, event, client)"
+        assert inspect.iscoroutinefunction(common.run_eval) and inspect.iscoroutinefunction(common.aexec)
+        opaque = object()
+        assert await common.run_eval(cmd="print((10 - 2) / 4)", message=opaque) == "2.0\n"
+        class SDKText(str):
+            def __len__(self):
+                raise AssertionError("invoked an input hook")
+
+            def __str__(self):
+                raise AssertionError("coerced an SDK string")
+
+        assert await common.run_eval(SDKText("print(8)")) == "8\n"
+        assert (await common.run_eval(SDKText("测" * 512))).startswith("ValueError: ")
+        assert await common.run_eval("return 35") == "Success"
+        assert await common.aexec(code="return 6 * 7", event=opaque, client=opaque) == 42
+        assert await common.aexec("return False", opaque, opaque) is False
+        assert await common.aexec("6 * 7", opaque, opaque) is None
+        reason = await common.run_eval("print(message.chat)")
+        assert reason.startswith("PermissionError: ") and "message.chat" not in reason
+        try:
+            await common.aexec("return client.get_me()", opaque, opaque)
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("a client method was accepted")
+        with redirect_stdout(StringIO()) as other_plugin:
+            assert await common.run_eval("print('private')") == "private\n"
+            try:
+                await common.aexec("print('private')", opaque, opaque)
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("diagnostic accepted a shared output sink")
+            assert other_plugin.getvalue() == ""
         if hasattr(common, "paste_pb"):
             assert system.paste_pb is common.paste_pb
         for func, params in (
@@ -93,6 +131,7 @@ async def exercise():
             (system.restart_startup_hook, "(client)"),
             (system.restart_shutdown_hook, "(client, message)"),
             (system.restart, "(message)"), (system.send_log, "(message)"),
+            (system.sh, "(message)"), (system.sh_eval, "(message)"),
         ):
             signature = inspect.signature(func)
             erased = signature.replace(parameters=[
@@ -105,6 +144,11 @@ async def exercise():
         assert await common.process_exit(0, sdk) is None
         assert await system.restart_shutdown_hook(sdk, None) is None
         msg = NS(id=2 if tele else 1, chat_id=-7, chat=NS(id=-7), text=",restart")
+        # A plugin-supplied message cannot select a command body, sender or destination.
+        await system.sh(message=opaque)
+        bridge.wire.framework.assert_awaited_with("command", "sh", {"arguments": ""})
+        await system.sh_eval.handler(*([opaque] if tele else [sdk, opaque]))
+        bridge.wire.framework.assert_awaited_with("command", "eval", {"arguments": ""})
         await system.restart(message=msg)
         bridge.wire.framework.assert_awaited_with("command", "restart", {"arguments": ""})
         await system.send_log.handler(*([msg] if tele else [sdk, msg]))

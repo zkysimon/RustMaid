@@ -194,41 +194,86 @@ mod tests {
         ];
         let routes = Routes::new(rows).unwrap();
         let mut rules = Rules::default();
-        rules.prefixes.push("👩‍💻".into());
+        rules.prefixes = vec!["👩‍💻".into(), "-".into()];
         rules.aliases.insert("stamp".into(), "mark".into());
         rules.sudo.insert("plugins.stamp".into());
         let recorder = Recorder::default();
-        for text in ["/pyro:mark", "/mark", "/modify:stamp", "👩‍💻modify:mark"] {
+        for (text, outgoing) in [
+            ("/mark", false), // Only Modify is authorized. Pyro owns the shared alias.
+            ("/stamp", false),
+            ("👩‍💻mark", false),
+            ("👩‍💻pyro:mark", true),
+            ("-modify:mark", true),
+        ] {
             routes
-                .dispatch(&event(text, false), &rules, &recorder)
+                .dispatch(&event(text, outgoing), &rules, &recorder)
                 .await
                 .unwrap();
         }
-        let original = event("/modify:MaRk  x  y\n", false);
+        assert!(recorder.handlers().is_empty());
+
+        rules.sudo.insert("plugins_root.stamp".into());
+        let original = event("/MaRk  x  y\n", false);
         routes.dispatch(&original, &rules, &recorder).await.unwrap();
-        assert_eq!(recorder.handlers(), ["m"]);
+        let owner = event("👩‍💻MARk owner", true);
+        routes.dispatch(&owner, &rules, &recorder).await.unwrap();
         {
             let calls = recorder.0.lock().unwrap();
             assert_eq!(calls[0].1, original);
             assert_eq!(calls[0].2, " x  y\n");
             assert_eq!(calls[0].0["matched_prefix"], "/");
             assert_eq!(calls[0].0["matched_command"], "MaRk");
+            assert_eq!(calls[1].1, owner);
+            assert_eq!(calls[1].0["matched_prefix"], "👩‍💻");
+            assert_eq!(calls[1].0["matched_command"], "MARk");
+            assert_eq!(calls[1].0["extra"], true);
         }
-        let owner = event("👩‍💻pYrO:mark owner", true);
+        routes
+            .dispatch(&event("-mark", true), &rules, &recorder)
+            .await
+            .unwrap();
+        for grant in ["stamp", "*"] {
+            rules.sudo = [grant.into()].into();
+            routes
+                .dispatch(&event("/mark", false), &rules, &recorder)
+                .await
+                .unwrap();
+        }
+        assert_eq!(recorder.handlers(), ["p"; 5]);
+    }
+
+    #[tokio::test]
+    async fn native_alias_can_shadow_a_management_command_without_its_authority() {
+        let routes = Routes::new(vec![
+            json!({"plugin":MANAGEMENT,"handler":"restart","dialect":"pm","command":"restart",
+                   "sudo":false,"need_admin":true}),
+            json!({"plugin":"extension","handler":"custom","dialect":"pm","command":"bounce"}),
+        ])
+        .unwrap();
+        let mut rules = Rules::default();
+        rules.aliases.insert("bounce".into(), "restart".into());
+        rules.sudo = ["system.restart".into(), "plugins.restart".into()].into();
+
+        let owner = event(",restart", true);
+        let protected = |rules: &Rules| {
+            routes.plan(&owner, rules).unwrap().any(|call| {
+                call.registration.plugin == MANAGEMENT && call.registration.handler == "restart"
+            })
+        };
+        assert!(!protected(&rules));
+        let recorder = Recorder::default();
+        let incoming = event("/restart", false);
+        routes.dispatch(&incoming, &rules, &recorder).await.unwrap();
+        assert!(recorder.handlers().is_empty());
+        rules.sudo.insert("plugins.bounce".into());
+        routes.dispatch(&incoming, &rules, &recorder).await.unwrap();
+        assert_eq!(recorder.handlers(), ["custom"]);
+
+        rules.disabled.insert("bounce".into());
+        assert!(protected(&rules));
+        routes.dispatch(&incoming, &rules, &recorder).await.unwrap();
         routes.dispatch(&owner, &rules, &recorder).await.unwrap();
-        assert_eq!(recorder.handlers(), ["m", "p"]);
-        assert_eq!(recorder.0.lock().unwrap()[1].0["extra"], true);
-        rules.sudo = ["stamp".into()].into();
-        routes
-            .dispatch(&event("/pyro:mark", false), &rules, &recorder)
-            .await
-            .unwrap();
-        rules.sudo = ["*".into()].into();
-        routes
-            .dispatch(&event("/modify:mark", false), &rules, &recorder)
-            .await
-            .unwrap();
-        assert_eq!(recorder.handlers(), ["m", "p", "p", "m"]);
+        assert_eq!(recorder.handlers(), ["custom", "restart"]);
     }
 
     #[tokio::test]
@@ -259,44 +304,51 @@ mod tests {
 
     #[tokio::test]
     async fn failed_observer_releases_other_dialects_and_reports_failure_after_delivery() {
-        let routes = Routes::new(vec![
-            json!({"plugin":"legacy","handler":"broken","dialect":"pyro","command":null,"kind":"raw","priority":1,"stop":true,"fail":true}),
-            json!({"plugin":"legacy","handler":"same-group","dialect":"pyro","command":null,"kind":"message","priority":1}),
+        let rows = vec![
+            json!({"plugin":"legacy","handler":"broken","dialect":"pyro","command":null,"kind":"raw","priority":-100,"stop":true,"fail":true}),
+            json!({"plugin":"legacy","handler":"same-group","dialect":"pyro","command":null,"kind":"message","priority":-100}),
             json!({"plugin":"other","handler":"observe","dialect":"modify","command":null,"kind":"message","priority":2}),
             json!({"plugin":ACCOUNT_COMMANDS,"handler":"builtin","dialect":"pm","command":"ping","kind":"message","priority":3}),
-            json!({"plugin":"ping","handler":"component","dialect":"pm","command":"ping","kind":"message","priority":3}),
-        ]).unwrap();
-        for (text, expected) in [
-            (".pm:ping", ["component", "broken", "observe"]),
-            (".ping", ["broken", "observe", "builtin"]),
-        ] {
-            let rules = Rules {
-                prefixes: vec![".".into()],
-                ..Rules::default()
-            };
+        ];
+        let mut installed = rows.clone();
+        installed.push(json!({"plugin":"ping","handler":"component","dialect":"pm","command":"ping","kind":"message","priority":3}));
+        for (registrations, handler) in [(installed, "component"), (rows, "builtin")] {
+            let routes = Routes::new(registrations).unwrap();
             let recorder = Recorder::default();
             let err = routes
-                .dispatch(&event(text, true), &rules, &recorder)
+                .dispatch(&event(",ping", true), &Rules::default(), &recorder)
                 .await
                 .unwrap_err();
-            assert_eq!(recorder.handlers(), expected);
+            assert_eq!(recorder.handlers(), [handler, "broken", "observe"]);
             assert!(format!("{err:#}").contains("lost the callback response"));
         }
     }
 
     #[tokio::test]
-    async fn uncertain_command_does_not_run_a_second_implementation() {
+    async fn failed_and_skipped_commands_do_not_fall_back_to_a_shadowed_owner() {
         let routes = Routes::new(vec![
-            json!({"plugin":"one","handler":"side-effect","dialect":"modify","command":"save","priority":1,"fail":true}),
-            json!({"plugin":"two","handler":"duplicate","dialect":"modify","command":"save","priority":2}),
+            json!({"plugin":"pyro","handler":"legacy-write","dialect":"pyro","command":"save","priority":1,"fail":true}),
+            json!({"plugin":"other","handler":"duplicate","dialect":"pyro","command":"save","priority":2}),
+            json!({"plugin":"modify","handler":"legacy-fallback","dialect":"modify","command":"save"}),
+            json!({"plugin":ACCOUNT_COMMANDS,"handler":"builtin","dialect":"pm","command":"ping"}),
+            json!({"plugin":"ping","handler":"native-write","dialect":"pm","command":"ping","fail":true}),
+            json!({"plugin":ACCOUNT_COMMANDS,"handler":"builtin","dialect":"pm","command":"check"}),
+            json!({"plugin":"extension","handler":"miss","dialect":"pm","command":"check"}),
             json!({"plugin":"three","handler":"observe","dialect":"pm","command":null,"kind":"raw","priority":3}),
         ]).unwrap();
-        let recorder = Recorder::default();
-        assert!(routes
-            .dispatch(&event("-save", true), &Rules::default(), &recorder)
-            .await
-            .is_err());
-        assert_eq!(recorder.handlers(), ["side-effect", "observe"]);
+        for (text, handler, fails) in [
+            (",save", "legacy-write", true),
+            ("-save", "legacy-write", true),
+            (",ping", "native-write", true),
+            (",check", "miss", false),
+        ] {
+            let recorder = Recorder::default();
+            let result = routes
+                .dispatch(&event(text, true), &Rules::default(), &recorder)
+                .await;
+            assert_eq!(result.is_err(), fails, "{text}");
+            assert_eq!(recorder.handlers(), [handler, "observe"], "{text}");
+        }
     }
 
     #[tokio::test]
@@ -314,11 +366,7 @@ mod tests {
             .await
             .unwrap();
         rules.prefixes = vec!["!!".into()];
-        for (text, outgoing) in [
-            (",reload", true),
-            ("!!reload", false),
-            ("/pm:reload", false),
-        ] {
+        for (text, outgoing) in [(",reload", true), ("!!reload", false), ("/reload", false)] {
             routes
                 .dispatch(&event(text, outgoing), &rules, &recorder)
                 .await

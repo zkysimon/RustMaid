@@ -34,6 +34,14 @@ fn fixture<'py>(py: Python<'py>, bind: &str) -> PyResult<Bound<'py, PyDict>> {
     install(py, &second, &shared, glue.as_any())?;
     assert!(login.is(&item(&second, LOGIN)?));
     assert!(utils.is(&item(&second, UTILS)?));
+    // Mount the same private HTTP adapter as the plugin router, including
+    // the APIRoute that binds and releases the actual ASGI request.
+    let web = new_module(py, "pagermaid.web")?;
+    let api = new_module(py, "pagermaid.web.api")?;
+    api.setattr("_management_request", py.None())?;
+    insert_module(&modules, &web)?;
+    insert_module(&modules, &api)?;
+    super::super::routes::install(&modules, &shared, glue.as_any())?;
     let globals = PyDict::new(py);
     globals.set_item("login", login)?;
     globals.set_item("utils", utils)?;

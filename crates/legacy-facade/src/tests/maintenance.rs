@@ -3,6 +3,7 @@ use super::*;
 const PROBE: &str = r#"
 import asyncio
 import inspect
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import AsyncMock, patch
@@ -25,7 +26,7 @@ assert inspect.iscoroutinefunction(reload.clear_read_context_cron)
 assert reload.read_context is read_context
 bot.maintenance_cron = reload.clear_read_context_cron
 
-@listener.listener(command="maintenance", ignore_edited=True)
+@listener.listener(command=Path(__file__).stem, ignore_edited=True)
 async def probe(message):
     check = TestCase()
     chat = 41
@@ -114,19 +115,19 @@ fn permissions_chat_rules_and_cron_use_the_active_plugin_context() {
         for (name, event, bot) in [
             (
                 "rules_pyro",
-                pyro_message(py, &clients, ",maintenance")?,
+                pyro_message(py, &clients, ",rules_pyro")?,
                 &clients.pyro,
             ),
             (
                 "rules_modify",
-                modify_event(py, &clients, "-maintenance")?,
+                modify_event(py, &clients, ",rules_modify")?,
                 &clients.modify,
             ),
         ] {
             dispatch(
                 &runtime,
                 &clients,
-                &row(&runtime, name, "message", Some("maintenance"))?,
+                &row(&runtime, name, "message", Some(name))?,
                 &event,
             )?;
             assert!(bot.getattr("maintenance_checked")?.is_truthy()?);

@@ -18,13 +18,17 @@ nav a[aria-current="page"] { font-weight: 750; }
 section { overflow-x: auto; }
 .single { min-height: 100vh; padding: 2rem 1rem; display: grid; place-items: center; }
 .card { width: min(100%,29rem); padding: clamp(1.25rem,5vw,2.5rem); background: var(--panel); border: 1px solid var(--line); border-radius: .75rem; }
-button, input { font: inherit; border: 1px solid var(--line); border-radius: .35rem; padding: .48rem .8rem; }
+button, input, textarea { font: inherit; border: 1px solid var(--line); border-radius: .35rem; padding: .48rem .8rem; }
 button { cursor: pointer; background: var(--accent); color: var(--btn-text); }
 button:disabled { opacity: .55; cursor: default; }
-input { background: var(--panel); color: var(--text); max-width: 100%; }
+input, textarea { background: var(--panel); color: var(--text); max-width: 100%; }
 form { margin: 1rem 0; }
 label { display: block; font-weight: 550; margin-bottom: .75rem; }
-label input { display: block; width: min(100%,30rem); margin-top: .25rem; }
+dialog { width: min(32rem,calc(100% - 2rem)); max-height: 85vh; overflow: auto; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: .5rem; }
+dialog h2 { margin: .25rem 0 1rem; }
+dialog dd { min-width: 0; overflow-wrap: anywhere; }
+#setting-fields { border: 0; margin: 0; padding: 0; }
+label input, label textarea { display: block; width: min(100%,30rem); margin-top: .25rem; }
 .card form { padding-top: .5rem; }
 output, img { display: block; margin-top: .65rem; }
 [hidden] { display: none !important; }

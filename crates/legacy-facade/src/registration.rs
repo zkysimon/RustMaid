@@ -766,6 +766,15 @@ impl Owner {
     }
 }
 
+fn command_pattern(prefix: &str, command: &str) -> String {
+    format!(r"^((?-i:{prefix}))(?:{command})(?: |$)([\s\S]*)")
+}
+
+fn command_arguments<'py>(found: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    // The generated tail follows any captures in the plugin's command expression.
+    found.call_method1("group", (found.getattr("lastindex")?,))
+}
+
 fn make_matcher(
     py: Python<'_>,
     owner: &Owner,
@@ -774,8 +783,6 @@ fn make_matcher(
 ) -> PyResult<(Option<Py<PyAny>>, Option<String>)> {
     let re = py.import("re")?;
     if let Some(command) = command {
-        // The host has already selected the effective owner prefix and alias.
-        // Capture the original prefix and argument tail on the SDK's untouched text.
         let disallow = flag(options, "disallow_alias", false)?;
         let effective = if let Some(parent) = options.get_item("__parent_command")? {
             let child: String = options.get_item("command")?.unwrap().extract()?;
@@ -794,11 +801,8 @@ fn make_matcher(
                 .call1((command, disallow))?
                 .extract::<String>()?
         };
-        let pattern = format!(
-            r"^(\S+?)(?:{}:)?(?:{})(?: |$)([\s\S]*)",
-            owner.dialect.name(),
-            effective
-        );
+        // Validate the command expression at registration and cache its sudo matcher.
+        let pattern = command_pattern("/", &effective);
         return Ok((
             Some(
                 re.call_method1("compile", (pattern, re.getattr("IGNORECASE")?))?
@@ -950,49 +954,62 @@ impl Route {
         text: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = event.py();
-        let name = if self.telethon { "modify" } else { "pyro" };
-        let metadata = if event.hasattr("_pagermaid_match")? {
-            Some(
-                event
-                    .getattr("_pagermaid_match")?
-                    .extract::<(String, String)>()?,
-            )
-        } else {
-            None
+        let metadata = event
+            .getattr_opt("_pagermaid_match")?
+            .map(|value| value.extract::<(String, String)>())
+            .transpose()?;
+        // The parent snapshots the prefix with the packet. Direct SDK calls
+        // have no metadata, so use the longest currently configured prefix.
+        let prefix = match &metadata {
+            Some((prefix, _)) => prefix.clone(),
+            None if text.starts_with('/') => "/".into(),
+            None => {
+                let prefix = self
+                    .services
+                    .bind(py)
+                    .call_method1("_command_prefix", (text,))?;
+                let Some(prefix) = prefix.extract::<Option<String>>()? else {
+                    return Ok(py.None().into_bound(py));
+                };
+                prefix
+            }
         };
-        if metadata.is_none() && !text.starts_with('/') {
-            return matcher.call_method1("match", (text,));
-        }
         let re = py.import("re")?;
-        let prefix = metadata.as_ref().map_or("/", |(prefix, _)| prefix.as_str());
-        let lead = if prefix == "/" {
-            format!(r"^(/(?:{name}:)?)")
-        } else {
-            let escaped: String = re.call_method1("escape", (prefix,))?.extract()?;
-            format!(r"^((?-i:{escaped}))(?:{name}:)?")
-        };
+        let escaped: String = re.call_method1("escape", (&prefix,))?.extract()?;
         let check = |command: &str| {
             re.call_method1(
                 "match",
                 (
-                    format!(r"{lead}(?:{command})(?: |$)([\s\S]*)"),
+                    command_pattern(&escaped, command),
                     text,
                     re.getattr("IGNORECASE")?,
                 ),
             )
         };
-        let matched = check(expression)?;
-        // Keep captures in real plugin regexes. Only synthesize a literal
-        // spelling if live router settings renamed the command since import.
-        if matched.is_none() {
-            if let Some((_, spelling)) = &metadata {
-                return check(
-                    &re.call_method1("escape", (spelling,))?
-                        .extract::<String>()?,
-                );
+        let matched = if prefix == "/" {
+            matcher.call_method1("match", (text,))?
+        } else {
+            check(expression)?
+        };
+        let Some((_, spelling)) = metadata else {
+            return Ok(matched);
+        };
+        // A live alias may extend the imported expression ("ping" to "ping all").
+        // Keep its plugin captures only when it consumed the parent's full spelling.
+        if let Some(tail) = text
+            .strip_prefix(&prefix)
+            .and_then(|body| body.strip_prefix(&spelling))
+        {
+            if !matched.is_none()
+                && command_arguments(&matched)?.eq(tail.strip_prefix(' ').unwrap_or(tail))?
+            {
+                return Ok(matched);
             }
         }
-        Ok(matched)
+        check(
+            &re.call_method1("escape", (spelling,))?
+                .extract::<String>()?,
+        )
     }
 
     fn allows(
@@ -1303,10 +1320,14 @@ impl Route {
                     event.setattr("matches", PyList::new(py, [&found])?)?;
                 }
             }
-            arguments = found
-                .call_method1("group", (2,))
-                .ok()
-                .and_then(|v| v.extract::<String>().ok());
+            arguments = if self.command.is_some() {
+                command_arguments(&found)?.extract()?
+            } else {
+                found
+                    .call_method1("group", (2,))
+                    .ok()
+                    .and_then(|v| v.extract::<String>().ok())
+            };
         }
         if let Some(raw) = arguments {
             if skip_parent_arguments && !raw.is_empty() {

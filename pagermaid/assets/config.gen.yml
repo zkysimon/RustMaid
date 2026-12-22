@@ -13,7 +13,6 @@ api_hash: "HASH_HERE"
 
 # Either debug logging is enabled or not
 debug: "False"
-error_report: "True"
 
 # Admin interface related
 web_interface:
@@ -27,9 +26,10 @@ application_language: "zh-cn"
 application_region: "China"
 application_tts: "zh-CN"
 
-# In-Chat logging settings, default settings logs directly into Kat, strongly advised to change
+# Enable log or PGM_LOG to send chat logs only to your own Telegram Saved Messages.
+# External destinations in log_chatid or PGM_LOG_ID are ignored.
 log: "False"
-log_chatid: "503691334"
+log_chatid: "me"
 
 # Disabled Built-in Commands
 disabled_cmd:
@@ -68,14 +68,16 @@ git_ssh: "https://gitlab.com/Xtao-Labs/PagerMaid-Pyro.git"
 # Update Notice
 update_check: "True"
 update_time: "86400"
-update_username: "PagerMaid_Modify_bot"
+# Retained for old configuration readers. Application updates use GitHub Releases.
+update_username: ""
 update_delete: "True"
 
 # ipv6
 ipv6: "False"
 
-# Analytics
-allow_analytic: "True"
+# These legacy settings are ignored. Built-in analytics and error reporting are disabled.
+allow_analytic: "False"
+error_report: "False"
 
 # Speed_test cli path
 speed_test_path: ""

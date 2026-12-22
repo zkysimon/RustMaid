@@ -3,8 +3,6 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-
 use grammers_client::{
     client::PasswordToken,
     sender::{
@@ -25,6 +23,7 @@ use tokio::{
 use crate::{session::open_session, AccountHandle, EventReceiver, Result, TransportError};
 
 mod passkey;
+mod qr;
 
 pub(crate) type Driver = Arc<Mutex<Option<JoinHandle<()>>>>;
 
@@ -92,6 +91,7 @@ enum Challenge {
 /// Login and session setup before the action handle becomes available.
 pub struct Account {
     client: Client,
+    use_ipv6: bool,
     pool: SenderPoolFatHandle,
     updates: Option<mpsc::Receiver<UpdatesLike>>,
     api_hash: String,
@@ -172,6 +172,7 @@ impl AccountSession {
         }
         Ok(Account {
             client: Client::new(handle.clone()),
+            use_ipv6: self.config.use_ipv6,
             pool: handle,
             updates: Some(updates),
             api_hash: self.config.api_hash.clone(),
@@ -352,74 +353,6 @@ impl Account {
         let hint = token.hint().map(str::to_owned);
         self.challenge = Challenge::Password(Some(token));
         Ok(LoginState::PasswordRequired { hint })
-    }
-
-    /// Ask Telegram for a QR token or finish a token authorized on another device.
-    pub async fn qr_login(&mut self) -> Result<LoginState> {
-        let seen = self.updates.as_ref().map_or(0, |updates| updates.len());
-        if let Challenge::Qr {
-            url,
-            expires,
-            seen: previous,
-        } = &self.challenge
-        {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            if *previous == seen && i64::from(*expires) > now as i64 {
-                return Ok(LoginState::Qr {
-                    url: url.clone(),
-                    expires: *expires,
-                });
-            }
-        }
-        let result = self
-            .client
-            .invoke(&tl::functions::auth::ExportLoginToken {
-                api_id: self.pool.api_id,
-                api_hash: self.api_hash.clone(),
-                except_ids: Vec::new(),
-            })
-            .await;
-        use tl::enums::auth::LoginToken;
-        let result = match result {
-            Ok(LoginToken::MigrateTo(migration)) => {
-                let old_dc = self.pool.session.home_dc_id()?;
-                self.pool.session.set_home_dc_id(migration.dc_id).await?;
-                self.pool.disconnect_from_dc(old_dc);
-                self.client
-                    .invoke(&tl::functions::auth::ImportLoginToken {
-                        token: migration.token,
-                    })
-                    .await
-            }
-            result => result,
-        };
-        match result {
-            Ok(LoginToken::Token(token)) => {
-                let url = format!("tg://login?token={}", URL_SAFE_NO_PAD.encode(token.token));
-                self.challenge = Challenge::Qr {
-                    url: url.clone(),
-                    expires: token.expires,
-                    seen,
-                };
-                Ok(LoginState::Qr {
-                    url,
-                    expires: token.expires,
-                })
-            }
-            Ok(LoginToken::Success(success)) => self.complete_login(success.authorization).await,
-            Ok(LoginToken::MigrateTo(_)) => Err(TransportError::Invalid(
-                "Telegram requested another QR datacenter migration",
-            )),
-            Err(error) if error.is("SESSION_PASSWORD_NEEDED") => self.password_required().await,
-            Err(error) if error.is("AUTH_TOKEN_EXPIRED") || error.is("AUTH_TOKEN_INVALID") => {
-                self.challenge = Challenge::None;
-                Ok(LoginState::Expired)
-            }
-            Err(error) => Err(error.into()),
-        }
     }
 
     async fn password_token(&self) -> Result<PasswordToken> {

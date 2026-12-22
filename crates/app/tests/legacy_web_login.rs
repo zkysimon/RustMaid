@@ -90,7 +90,7 @@ async def init_from_modify(entered):
     entered.set()
     return await web_login.init()
 
-@listener(command="web_login_probe")
+@listener(command="verify_cached_login")
 async def probe(message):
     async def cached():
         assert isinstance(plugin_bot, TelegramClient) and plugin_bot is not module.bot
@@ -223,7 +223,7 @@ async def exercise():
     assert web_login.need_password is False and web_login.password_hint == ""
     hooks("load", "startup")
 
-@listener(command="web_login_probe")
+@listener(command="exercise_login")
 async def probe(message):
     await verify(exercise)
 "#;
@@ -324,7 +324,7 @@ async fn legacy_web_login_retries_and_serializes_real_plugin_startup() -> Result
     }
     let events = root.join("events.ndjson");
     let replies = root.join("responses.ndjson");
-    let commands = [",pyro:web_login_probe", "-modify:web_login_probe"];
+    let commands = [",exercise_login", ",verify_cached_login"];
     let updates: Vec<_> = commands
         .iter()
         .enumerate()
@@ -427,7 +427,7 @@ Path(dialect + ".model-id").write_text(str(id(UserModel)), encoding="ascii")
     }
     let output = timeout(
         Duration::from_secs(60),
-        legacy_app(root).arg("plugins").output(),
+        legacy_app(root).args(["apt", "status", "--json"]).output(),
     )
     .await
     .context("UserModel plugin discovery timed out")??;
@@ -453,6 +453,8 @@ from httpx2 import ASGITransport, AsyncClient
 from pagermaid.listener import listener
 from pagermaid.version import pgm_telethon
 from starlette.responses import HTMLResponse
+
+probe_name = "login_html_modify_probe" if pgm_telethon else "login_html_pyro_probe"
 
 async def check_page(module, getter, read_template):
     name = f"get_{PAGE}"
@@ -518,8 +520,8 @@ async fn replay_login_pages(
         let replies = root.join("empty.ndjson");
         fs::write(
             &events,
-            r#"{"id":1,"chat_id":101,"sender_id":101,"outgoing":true,"text":",pyro:login_html_probe"}
-{"id":2,"chat_id":101,"sender_id":101,"outgoing":true,"text":"-modify:login_html_probe"}"#,
+            r#"{"id":1,"chat_id":101,"sender_id":101,"outgoing":true,"text":",login_html_pyro_probe"}
+{"id":2,"chat_id":101,"sender_id":101,"outgoing":true,"text":",login_html_modify_probe"}"#,
         )?;
         fs::write(&replies, b"")?;
         let output = timeout(
@@ -560,7 +562,7 @@ from pagermaid.web.api import web_login as module
 from pagermaid.web.api.web_login import get_web_login
 from pagermaid.web.html import get_web_login_html
 
-@listener(command="login_html_probe")
+@listener(command=probe_name)
 async def probe(message):
     await check_page(module, get_web_login, get_web_login_html)
 "#;
@@ -586,7 +588,7 @@ from pagermaid.web.api import web_login_passkey as module
 from pagermaid.web.api.web_login import get_web_login
 from pagermaid.web.html import get_web_login_passkey_html
 
-@listener(command="login_html_probe")
+@listener(command=probe_name)
 async def probe(message):
     assert await get_web_login_passkey() != await get_web_login()
     if pgm_telethon:

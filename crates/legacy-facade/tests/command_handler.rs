@@ -78,8 +78,9 @@ async def run_probe():
         else:
             unexpected.close()
             raise AssertionError("the raw callback deferred SDK argument binding")
+    text = "," + plugin
     event = SimpleNamespace(id=77, chat_id=501, chat=SimpleNamespace(id=501),
-                            out=True, outgoing=True, raw_text="-" + plugin, text="," + plugin)
+                            out=True, outgoing=True, raw_text=text, text=text)
     invoked = []
     async def override(*args):
         invoked.append(args)

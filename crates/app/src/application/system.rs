@@ -8,6 +8,7 @@ use anyhow::{ensure, Context, Result};
 use async_trait::async_trait;
 use pagermaid_model::{Action, Event};
 use pagermaid_services::{
+    diagnostics,
     restart::{Receipt, Target},
     Services,
 };
@@ -17,23 +18,78 @@ use tokio::sync::{Mutex, Notify, OnceCell};
 use super::Runtime;
 use crate::{contract::MANAGEMENT, transport::Transport};
 
-pub(super) fn handles(handler: &str) -> bool {
-    matches!(handler, "restart" | "send_log")
+fn is_diagnostic(handler: &str) -> bool {
+    matches!(handler, "sh" | "eval")
 }
 
-pub(super) async fn registrations(db: Services) -> Result<[Value; 2]> {
+pub(super) fn handles(handler: &str) -> bool {
+    matches!(handler, "restart" | "send_log") || is_diagnostic(handler)
+}
+
+pub(super) fn validate_worker_request(method: &str, action: &Action) -> Result<()> {
+    ensure!(
+        action.extra["params"] == json!({"arguments":""}),
+        "system commands do not accept worker parameters"
+    );
+    if is_diagnostic(method) {
+        ensure!(
+            action.chat_id == 0
+                && action.message_id.is_none()
+                && action.text.is_empty()
+                && action
+                    .extra
+                    .as_object()
+                    .is_some_and(|fields| fields.len() == 3),
+            "diagnostics only accept the active packet and command name"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn registrations(db: Services) -> Result<[Value; 4]> {
     let language = tokio::task::spawn_blocking(move || db.language()).await??;
-    Ok([("restart", "Restart RustMaid"), ("send_log", "Send the log file to the specified user.")].map(|(name, fallback)| json!({
-        "plugin": MANAGEMENT, "handler": name, "dialect":"pm", "command":name,
-        "kind":"messages", "sudo":false, "need_admin":true, "builtin":true,
-        "permission":format!("system.{name}"), "description":language.text(&format!("{name}_des"), fallback)
-    })))
+    Ok([
+        ("restart", "Restart RustMaid", None),
+        ("send_log", "Send filtered runtime logs to your Saved Messages.", None),
+        ("sh", "Show the version or echo literal text in Saved Messages.", Some("version | echo <text>")),
+        ("eval", "Calculate a bounded literal or arithmetic expression in Saved Messages.", Some("<expression>")),
+    ].map(|(name, fallback, usage)| {
+        let mut row = json!({
+            "plugin": MANAGEMENT, "handler": name, "dialect":"pm", "command":name,
+            "kind": if is_diagnostic(name) { "message" } else { "messages" },
+            "sudo":false, "need_admin":true, "builtin":true,
+            "permission":format!("system.{name}"), "description":language.text(&format!("{name}_des"), fallback)
+        });
+        if let Some(usage) = usage {
+            row["parameters"] = language.text(&format!("{name}_parameters"), usage).into();
+        }
+        row
+    }))
 }
 
 #[derive(Default)]
 pub(super) struct PacketState {
     accepted: OnceCell<()>,
+    diagnostic_edit: Mutex<Option<std::result::Result<(), &'static str>>>,
     restart: OnceLock<Arc<Notify>>,
+}
+
+impl PacketState {
+    async fn edit_diagnostic(&self, owner: &Owner<'_>, edit: Action) -> Result<()> {
+        let mut outcome = self.diagnostic_edit.lock().await;
+        if let Some(result) = *outcome {
+            return result.map_err(anyhow::Error::msg);
+        }
+        // A cancelled future or a lost acknowledgement may already have edited Telegram.
+        // Remember that attempt before awaiting it so the same packet cannot issue it twice.
+        *outcome = Some(Err("diagnostic edit was interrupted"));
+        let result = owner
+            .edit(edit)
+            .await
+            .map_err(|_| "diagnostic edit was not confirmed");
+        *outcome = Some(result);
+        result.map_err(anyhow::Error::msg)
+    }
 }
 
 impl Drop for PacketState {
@@ -77,7 +133,7 @@ impl Owner<'_> {
     }
 }
 
-fn owner(event: &Event) -> Result<i64> {
+pub(super) fn owner(event: &Event) -> Result<i64> {
     let account = event.raw.as_ref().and_then(|r| r["self_id"].as_i64());
     ensure!(
         pagermaid_services::accepts_builtin_event(event)
@@ -99,6 +155,7 @@ impl Runtime {
         method: &str,
         worker: Option<&Arc<Mutex<()>>>,
     ) -> Result<()> {
+        ensure!(handles(method), "unknown system command");
         let ((event, generation), state) = self.deliveries.system(packet_id)?;
         ensure!(
             worker.is_none_or(|w| Arc::ptr_eq(w, &generation.worker_updates)),
@@ -108,15 +165,40 @@ impl Runtime {
             id: owner(&event)?,
             transport: self.transport.as_ref(),
         };
+        let diagnostic = is_diagnostic(method);
+        if diagnostic {
+            ensure!(
+                pagermaid_user_commands::original_saved_text(&event, owner.id),
+                "diagnostics require the owner's original message in Saved Messages"
+            );
+        }
         let rules = self.builtins.rules(&event, &generation.commands).await?;
+        let matched = if rules.ignored {
+            None
+        } else {
+            generation.routes.plan(&event, &rules)?.find(|call| {
+                call.registration.plugin == MANAGEMENT
+                    && call.registration.handler == method
+                    && (diagnostic || call.arguments.trim().is_empty())
+            })
+        };
+        if diagnostic {
+            let command = matched.context("diagnostics require their own enabled owner command")?;
+            let output = if method == "sh" {
+                diagnostics::shell(&command.arguments)?
+            } else {
+                diagnostics::calculate(&command.arguments)?
+            };
+            // Telegram cannot edit to empty text. Show an empty literal explicitly.
+            let text = if output.trim().is_empty() {
+                "''".to_owned()
+            } else {
+                output
+            };
+            return state.edit_diagnostic(&owner, event.response(text)).await;
+        }
         ensure!(
-            !rules.ignored
-                && generation
-                    .routes
-                    .plan(&event, &rules)?
-                    .any(|call| call.registration.plugin == MANAGEMENT
-                        && call.registration.handler == method
-                        && call.arguments.trim().is_empty()),
+            matched.is_some(),
             "this system action requires its own owner command with no arguments"
         );
         state
@@ -155,25 +237,7 @@ impl Runtime {
                     }
                     return Ok(());
                 }
-                let setting = tokio::task::spawn_blocking(move || {
-                    pagermaid_user_commands::local_operation(
-                        &db,
-                        &Action {
-                            op: "account.log_settings".into(),
-                            chat_id: 0,
-                            message_id: None,
-                            text: String::new(),
-                            extra: Value::Null,
-                        },
-                    )
-                })
-                .await??;
-                let chat = pagermaid_user_commands::LogChat::from_command(
-                    &event,
-                    &owner,
-                    setting.as_str(),
-                )
-                .await?;
+                let chat = pagermaid_user_commands::LogChat::from_command(&event, &owner)?;
                 let entries = pagermaid_web::instance_log_tail(self.root(), 0).await?;
                 chat.send(&entries, &language).await
             })

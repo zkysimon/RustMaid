@@ -1,6 +1,6 @@
 //! cargo test -p rustmaid --test soak -- --ignored --nocapture
-//! Build the packaged ping example first, or point PAGERMAID_TEST_PING at its
-//! package directory or component file. Both replays use local, ordered RPC scripts.
+//! Uses the checked-in ping component and example manifest. Override PAGERMAID_TEST_PING
+//! with a package directory or component file. Both replays use local, ordered RPC scripts.
 //! For an OS-enforced offline run on Linux x86_64, set
 //! CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="unshare --user --map-root-user --net".
 //!
@@ -26,6 +26,8 @@ use tokio::{
 
 const CYCLES: usize = 12;
 const PROBE_INTERVAL: usize = 25;
+const DISABLED_REPLY: &str = "plugin ping disabled";
+const ENABLED_REPLY: &str = "plugin ping enabled";
 const LIMIT: Duration = Duration::from_secs(300);
 fn prefix_reply(hint: &str) -> String {
     let catalog: serde_yaml_ng::Value =
@@ -106,7 +108,7 @@ impl Batch {
     }
 
     fn ping(&mut self, last: &mut i64, label: &str, enabled: bool, edited: bool) {
-        let text = format!("!!pm:ping {label}-{}", *last + 1);
+        let text = format!("!!ping {label}-{}", *last + 1);
         let reply = if enabled {
             ("reply", "pong")
         } else {
@@ -123,10 +125,10 @@ impl Batch {
             } else {
                 let (text, owner) = match i % 5 {
                     0 => ("ordinary message", false),
-                    1 => ("!!pm:ping incoming owner prefix", false),
-                    2 => (",pm:ping removed prefix", true),
-                    3 => ("/pm:ping unlisted sender", false),
-                    _ => ("!!pm:unregistered", true),
+                    1 => ("!!ping incoming owner prefix", false),
+                    2 => (",ping removed prefix", true),
+                    3 => ("/ping unlisted sender", false),
+                    _ => ("!!unregistered", true),
                 };
                 self.event(last, text, owner, edited, None);
             }
@@ -136,14 +138,14 @@ impl Batch {
 
 fn first_boot(last: &mut i64, original_handlers: usize) -> Vec<Batch> {
     let mut startup = Batch::default();
+    startup.event(last, ",ping", true, false, Some(("reply", "pong")));
     startup.event(
         last,
-        ",pm:prefix set !!",
+        ",prefix set !!",
         true,
         false,
         Some(("edit", &prefix_reply("prefix_next"))),
     );
-    startup.ping(last, "startup", true, false);
     let mut batches = vec![startup];
     for cycle in 0..CYCLES {
         let mut active = Batch::default();
@@ -158,14 +160,14 @@ fn first_boot(last: &mut i64, original_handlers: usize) -> Vec<Batch> {
             "Reloaded {} handlers.",
             original_handlers + usize::from(watch)
         );
-        reload.event(last, "!!reload", true, false, Some(("edit", &ack)));
+        reload.event(last, "!!apt reload", true, false, Some(("edit", &ack)));
         reload.ping(last, "after-reload", true, true);
         reload.event(
             last,
-            "!!apt disable pm:ping",
+            "!!apt disable ping",
             true,
             false,
-            Some(("edit", "pm:ping: disable")),
+            Some(("edit", DISABLED_REPLY)),
         );
 
         let mut disabled = Batch {
@@ -175,10 +177,10 @@ fn first_boot(last: &mut i64, original_handlers: usize) -> Vec<Batch> {
         disabled.traffic(last, 500, false);
         disabled.event(
             last,
-            "!!apt enable pm:ping",
+            "!!apt enable ping",
             true,
             false,
-            Some(("edit", "pm:ping: enable")),
+            Some(("edit", ENABLED_REPLY)),
         );
         let mut restored = Batch::default();
         restored.ping(last, "after-enable", true, false);
@@ -257,8 +259,8 @@ async fn replay(
                     match actual["text"].as_str() {
                         Some("pong") => counts.native += 1,
                         Some("Pong!") => counts.builtin += 1,
-                        Some("pm:ping: disable") => counts.disables += 1,
-                        Some("pm:ping: enable") => counts.enables += 1,
+                        Some(DISABLED_REPLY) => counts.disables += 1,
+                        Some(ENABLED_REPLY) => counts.enables += 1,
                         Some(text) if text.starts_with("Reloaded ") => counts.reloads += 1,
                         _ => {}
                     }
@@ -323,7 +325,7 @@ async fn thirty_thousand_updates_across_native_plugin_generations() -> Result<()
     let package = env::var_os("PAGERMAID_TEST_PING")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/PagerMaid-Rust/examples/ping")
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasm/tests/fixtures/ping.wasm")
         });
     let package = if package.is_file() {
         let source = scratch.path().join("source");
@@ -345,13 +347,10 @@ async fn thirty_thousand_updates_across_native_plugin_generations() -> Result<()
         "build or select the prebuilt ping package: {}",
         package.display()
     );
-    output(
-        app(&root).args(["plugin", "install"]).arg(package),
-        deadline,
-    )
-    .await?;
-    let catalog: Value =
-        serde_json::from_slice(&output(app(&root).arg("plugins"), deadline).await?)?;
+    output(app(&root).args(["apt", "install"]).arg(package), deadline).await?;
+    let catalog: Value = serde_json::from_slice(
+        &output(app(&root).args(["apt", "status", "--json"]), deadline).await?,
+    )?;
     let rows = catalog["registrations"]
         .as_array()
         .context("missing registration list")?;
@@ -395,8 +394,8 @@ async fn thirty_thousand_updates_across_native_plugin_generations() -> Result<()
     )
     .await?;
     let mut reopened = Batch::default();
-    reopened.event(&mut last, ",pm:ping stale after restart", true, false, None);
-    reopened.event(&mut last, "-pm:ping stale after restart", true, false, None);
+    reopened.event(&mut last, ",ping stale after restart", true, false, None);
+    reopened.event(&mut last, "-ping stale after restart", true, false, None);
     reopened.event(
         &mut last,
         "!!prefix",

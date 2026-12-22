@@ -11,7 +11,7 @@ Launch `pagermaid-legacy-host --root <instance-path>` with pipes for stdin and s
 | Direction | Frame |
 | --- | --- |
 | Worker → parent on successful discovery | `{"type":"ready","registrations":[{"plugin":"example","handler":"0","dialect":"pyro","command":"ping","kind":"message","sudo":false}]}` |
-| Parent → worker | `{"type":"dispatch","id":12,"plugin":"example","handler":"0","event":{"id":7,"chat_id":-123,"sender_id":42,"text":".ping","outgoing":true,"kind":"message"}}` |
+| Parent → worker | `{"type":"dispatch","id":12,"plugin":"example","handler":"0","event":{"id":7,"chat_id":-123,"sender_id":42,"text":",ping","outgoing":true,"kind":"message"}}` |
 | Parent → worker event-loop probe | `{"type":"ping","id":13}` returns `{"type":"result","id":13,"actions":[],"stop":false}` from the asyncio loop |
 | Parent → worker before routing each update | `{"type":"observe","id":11,"event":{"id":7,"chat_id":-123,"text":"answer","kind":"message"}}` |
 | Worker → parent after dispatch or observation | `{"type":"result","id":12,"actions":[],"stop":false}` or `{"type":"error","id":12,"error":"..."}` |
@@ -22,7 +22,7 @@ Launch `pagermaid-legacy-host --root <instance-path>` with pipes for stdin and s
 
 Workers advertising `"reload_hooks":true` in their ready frame accept `{"type":"lifecycle","id":14,"phase":"reload_pre"}` on the old worker and `"phase":"reloaded"` on the staged replacement. Each replies with a correlated empty result after its hooks complete. The parent sets `PAGERMAID_LEGACY_STAGED_RELOAD=1` only when launching a replacement. That worker waits for activation before serving updates.
 
-For command dispatch, optional top-level `matched_prefix` and `matched_command` strings carry the router's matched spellings, including aliases. Supply both together. The facade uses them for the SDK match object and plugin arguments.
+For command dispatch, optional top-level `matched_prefix` and `matched_command` strings carry the router's matched spellings, including aliases. Supply both together. The facade uses them for the SDK match object and plugin arguments. For calls without match metadata, it recognizes the longest configured owner prefix or the sudo prefix `/`.
 
 The parent observes each update so conversations can receive replies even when there is no matching handler. On SDK filter misses and explicit continuation, results also carry `"propagation":"skipped"` or `"propagation":"continue"`. A normal callback returns `stop:false` and a stop-propagation exception returns `stop:true`. A dispatch for an unknown registration returns a correlated error. Each frame can occupy at most 16 MiB including its terminating LF.
 
@@ -57,3 +57,5 @@ The integration test uses both actual import paths and SDK callbacks. Run it wit
 The Rust modules own IPC, correlation, native event construction, TL codecs and peer caching. [compat/python/sdk.py](../../compat/python/sdk.py) contains the coroutine adapters for the pinned SDKs and the managed asyncio loop.
 
 Run the SDK integration test in an environment containing the optional dependencies with `cargo test -p pagermaid-legacy-host --test worker -- --ignored`. It exercises interleaved RPCs, structured errors, native raw update decoding, an incoming conversation reply, plugin stdout and stdin isolation, and cancellation on EOF.
+
+A plugin can read the value set by `apt setting NAME KEY VALUE` with `from pagermaid.services import get_plugin_setting`. Calling `get_plugin_setting("KEY")` reads its own current value and returns `None` when unset. The loader supplies the package name.

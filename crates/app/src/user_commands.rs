@@ -26,11 +26,16 @@ pub async fn configured_registrations(services: &Services) -> Result<Vec<Value>>
 pub struct CommandTransport<'a> {
     telegram: &'a dyn Transport,
     services: &'a Services,
+    owner: Option<i64>,
 }
 
 impl<'a> CommandTransport<'a> {
-    pub fn new(telegram: &'a dyn Transport, services: &'a Services) -> Self {
-        Self { telegram, services }
+    pub fn new(telegram: &'a dyn Transport, services: &'a Services, owner: Option<i64>) -> Self {
+        Self {
+            telegram,
+            services,
+            owner,
+        }
     }
 }
 
@@ -44,7 +49,10 @@ impl Transport for CommandTransport<'_> {
             })
             .await?;
         }
-        self.telegram.invoke(action).await
+        match self.owner {
+            Some(owner) => self.telegram.invoke_as_owner(owner, action).await,
+            None => self.telegram.invoke(action).await,
+        }
     }
 }
 
@@ -125,7 +133,7 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let services = Services::open(temp.path().join("data")).unwrap();
-        let managed = CommandTransport::new(&NoRpc, &services);
+        let managed = CommandTransport::new(&NoRpc, &services, None);
         let ev: Event = serde_json::from_value(json!({"id":10, "chat_id":-7,"sender_id":42,
             "outgoing":true, "topic_id":3,"raw":{"self_id":42}}))
         .unwrap();
@@ -175,7 +183,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let services = Services::open(root.path().join("data")).unwrap();
         let rpc = Nearest(AtomicUsize::new(0));
-        let managed = CommandTransport::new(&rpc, &services);
+        let managed = CommandTransport::new(&rpc, &services, None);
         let mut row = registrations()
             .into_iter()
             .find(|r| r["command"] == "connection")
@@ -183,7 +191,7 @@ mod tests {
         assert_eq!(row["permission"], "modules.connection");
         row["matched_prefix"] = "/".into();
         let mut ev: Event = serde_json::from_value(json!({"id":44,"chat_id":-7,"sender_id":77,
-            "text":"/pm:connection","kind":"edited","topic_id":9,"raw":{"self_id":42}}))
+            "text":"/connection","kind":"edited","topic_id":9,"raw":{"self_id":42}}))
         .unwrap();
         assert!(!invoke(&row, &ev, "", &managed).await.unwrap().handled);
         services.set_sudo_member(77, true).unwrap();
@@ -233,7 +241,7 @@ mod tests {
         services
             .legacy_put_raw("ghosted.chat_id.-7", &[0x80, 4, 0x88, 0x2e])
             .unwrap();
-        let managed = CommandTransport::new(&NoRpc, &services);
+        let managed = CommandTransport::new(&NoRpc, &services, None);
         let row = registrations()
             .into_iter()
             .find(|r| r["command"] == "ghost")

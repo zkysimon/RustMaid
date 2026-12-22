@@ -227,6 +227,7 @@ struct Console {
     version: u32,
     glue: Py<PyAny>,
     context: Py<PyAny>,
+    routed: Py<PyAny>,
     public_at_install: bool,
     signer: Mutex<Option<(String, Arc<Signer>)>>,
 }
@@ -426,25 +427,42 @@ impl Console {
         grant.get().signer.issue(exp)
     }
 
-    #[pyo3(signature = (user, *, request=None))]
-    fn login<'py>(
+    fn login<'py>(&self, user: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let py = user.py();
+        let (grant, _) = self.active_grant(py)?;
+        let request = grant.get().request.bind(py).call0()?;
+        if request.is_none() {
+            return Err(http_error(py, 403, "Console request no longer available"));
+        }
+        self.login_response(user, &request)
+    }
+
+    fn _http_login<'py>(
         &self,
-        py: Python<'py>,
         user: &Bound<'py, PyAny>,
-        request: Option<&Bound<'py, PyAny>>,
+        request: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let request = match request {
-            Some(request) => request.clone(),
-            None => {
-                let (grant, _) = self.active_grant(py)?;
-                let request = grant.get().request.bind(py).call0()?;
-                if request.is_none() {
-                    return Err(http_error(py, 403, "Console request no longer available"));
-                }
-                request
-            }
-        };
-        let checked = self.check_request(&request, false)?;
+        let actual = super::routes::current_request(self.routed.bind(user.py()), "login")
+            .map_err(|_| http_error(user.py(), 403, "Original console request required"))?;
+        if !actual.is(request) {
+            return Err(http_error(
+                user.py(),
+                403,
+                "Original console request required",
+            ));
+        }
+        self.login_response(user, request)
+    }
+}
+
+impl Console {
+    fn login_response<'py>(
+        &self,
+        user: &Bound<'py, PyAny>,
+        request: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = user.py();
+        let checked = self.check_request(request, false)?;
         let password: Option<String> = user.getattr("password")?.extract()?;
         let body = PyDict::new(py);
         if !checked.password.is_empty()
@@ -521,11 +539,31 @@ fn typed<'py>(
 fn login_handler<'py>(module: &Bound<'py, PyModule>) -> PyResult<Bound<'py, PyAny>> {
     let console = module.getattr("_console")?.downcast_into::<Console>()?;
     let py = module.py();
+    // As in the historical module, resolving the Web function needs FastAPI.
+    py.import("fastapi")?;
     let handler = console
         .get()
         .glue
         .bind(py)
         .call_method1("coroutine", (console.getattr("login")?,))?;
+    typed(
+        &handler,
+        LOGIN,
+        "login",
+        &[("user", module.getattr("UserModel")?, None)],
+    )
+}
+
+// Only the HTTP route uses Request injection. Its adapter and the public
+// plugin function feed the same policy, password check and session issuer.
+pub(super) fn http_login<'py>(module: &Bound<'py, PyModule>) -> PyResult<Bound<'py, PyAny>> {
+    let console = module.getattr("_console")?.downcast_into::<Console>()?;
+    let py = module.py();
+    let handler = console
+        .get()
+        .glue
+        .bind(py)
+        .call_method1("coroutine", (console.getattr("_http_login")?,))?;
     typed(
         &handler,
         LOGIN,
@@ -578,6 +616,7 @@ pub(super) fn install<'py>(
                 .import("contextvars")?
                 .call_method1("ContextVar", ("pagermaid_console_session",))?
                 .unbind(),
+            routed: super::routes::request_context(shared)?.unbind(),
             public_at_install,
             signer: Mutex::new(None),
         },

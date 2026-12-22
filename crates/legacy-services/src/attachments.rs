@@ -104,84 +104,6 @@ fn archived_pyro<'py>(
     pyro(module, file_path, chat_id, reply_id, None, caption, thumb)
 }
 
-#[pyfunction]
-fn ignore_failure(_exc: &Bound<'_, PyAny>) {}
-
-#[pyfunction]
-fn perform<'py>(
-    call: &Bound<'py, PyAny>,
-    _previous: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyAny>> {
-    call.call0()
-}
-
-#[pyfunction(pass_module)]
-fn send_report<'py>(
-    module: &Bound<'py, PyModule>,
-    send: &Bound<'py, PyAny>,
-    conversation: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let py = module.py();
-    let partial = py.import("functools")?.getattr("partial")?;
-    let glue = module.getattr("_async")?;
-    let ping = conversation.call_method1("send_message", ("/ping",))?;
-    let read = partial.call1((
-        module.getattr("bot")?.getattr("send_read_acknowledge")?,
-        conversation.getattr("chat_id")?,
-    ))?;
-    let next = wrap_pyfunction!(perform, py)?;
-    let ack = glue.call_method1("then", (ping, partial.call1((&next, read))?))?;
-    glue.call_method1("then", (ack, partial.call1((next, send))?))
-}
-
-#[pyfunction(pass_module,signature=(plaintext,file_name,reply_id=None,caption=None))]
-fn attach_report<'py>(
-    module: &Bound<'py, PyModule>,
-    plaintext: &str,
-    file_name: PathBuf,
-    reply_id: Option<&Bound<'py, PyAny>>,
-    caption: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let py = module.py();
-    let glue = module.getattr("_async")?;
-    let partial = py.import("functools")?.getattr("partial")?;
-    let options = PyDict::new(py);
-    options.set_item("failure", wrap_pyfunction!(ignore_failure, py)?)?;
-    let pending = if module.getattr("pgm_telethon")?.is_truthy()? {
-        let stack = py.import("contextlib")?.call_method0("AsyncExitStack")?;
-        let manager = module
-            .getattr("bot")?
-            .call_method1("conversation", ("PagerMaid_Modify_bot",))?;
-        let enter = stack.call_method1("enter_async_context", (manager,))?;
-        let send = partial.call1((
-            module.getattr("attach_log")?,
-            plaintext,
-            1263764543i64,
-            file_name,
-            reply_id,
-            caption,
-        ))?;
-        options.set_item(
-            "success",
-            partial.call1((wrap_pyfunction!(send_report, module)?, send))?,
-        )?;
-        options.set_item("cleanup", stack.getattr("aclose")?)?;
-        enter
-    } else {
-        module.call_method1(
-            "attach_log",
-            (
-                plaintext,
-                "PagerMaid_Modify_bot",
-                file_name,
-                reply_id,
-                caption,
-            ),
-        )?
-    };
-    glue.call_method("then", (pending,), Some(&options))
-}
-
 pub(crate) fn install(
     module: &Bound<'_, PyModule>,
     utils: &Bound<'_, PyModule>,
@@ -200,7 +122,5 @@ pub(crate) fn install(
             .getattr("_async")?
             .call_method1("coroutine", (archived,))?,
     )?;
-    asynchronous(module, "upload_attachment")?;
-    module.add_function(wrap_pyfunction!(attach_report, module)?)?;
-    asynchronous(module, "attach_report")
+    asynchronous(module, "upload_attachment")
 }

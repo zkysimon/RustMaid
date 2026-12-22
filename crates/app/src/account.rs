@@ -425,6 +425,30 @@ impl Account {
         Ok(self.phase().status())
     }
 
+    async fn migrate_to_dc(&self, dc: i32) -> Result<Value> {
+        let mut flow = self.flow.write().await;
+        ensure!(
+            matches!(
+                self.phase(),
+                Phase::Initial
+                    | Phase::Unauthorized
+                    | Phase::Qr { .. }
+                    | Phase::Paused(None)
+                    | Phase::LoggedOut
+            ),
+            "Direct DC migration requires an unauthorized QR login session"
+        );
+        self.probe(&mut flow).await?;
+        ensure!(
+            matches!(self.phase(), Phase::Unauthorized | Phase::Qr { .. }),
+            "Direct DC migration requires an unauthorized QR login session"
+        );
+        let address = flow.session.migrate_to_dc(dc).await?;
+        // A cached token belongs to its issuing DC. Re-export on the next poll.
+        self.publish(Phase::Unauthorized);
+        Ok(json!({"dc_id":dc, "server_address":address.ip().to_string(), "port":address.port()}))
+    }
+
     pub async fn track_connection(&self, health: &Health) {
         let mut changes = self.phase.subscribe();
         loop {
@@ -462,7 +486,19 @@ impl Account {
                 }
                 Phase::Qr { ref url, .. } => {
                     if !self.web_login && shown_qr.as_ref() != Some(url) {
-                        eprintln!("Open this Telegram login link on your authorized device: {url}");
+                        use std::io::{IsTerminal, Write};
+                        let mut terminal = OpenOptions::new()
+                            .write(true)
+                            .open(if cfg!(windows) { "CONOUT$" } else { "/dev/tty" })
+                            .context("QR sign-in requires an interactive terminal or Web login")?;
+                        ensure!(
+                            terminal.is_terminal(),
+                            "QR sign-in requires an interactive terminal or Web login"
+                        );
+                        writeln!(
+                            terminal,
+                            "Open this Telegram login link on your authorized device: {url}"
+                        )?;
                         shown_qr = Some(url.clone());
                     }
                     tokio::select! {
@@ -472,6 +508,11 @@ impl Account {
                 }
                 _ if self.web_login => changes.changed().await?,
                 Phase::Initial | Phase::Unauthorized if self.qr_login => {
+                    use std::io::IsTerminal;
+                    ensure!(
+                        std::io::stdin().is_terminal(),
+                        "QR sign-in requires an interactive terminal or Web login"
+                    );
                     self.login("qr", Value::Null).await?;
                 }
                 Phase::Initial | Phase::Unauthorized => {
@@ -506,7 +547,10 @@ impl Account {
                 }
                 Phase::Password { hint } => {
                     if let Some(hint) = hint {
-                        eprintln!("Telegram password hint: {hint}");
+                        use std::io::IsTerminal;
+                        if std::io::stderr().is_terminal() {
+                            eprintln!("Telegram password hint: {hint}");
+                        }
                     }
                     let password =
                         prompt_login_input("Telegram two-factor password: ", true).await?;
@@ -566,6 +610,15 @@ impl Transport for Account {
     }
 
     async fn invoke(&self, action: Action) -> Result<Value> {
+        if action.op == "account.migrate_to_dc" {
+            let dc = action.extra["dc_id"]
+                .as_i64()
+                .and_then(|id| i32::try_from(id).ok())
+                .filter(|id| *id > 0)
+                .context("Invalid Telegram login data center")?;
+            let account = self.clone();
+            return tokio::spawn(async move { account.migrate_to_dc(dc).await }).await?;
+        }
         if matches!(
             action.op.as_str(),
             "account.status"
@@ -599,6 +652,10 @@ fn required<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
 
 #[async_trait]
 impl Login for Account {
+    fn active_owner(&self) -> Result<i64> {
+        Account::active_owner(self)
+    }
+
     async fn login(&self, operation: &str, params: Value) -> Result<Value> {
         let mut flow = self.flow.clone().write_owned().await;
         // Once accepted, finish the transition even if its HTTP caller disconnects
@@ -623,7 +680,7 @@ impl Account {
         let status = matches!(operation, "status" | "state");
         if phase == Phase::Initial
             || (!status && matches!(phase, Phase::Paused(_) | Phase::LoggedOut))
-            || (operation == "passkey_options" && phase == Phase::Unauthorized)
+            || (matches!(operation, "passkey_options" | "qr") && phase == Phase::Unauthorized)
         {
             self.probe(flow).await?;
             phase = self.phase();

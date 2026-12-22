@@ -797,6 +797,10 @@ impl Loader {
             shared,
         )?;
         let views = services::modules(py, base.bind(py), shared, dialect)?;
+        let services_view = views
+            .get_item("pagermaid.services")?
+            .expect("services module installed");
+        pagermaid_legacy_services::bind_plugin_settings(&services_view, shared, &id)?;
         let state = views.get_item("pagermaid.static")?.unwrap();
         if let Some(predicate) = &self.predicate {
             views.set_item("_status_predicate", predicate)?;

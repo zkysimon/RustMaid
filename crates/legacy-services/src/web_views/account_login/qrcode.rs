@@ -1,4 +1,4 @@
-//! Non-interactive sign-in on the current worker's managed SDK clients.
+//! Sign-in on the current worker's managed SDK clients.
 //! Only the parent can issue a challenge, require 2FA or confirm an identity.
 use pyo3::{
     exceptions::{PyPermissionError, PyRuntimeError},
@@ -8,6 +8,9 @@ use pyo3::{
 
 use super::{publish, AccountViews, PASSKEY_2FA, QR};
 use crate::{annotate, export, insert_module, item, new_module};
+
+#[path = "interactive.rs"]
+mod interactive;
 
 const MODULE: &str = "pyromod.methods.sign_in_qrcode";
 
@@ -235,6 +238,7 @@ fn module<'py>(
     bridge: &Bound<'py, PyAny>,
     glue: &Bound<'py, PyAny>,
     views: &Bound<'py, AccountViews>,
+    config: &Bound<'py, PyAny>,
     modify: bool,
 ) -> PyResult<Bound<'py, PyModule>> {
     let py = shared.py();
@@ -277,6 +281,7 @@ fn module<'py>(
     annotate(&sign_in, None, Some(&optional_str))?;
     let web = publish(&module, &sdk, glue, "authorize_by_qrcode_web", client)?;
     annotate(&web, Some(("password", &optional_str)), None)?;
+    interactive::install(&module, &sdk, bridge, config, shared, &client_type)?;
     shared.set_item(key, &module)?;
     Ok(module)
 }
@@ -292,7 +297,8 @@ pub(super) fn install<'py>(
 ) -> PyResult<()> {
     // The shared merged Web module historically imports the Pyro helper,
     // including when the first caller happens to be a Modify plugin.
-    let pyro = module(shared, bridge, glue, views, false)?;
+    let config = item(modules, "pagermaid.config")?.getattr("Config")?;
+    let pyro = module(shared, bridge, glue, views, &config, false)?;
     if !login.dict().contains("authorize_by_qrcode_web")? {
         export(
             login,
@@ -305,7 +311,7 @@ pub(super) fn install<'py>(
         )?;
     }
     let sdk = if modify {
-        module(shared, bridge, glue, views, true)?
+        module(shared, bridge, glue, views, &config, true)?
     } else {
         pyro
     };

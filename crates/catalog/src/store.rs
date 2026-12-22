@@ -7,9 +7,9 @@ use cap_std::{
     fs::{Dir, Permissions},
 };
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::{
+    content_sha256,
     feed::Entry,
     legacy, numeric,
     settings::Settings,
@@ -326,10 +326,6 @@ impl ManifestBackup {
         }
         Ok(())
     }
-}
-
-fn content_sha256(contents: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(contents))
 }
 
 impl Snapshot {

@@ -1,8 +1,9 @@
 """Bind the two pinned SDKs to one asyncio loop and the parent's RPC endpoint."""
 import asyncio
-from pyrogram import Client, raw
+from functools import wraps
+from inspect import iscoroutinefunction
+from pyrogram import Client
 from telethon import TelegramClient, errors, helpers, utils
-from telethon.tl import TLRequest
 
 
 # wire.configure binds the native result handlers for these SDK coroutines.
@@ -11,15 +12,25 @@ async def hydrate_message(parser, args, options, marked, bare):
     return await _parse_hydrated(parser, args, options, marked, bare, peer)
 
 
-async def account_call(method, *args, **kwargs):
-    return await method.begin(args, kwargs)
+def account_method(native, slot):
+    if iscoroutinefunction(native):
+        async def call(self):
+            return await getattr(self, slot).begin()
+    else:
+        def call(self, *args, **kwargs):
+            return getattr(self, slot).hybrid(args, kwargs)
+    return wraps(native)(call)
 
 
-async def account_operation(method):
+async def account_call(call, args, kwargs):
+    return await call(*args, **kwargs)
+
+
+async def account_operation(method, clear_handlers):
     async with method.lock:
         receipt = await method.request()
         await helpers._maybe_await(method.apply(receipt))
-        return method.result(receipt)
+        return method.result(receipt, clear_handlers)
 
 
 async def reset_storage(storage, owner):
@@ -33,30 +44,25 @@ class Managed:
     async def __aenter__(self):
         return self if self._pagermaid_account.active else await self.start()
 
-    async def __aexit__(self, *args):
-        pass
-
     def __enter__(self):
         return self._pagermaid_account.borrow(self)
 
-    def __exit__(self, *args):
-        pass
-
 
 class Pyro(Managed, Client):
-    async def get_session(self, dc_id=None, is_media=False, is_cdn=False, business_connection_id=None, **options):
-        if is_cdn:
-            raise NotImplementedError("The account backend does not expose CDN sessions")
-        if business_connection_id and not dc_id:
-            info = await self.invoke(raw.functions.account.GetBotBusinessConnection(connection_id=business_connection_id))
-            dc_id = info.updates[0].connection.dc_id
-        return self.session.wire.endpoint(dc_id or None)
+    async def get_session(self, dc_id=None, is_media=False, is_cdn=False, business_connection_id=None,
+                          export_authorization=True, server_address=None, port=None, temporary=False):
+        origin = self.session
+        query = _business_query(self, business_connection_id)
+        info = await origin.invoke(query) if query is not None else None
+        home = await self.storage.dc_id()
+        return _session_endpoint(self, origin, home, dc_id, is_media, is_cdn, business_connection_id,
+                                 info, export_authorization, server_address, port, temporary)
 
 
 class Modify(Managed, TelegramClient):
-    @property
-    def disconnected(self):
-        return self._pagermaid_account.disconnected
+    async def _start(self, **login):
+        # TelegramClient.start has validated its arguments. Only the parent may authorize.
+        return _started(await self._pagermaid_start.begin(), login["phone"], login["bot_token"])
 
     async def get_me(self, input_peer=False):
         if not self.is_connected():
@@ -66,12 +72,12 @@ class Modify(Managed, TelegramClient):
         return _get_me_result(self, await super().get_me(), input_peer)
 
     async def _borrow_exported_sender(self, dc_id):
-        return self._sender.wire.endpoint(dc_id)
+        return self._sender.borrow_sender(self.session.dc_id, dc_id)
 
     _create_exported_sender = _borrow_exported_sender
 
     async def _return_exported_sender(self, sender):
-        pass
+        await sender.stop()
 
     async def _get_cdn_client(self, redirect):
         raise NotImplementedError("The account backend does not expose CDN sessions")
@@ -88,13 +94,8 @@ class Modify(Managed, TelegramClient):
                         results.append(error)
             else:
                 results = await asyncio.gather(*(self._call(sender, r) for r in requests), return_exceptions=True)
-            failures = [r if isinstance(r, BaseException) else None for r in results]
-            if any(failures):
-                raise errors.MultiError(failures, [None if e else r for e, r in zip(failures, results)], requests)
-            return results
-        if not isinstance(request, TLRequest):
-            raise TypeError("Expected a Telethon TLRequest")
-        await request.resolve(self, utils)
+            return _batch_result(requests, results)
+        await _resolve_request(self, request)
         result = await sender.send(request)
         self.session.process_entities(result)
         return result

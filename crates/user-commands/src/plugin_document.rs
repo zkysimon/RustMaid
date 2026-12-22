@@ -1,6 +1,6 @@
 //! Send a bounded snapshot supplied by the package manager. No filesystem paths
 //! or destination IDs are accepted from a legacy caller.
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use grammers_tl_types::{enums as e, functions as f, types as t};
 use pagermaid_model::Event;
 
@@ -9,39 +9,100 @@ use crate::{Command, Host};
 const PART: usize = 512 * 1024;
 const LIMIT: usize = 16 * 1024 * 1024;
 
-fn document(message: &t::Message) -> Option<(&t::Document, &str)> {
+/// A Telegram filename is a package selector on every supported host.
+pub fn package_document_stem(filename: &str) -> Option<&str> {
+    let stem = filename
+        .strip_suffix(".py")
+        .or_else(|| filename.strip_suffix(".tar.gz"))?;
+    (filename.len() <= 255 && !stem.starts_with('.') && is_package_component(stem)).then_some(stem)
+}
+
+/// Validate one portable component before using a distribution member on disk.
+pub fn is_package_component(part: &str) -> bool {
+    let device = part
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let reserved = matches!(
+        device.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || device
+        .strip_prefix("COM")
+        .or_else(|| device.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(n.as_bytes(), [b'0'..=b'9']) || matches!(n, "\u{b9}" | "\u{b2}" | "\u{b3}")
+        });
+    !part.is_empty()
+        && part.len() <= 255
+        && !part.ends_with('.')
+        && part.trim() == part
+        && !part.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+        && !part.chars().any(char::is_control)
+        && !part
+            .as_bytes()
+            .windows(2)
+            .any(|s| s[0] == b'~' && s[1].is_ascii_digit())
+        && !reserved
+}
+
+fn document(message: &t::Message, python_only: bool) -> Option<(&t::Document, &str)> {
     let e::MessageMedia::Document(media) = message.media.as_ref()? else {
         return None;
     };
     let e::Document::Document(doc) = media.document.as_ref()? else {
         return None;
     };
-    let name = doc.attributes.iter().find_map(|a| match a {
-        e::DocumentAttribute::Filename(f) => f.file_name.strip_suffix(".py"),
+    let mut names = doc.attributes.iter().filter_map(|a| match a {
+        e::DocumentAttribute::Filename(f) => Some(f.file_name.as_str()),
         _ => None,
-    })?;
-    (!name.is_empty() && !name.contains(['/', '\\', ':'])).then_some((doc, name))
+    });
+    let filename = names.next()?;
+    package_document_stem(filename)?;
+    (names.next().is_none() && (!python_only || filename.ends_with(".py")))
+        .then_some((doc, filename))
 }
 
 /// Read only the owner's message or its same-conversation reply. The parent uses
 /// these bounded bytes solely to compare against a configured catalog artifact.
+pub async fn read_package_document(
+    event: &Event,
+    host: &dyn Host,
+) -> Result<Option<(String, Vec<u8>)>> {
+    read_document(event, host, false).await
+}
+
 pub async fn read_plugin_document(
     event: &Event,
     host: &dyn Host,
 ) -> Result<Option<(String, Vec<u8>)>> {
+    Ok(read_document(event, host, true)
+        .await?
+        .and_then(|(name, bytes)| Some((name.strip_suffix(".py")?.to_owned(), bytes))))
+}
+
+async fn read_document(
+    event: &Event,
+    host: &dyn Host,
+    python_only: bool,
+) -> Result<Option<(String, Vec<u8>)>> {
     let cmd = Command {
         event,
         host,
-        modify: false,
         lang: Default::default(),
     };
     ensure!(
-        cmd.owner() && !cmd.has_subdialog()?,
+        cmd.owner() && event.id > 0 && !cmd.has_subdialog()?,
         "plugin selection requires an owner message in an ordinary chat or forum"
     );
     let original = cmd.original_message()?;
     let reply_id = cmd.reply_id()?;
-    if reply_id.is_none() && !original.as_ref().is_some_and(|m| document(m).is_some()) {
+    if reply_id.is_none()
+        && !original
+            .as_ref()
+            .is_some_and(|m| document(m, python_only).is_some())
+    {
         return Ok(None);
     }
     let dialog = cmd.dialog(event.chat_id).await?;
@@ -50,7 +111,7 @@ pub async fn read_plugin_document(
         None => None,
     };
     let selected = reply
-        .filter(|r| document(&r.message).is_some())
+        .filter(|r| document(&r.message, python_only).is_some())
         .or_else(|| {
             original.map(|message| crate::peer::Reply {
                 message,
@@ -61,7 +122,7 @@ pub async fn read_plugin_document(
     let Some(selected) = selected else {
         return Ok(None);
     };
-    let Some((doc, name)) = document(&selected.message) else {
+    let Some((doc, name)) = document(&selected.message, python_only) else {
         return Ok(None);
     };
     ensure!(
@@ -113,18 +174,25 @@ pub async fn send_plugin_document(
     bytes: &[u8],
     caption: &str,
 ) -> Result<()> {
-    let filename = format!("{name}.py");
-    let purpose = format!("apt.upload:{name}");
-    send_document(
-        event,
-        host,
-        &filename,
-        "text/x-python",
-        bytes,
-        caption,
-        &purpose,
-    )
-    .await
+    send_package_document(event, host, &format!("{name}.py"), bytes, caption).await
+}
+
+pub async fn send_package_document(
+    event: &Event,
+    host: &dyn Host,
+    filename: &str,
+    bytes: &[u8],
+    caption: &str,
+) -> Result<()> {
+    let stem =
+        package_document_stem(filename).context("expected a .py or .tar.gz package filename")?;
+    // Preserve the historical Telegram deduplication key for .py uploads.
+    let (mime, purpose) = if filename.ends_with(".py") {
+        ("text/x-python", format!("apt.upload:{stem}"))
+    } else {
+        ("application/gzip", format!("apt.upload.archive:{stem}"))
+    };
+    send_document(event, host, filename, mime, bytes, caption, &purpose).await
 }
 
 pub(super) async fn send_document(
@@ -139,7 +207,6 @@ pub(super) async fn send_document(
     let cmd = Command {
         event,
         host,
-        modify: false,
         lang: Default::default(),
     };
     ensure!(

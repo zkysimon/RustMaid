@@ -11,7 +11,7 @@ pub fn is_local_operation(op: &str) -> bool {
         op,
         "account.rules"
             | "account.rule_set"
-            | "account.log_settings"
+            | "account.log_enabled"
             | "account.language"
             | "account.status_grant"
     )
@@ -64,21 +64,16 @@ pub fn local_operation(services: &Services, action: &Action) -> Result<Value> {
                 Ok(Value::Bool(services.legacy_delete(&key)?))
             }
         }
-        "account.log_settings" => {
+        "account.log_enabled" => {
             let config = services.config()?;
-            let setting = |env: &str, key: &str, fallback: &str| {
-                std::env::var(env)
-                    .ok()
-                    .or_else(|| config[key].as_str().map(str::to_owned))
-                    .or_else(|| (!config[key].is_null()).then(|| config[key].to_string()))
-                    .unwrap_or_else(|| fallback.to_owned())
-            };
-            let flag = setting("PGM_LOG", "log", "false").to_ascii_lowercase();
-            if matches!(flag.as_str(), "true" | "t" | "yes" | "y" | "on" | "1") {
-                Ok(Value::String(setting("PGM_LOG_ID", "log_chatid", "me")))
-            } else {
-                Ok(Value::Null)
-            }
+            let flag = std::env::var("PGM_LOG").unwrap_or_else(|_| match &config["log"] {
+                Value::String(value) => value.clone(),
+                value => value.to_string(),
+            });
+            Ok(json!(matches!(
+                flag.to_ascii_lowercase().as_str(),
+                "true" | "t" | "yes" | "y" | "on" | "1"
+            )))
         }
         _ => bail!("unknown account service operation"),
     }
@@ -132,19 +127,7 @@ impl Command<'_> {
         }
         ensure!(changed == true, "invalid conversation rule update response");
         self.delete_ids(&chat, &[self.command_id()?]).await?;
-        let state = if on { "enabled" } else { "disabled" };
-        let log = if self.lang.is_configured() {
-            let (lead, key) = match (rule, on) {
-                ("ghost", true) => (self.lang.text("ghost_set_f", "Chat ID"), "ghost_set_l"),
-                ("ghost", false) => (self.lang.text("ghost_set_f", "Chat ID"), "ghost_cancel"),
-                (_, true) => ("ChatID", "deny_set"),
-                (_, false) => ("ChatID", "deny_cancel"),
-            };
-            format!("{lead} {} {}", chat.id, self.lang.text(key, state))
-        } else {
-            format!("{rule} {state} in chat {}.", chat.id)
-        };
-        self.audit(&log).await;
+        tracing::info!(rule, enabled = on, "Updated conversation rule");
         Ok(vec![])
     }
 

@@ -1,6 +1,7 @@
 use super::*;
 use crate::{application::framework::WorkerEndpoint, instance::Instance, transport::Transport};
 use async_trait::async_trait;
+use pagermaid_catalog::Dialect;
 use pagermaid_model::Action;
 use std::{
     fs,
@@ -158,7 +159,9 @@ async fn owner_packet_controls_file_selection_destination_and_single_publication
     Ok(())
 }
 
-async fn mock_feed() -> Result<(String, tokio::task::JoinHandle<()>)> {
+async fn serve(
+    response: impl Fn(&str) -> Option<Vec<u8>> + Send + 'static,
+) -> Result<(String, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(async move {
@@ -173,28 +176,43 @@ async fn mock_feed() -> Result<(String, tokio::task::JoinHandle<()>)> {
                     break;
                 }
             }
-            let body = match path.as_str() {
-                "/pyro/list.json"|"/modify/list.json" => br#"{"list":[{"name":"same","version":2,"supported":true,"section":"offline","maintainer":"local","size":"tiny","des_short":"sample"}]}"#.as_slice(),
-                "/extra/list.json" => br#"{"list":[{"name":"extra","version":"1","supported":true,"section":"extra","maintainer":"local","size":"tiny"}]}"#.as_slice(),
-                "/modify/same/main.py" => b"# inert modify sample\n",
-                "/extra/extra/main.py" => b"# inert extra sample\n",
-                _=>panic!("unexpected request {path}"),
+            let (status, body) = match response(&path) {
+                Some(bytes) => ("200 OK", bytes),
+                None => ("404 Not Found", Vec::new()),
             };
             let socket = r.get_mut();
             socket
                 .write_all(
                     format!(
-                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
                         body.len()
                     )
                     .as_bytes(),
                 )
                 .await
                 .unwrap();
-            socket.write_all(body).await.unwrap();
+            socket.write_all(&body).await.unwrap();
         }
     });
     Ok((base, server))
+}
+
+async fn mock_feed() -> Result<(String, tokio::task::JoinHandle<()>)> {
+    serve(|path| Some(match path {
+        "/pyro/list.json" | "/modify/list.json" => {
+            let rows: Vec<_> = ["same", "tie"].into_iter().map(|name| json!({
+                "name":name,"version":2,"supported":true,"section":"offline",
+                "maintainer":"local","size":"tiny","des_short":"sample"
+            })).collect();
+            serde_json::to_vec(&json!({"list":rows})).unwrap()
+        }
+        "/pyro/tie/main.py" | "/modify/tie/main.py" => b"# identical release\n".to_vec(),
+        "/extra/list.json" => br#"{"list":[{"name":"extra","version":"1","supported":true,"section":"extra","maintainer":"local","size":"tiny"}]}"#.to_vec(),
+        "/pyro/same/main.py" => b"# inert first source\n".to_vec(),
+        "/modify/same/main.py" => b"# inert modify sample\n".to_vec(),
+        "/extra/extra/main.py" => b"# inert extra sample\n".to_vec(),
+        _ => return None,
+    })).await
 }
 
 #[tokio::test]
@@ -215,10 +233,9 @@ async fn configured_feeds_drive_catalog_reads_source_changes_batch_install_updat
         prefix: "-",
         spelling: "packages",
     };
-    assert!(initial
-        .sources(&[])
-        .await?
-        .contains(&format!("[modify] {base}/modify/")));
+    let sources = initial.sources(&[]).await?;
+    assert!(sources.contains(&format!("{base}/modify/")));
+    assert!(!sources.contains("[modify]"));
     let extra = format!("{base}/extra");
     assert!(initial
         .sources(&["add", &extra, "modify"])
@@ -229,11 +246,12 @@ async fn configured_feeds_drive_catalog_reads_source_changes_batch_install_updat
         ..initial
     };
     let matches = apt.search("same").await?;
-    assert!(matches.contains("pyro:same") && matches.contains("modify:same"));
+    assert_eq!(matches.matches("same /").count(), 1);
+    assert!(!matches.contains("pyro:") && !matches.contains("modify:"));
     assert!(apt
         .show("modify:same")
         .await?
-        .contains(&format!("[modify] {base}/modify/")));
+        .contains(&format!("{base}/modify/")));
     assert!(apt.list(&["1"]).await?.contains("-packages list 1"));
     assert_eq!(apt.command("apt.show", &["one", "two"], true).await?, None);
     assert!(apt
@@ -247,20 +265,50 @@ async fn configured_feeds_drive_catalog_reads_source_changes_batch_install_updat
         .install_matching_document("modify:same", b"# inert modify sample\n")
         .await?;
     verified.rollback().await?;
+    assert!(apt
+        .install_snapshot("same.py", b"# mismatched document".to_vec())
+        .await
+        .is_err());
+    let comma = Apt {
+        prefix: ",",
+        spelling: apt.spelling,
+        catalog: apt.catalog.clone(),
+        lang: Language::default(),
+        runtime: &runtime,
+        event: &ev,
+    };
+    for client in [&apt, &comma] {
+        assert!(client
+            .install_snapshot("same.py", b"# inert modify sample\n".to_vec())
+            .await?
+            .contains("same"));
+        let (selected, _) = client.catalog.installed_file("same").await?;
+        assert_eq!(selected.origin.unwrap().dialect, Dialect::Modify);
+        assert!(client
+            .install_snapshot("same.py", b"# inert first source\n".to_vec())
+            .await
+            .is_err());
+        assert_eq!(
+            fs::read(root.path().join("plugins/same.py"))?,
+            b"# inert modify sample\n"
+        );
+        client.change_local("same", "apt.remove").await?;
+        client
+            .install_snapshot("tie.py", b"# identical release\n".to_vec())
+            .await?;
+        let (selected, _) = client.catalog.installed_file("tie").await?;
+        assert_eq!(selected.origin.unwrap().dialect, Dialect::Pyro);
+        client.change_local("tie", "apt.remove").await?;
+    }
     let result = apt
         .install_locked(&["modify:same", "missing", "extra"], false)
         .await?;
-    assert!(
-        result.contains("modify:same") && result.contains("extra") && result.contains("missing")
-    );
+    assert!(result.contains("same") && result.contains("extra") && result.contains("missing"));
     assert_eq!(
         fs::read(root.path().join("plugins/same.py"))?,
         b"# inert modify sample\n"
     );
-    assert_eq!(
-        apt.export().await?,
-        "-packages install modify:extra modify:same"
-    );
+    assert_eq!(apt.export().await?, "-packages install extra same");
     let versions = root.path().join("plugins/version.json");
     fs::write(&versions, r#"{"extra":1,"same":1}"#)?;
     assert!(apt.update_all().await?.contains("same"));
@@ -287,11 +335,11 @@ async fn configured_feeds_drive_catalog_reads_source_changes_batch_install_updat
     )?;
     assert_eq!(
         apt.change_local("pm:component", "apt.disable").await?,
-        "pm:component: disable"
+        "Plugin component disabled"
     );
     assert_eq!(
         apt.change_local("pm:component", "apt.enable").await?,
-        "pm:component: enable"
+        "Plugin component enabled"
     );
     assert!(apt.sources(&["del", &extra]).await?.contains("Removed"));
     assert!(!Catalog::new(root.path())?
@@ -388,5 +436,70 @@ async fn attachment_and_export_stay_within_direct_ordinary_package_files() -> Re
         )?;
         assert!(catalog.installed_file("alias").await.is_err());
     }
+    Ok(())
+}
+
+mod mixed;
+
+#[test]
+fn quoted_package_names_preserve_owner_selection_and_batch_boundaries() {
+    assert_eq!(
+        arguments("apt.install", r#"ping "my plugin" other"#),
+        ["ping", "my plugin", "other"]
+    );
+    assert_eq!(arguments("apt.remove", r#""my plugin""#), ["my plugin"]);
+}
+
+#[tokio::test]
+async fn paginated_catalog_uses_each_public_name_once_and_preserves_the_command_alias() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let instance = Instance::open(root.path())?;
+    let (base, server) = serve(|path| {
+        if !matches!(path, "/a/list.json" | "/b/list.json") {
+            return None;
+        }
+        let rows: Vec<_> = (1..=16)
+            .map(|i| {
+                json!({
+                    "name":format!("item{i:02}"),"version":1,"supported":true,
+                    "section":"test","maintainer":"owner","size":"tiny",
+                })
+            })
+            .collect();
+        Some(serde_json::to_vec(&json!({"list":rows})).unwrap())
+    })
+    .await?;
+    fs::write(
+        root.path().join("data/config.yml"),
+        format!(
+        "git_source: '{base}/a/'\nplugin_sources:\n  pyro: '{base}/a/'\n  modify: '{base}/b/'\n"
+    ),
+    )?;
+    let runtime = Runtime::open(instance, None, Arc::new(Mock::default()))?;
+    let ev = event("-packages list");
+    let manager = Apt {
+        runtime: &runtime,
+        event: &ev,
+        catalog: Catalog::new(root.path())?,
+        lang: Language::default(),
+        prefix: "-",
+        spelling: "packages",
+    };
+    let first = manager.list(&[]).await?;
+    assert!(first.contains("(1/2)") && first.contains("-packages list 2"));
+    assert!(first.contains("item15") && !first.contains("item16"));
+    let second = manager.list(&["2"]).await?;
+    assert!(second.contains("(2/2)") && second.contains("-packages list 1"));
+    assert!(second.contains("item16") && !second.contains("item15"));
+    assert_eq!(
+        manager
+            .search("^ITEM16$")
+            .await?
+            .matches("item16 /")
+            .count(),
+        1
+    );
+    server.abort();
     Ok(())
 }

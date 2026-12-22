@@ -314,7 +314,7 @@ fn sdk_helpers(
 fn setup(root: &Path, feed: &Feed) {
     fs::create_dir_all(root.join("data")).unwrap();
     fs::create_dir_all(root.join("plugins")).unwrap();
-    fs::write(root.join("data/config.yml"),format!("git_source: {0}py/\nplugin_sources: {{pyro: '{0}py/', modify: '{0}mod/'}}\nstart_form: '%d:%H:%M:%S'\n",feed.url)).unwrap();
+    fs::write(root.join("data/config.yml"),format!("git_source: {0}py/\nplugin_sources: {{pyro: '{0}py/', modify: '{0}mod/'}}\nplugin_catalog_remotes: [['{0}native-only/', native]]\nstart_form: '%d:%H:%M:%S'\n",feed.url)).unwrap();
     fs::write(
         root.join("plugins/manual.py.disabled"),
         b"manual_value = 3\n",
@@ -372,9 +372,15 @@ fn both_dialects_share_instance_records_and_operate_on_catalog_files() {
                 .extract::<String>()?,
             "\u{60}ping\u{60} > \u{60}p\u{60}"
         );
-        assert!(alias
-            .call_method1("add_alias", ("ping", "modify:bad"))
-            .is_err());
+        alias.call_method1("add_alias", ("ping", "label:ping"))?;
+        assert_eq!(
+            other
+                .call0()?
+                .call_method1("test_alias", ("ping abc",))?
+                .extract::<String>()?,
+            "label:ping abc"
+        );
+        assert!(alias.call_method1("add_alias", ("ping", "/bad")).is_err());
         let row = keyword(py, "command", "greet")?;
         row.set_item("alias", "hi")?;
         wait(

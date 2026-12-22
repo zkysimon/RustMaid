@@ -50,67 +50,122 @@ fn plugins(calls: Vec<Invocation>) -> Vec<String> {
 }
 
 #[test]
-fn three_dialects_preserve_short_name_ownership_and_explicit_targets() {
-    let pyro = command(Dialect::Pyro, "p", "stamp");
-    let modify = command(Dialect::Modify, "m", "stamp");
-    let pm = command(Dialect::Pm, "n", "stamp");
-    let mut router = Router::new(config(), vec![pm.clone(), modify.clone(), pyro.clone()]).unwrap();
-    for (text, outgoing, want) in [
-        ("-stamp", true, "m"),
-        (",stamp", true, "p"),
-        ("，stamp", true, "p"),
-        (".PYRO:stamp", true, "p"),
-        (",mOdİfY:stamp", true, "m"),
-        ("-PM:stamp", true, "n"),
-        ("/modıfy:stamp", false, "m"),
-        ("/pyro:stamp", false, "p"),
-        ("/pm:stamp", false, "n"),
+fn all_prefixes_and_sudo_select_the_same_legacy_implementation() {
+    let pyro = command(Dialect::Pyro, "p", "name");
+    let modify = command(Dialect::Modify, "m", "name");
+    let mut cfg = config();
+    cfg.prefixes.push("!!".into());
+    for (rows, expected) in [
+        (vec![modify.clone(), pyro.clone()], "p"),
+        (vec![pyro.clone(), modify.clone()], "p"),
+        (vec![modify], "m"),
+        (vec![pyro], "p"),
     ] {
-        assert_eq!(plugins(calls(&router, text, outgoing)), [want], "{text}");
-    }
-    for (text, outgoing) in [
-        (".stamp", true),
-        ("/stamp", false),
-        ("/pm:stamp", true),
-        (".modify:stamp", false),
-        (".other:stamp", true),
-    ] {
-        assert!(calls(&router, text, outgoing).is_empty(), "{text}");
-    }
-    // PM does not make a previously unique legacy command ambiguous.
-    router
-        .replace_registrations(vec![pm.clone(), pyro])
-        .unwrap();
-    for (text, outgoing) in [("-stamp", true), (".stamp", true), ("/stamp", false)] {
-        assert_eq!(plugins(calls(&router, text, outgoing)), ["p"]);
-    }
-    router.replace_registrations(vec![pm]).unwrap();
-    for (text, outgoing) in [("，stamp", true), (".pm:stamp", true), ("/stamp", false)] {
-        assert_eq!(plugins(calls(&router, text, outgoing)), ["n"]);
+        let router = Router::new(cfg.clone(), rows).unwrap();
+        for (text, outgoing) in [
+            (",name", true),
+            ("-name", true),
+            (".name", true),
+            ("，name", true),
+            ("!!name", true),
+            ("/name", false),
+        ] {
+            assert_eq!(
+                plugins(calls(&router, text, outgoing)),
+                [expected],
+                "{text}"
+            );
+        }
     }
 }
 
 #[test]
-fn builtins_keep_short_names_and_pm_selects_a_shadowed_native_command() {
-    let mut builtin = command(Dialect::Pm, "@pagermaid", "prefix");
-    builtin.builtin = true;
-    builtin.sudo = false;
-    let mut router = Router::new(
+fn old_qualifiers_and_wrong_direction_prefixes_do_not_invoke_commands() {
+    let router = Router::new(
         config(),
         vec![
-            command(Dialect::Pm, "extension", "prefix"),
-            command(Dialect::Pyro, "legacy", "prefix"),
-            builtin.clone(),
+            command(Dialect::Modify, "m", "stamp"),
+            command(Dialect::Pyro, "p", "stamp"),
         ],
     )
     .unwrap();
-    assert_eq!(plugins(calls(&router, ".prefix", true)), ["@pagermaid"]);
-    assert_eq!(plugins(calls(&router, ".pm:prefix", true)), ["extension"]);
-    assert_eq!(plugins(calls(&router, ".pyro:prefix", true)), ["legacy"]);
-    assert!(calls(&router, "/prefix", false).is_empty());
-    router.replace_registrations(vec![builtin]).unwrap();
-    assert_eq!(plugins(calls(&router, ".pm:prefix", true)), ["@pagermaid"]);
-    assert!(calls(&router, "/pm:prefix", false).is_empty());
+    for (text, outgoing) in [
+        (".PYRO:stamp", true),
+        (",mOdİfY:stamp", true),
+        ("-PM:stamp", true),
+        ("/modıfy:stamp", false),
+        ("/pyro:stamp", false),
+        ("/pm:stamp", false),
+        ("/stamp", true),
+        (".stamp", false),
+    ] {
+        assert!(calls(&router, text, outgoing).is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn native_ping_precedes_the_builtin_and_legacy_plugins_and_checks_its_own_grant() {
+    let mut cfg = config();
+    cfg.sudo.insert(42, ["modules.ping".into()].into());
+    let mut builtin = command(Dialect::Pm, "@pagermaid", "ping");
+    builtin.builtin = true;
+    let others = vec![
+        builtin,
+        command(Dialect::Modify, "m", "ping"),
+        command(Dialect::Pyro, "p", "ping"),
+    ];
+    let mut rows = others.clone();
+    let mut native = command(Dialect::Pm, "ping", "ping");
+    native.kind = "message".into();
+    rows.push(native);
+    let mut router = Router::new(cfg, rows).unwrap();
+
+    for text in [",ping", "-ping", "，ping", ".ping"] {
+        assert_eq!(plugins(calls(&router, text, true)), ["ping"], "{text}");
+    }
+    assert!(calls(&router, "/ping", false).is_empty()); // Only the builtin grant.
+    assert!(router
+        .route(&event(",ping", true, "edited"))
+        .next()
+        .is_none());
+    for text in [",pm:ping", ",pyro:ping", "-modify:ping"] {
+        assert!(calls(&router, text, true).is_empty(), "{text}");
+    }
+
+    router.replace_registrations(others).unwrap();
+    for (text, outgoing) in [(",ping", true), ("-ping", true), ("/ping", false)] {
+        assert_eq!(
+            plugins(calls(&router, text, outgoing)),
+            ["@pagermaid"],
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn former_qualifiers_can_be_part_of_a_registered_spelling() {
+    let mut cfg = config();
+    cfg.aliases.insert("echo".into(), "pyro:echo".into());
+    let mut named = command(Dialect::Modify, "literal", "echo");
+    named.aliases = names(&["pm:echo"]);
+    let router = Router::new(
+        cfg,
+        vec![named, command(Dialect::Pyro, "pattern", r"modify:e\d+")],
+    )
+    .unwrap();
+    for (prefix, spelling, outgoing, plugin) in [
+        (".", "PyRo:eChO", true, "literal"),
+        ("/", "PM:Echo", false, "literal"),
+        ("，", "MoDiFy:e42", true, "pattern"),
+    ] {
+        let matches = calls(&router, &format!("{prefix}{spelling}  payload "), outgoing);
+        assert_eq!(matches.len(), 1);
+        let call = &matches[0];
+        assert_eq!(call.registration.plugin, plugin);
+        assert_eq!(call.prefix, prefix);
+        assert_eq!(call.matched_command, spelling);
+        assert_eq!(call.arguments, " payload ");
+    }
 }
 
 #[test]
@@ -128,17 +183,17 @@ fn sender_membership_precedes_chat_and_grants_use_original_permissions() {
         .insert("plugins_root.notes".into());
     let router = Router::new(cfg.clone(), vec![pyro.clone(), modify.clone()]).unwrap();
 
-    assert!(calls(&router, "/pyro:notes", false).is_empty());
-    assert_eq!(plugins(calls(&router, "/modify:notes", false)), ["m"]);
-    assert!(calls(&router, "/notes", false).is_empty()); // permission cannot resolve ambiguity
-    assert!(calls(&router, "/modify:book", false).is_empty());
-    let mut incoming = event("/pyro:notes", false, "message");
+    // The sender can use Modify and has a grant named after the alias. Pyro
+    // owns the slash spelling and requires its original plugins_root.book.
+    assert!(calls(&router, "/notes", false).is_empty());
+    assert!(calls(&router, "/book", false).is_empty());
+    let mut incoming = event("/notes", false, "message");
     incoming.sender_id = 91;
     assert_eq!(plugins(router.route(&incoming).collect()), ["p"]); // listed chat
     incoming.chat_id = -8;
     assert!(router.route(&incoming).next().is_none()); // neither is listed
     incoming.sender_id = 77;
-    incoming.text = ".pyro:notes".into();
+    incoming.text = ".notes".into();
     assert_eq!(plugins(router.route(&incoming).collect()), ["p"]);
 
     cfg.sudo
@@ -146,10 +201,11 @@ fn sender_membership_precedes_chat_and_grants_use_original_permissions() {
         .unwrap()
         .extend(names(&["plugins_root", "-plugins_root.book"]));
     let router = Router::new(cfg.clone(), vec![pyro.clone(), modify.clone()]).unwrap();
-    assert!(calls(&router, "/pyro:notes", false).is_empty());
+    assert!(calls(&router, "/notes", false).is_empty());
+    cfg.sudo.get_mut(&42).unwrap().remove("-plugins_root.book");
     cfg.sudo_enabled = false;
     let router = Router::new(cfg, vec![pyro, modify]).unwrap();
-    assert!(calls(&router, "/modify:notes", false).is_empty());
+    assert!(calls(&router, "/notes", false).is_empty());
 }
 
 #[test]
@@ -169,7 +225,7 @@ fn prefix_edits_validate_visible_characters_and_never_backtrack() {
     );
     router.set_prefixes(values).unwrap();
     assert_eq!(plugins(calls(&router, "abcgo", true)), ["p"]);
-    assert_eq!(plugins(calls(&router, "👩‍💻modify:bcgo", true)), ["m"]);
+    assert_eq!(plugins(calls(&router, "👩‍💻bcgo", true)), ["m"]);
     assert_eq!(plugins(calls(&router, "!.*[\\GO", true)), ["p"]);
     assert!(calls(&router, "aẞgo", true).is_empty());
     assert!(calls(&router, ",go", true).is_empty());
@@ -242,6 +298,8 @@ fn regex_renames_and_declared_aliases_deliver_only_once() {
     let router = Router::new(cfg, vec![book, child]).unwrap();
     assert!(calls(&router, ".book", true).is_empty());
     assert_eq!(calls(&router, ".B421", true).len(), 1);
+    assert!(calls(&router, ".modify:B421", true).is_empty());
+    assert!(calls(&router, "/modify:B421", false).is_empty());
     assert_eq!(calls(&router, ".notes", true).len(), 1);
     assert_eq!(calls(&router, ".notes own", true).len(), 1);
     let calls = calls(&router, ".NOTES page  x", true);
@@ -334,6 +392,38 @@ fn priorities_include_legacy_edit_and_sudo_groups_and_skipped_handlers_do_not_st
 }
 
 #[test]
+fn registrations_from_the_winning_sdk_keep_their_filters_grants_and_groups() {
+    let pyro = |handler, kind: &str, permission: &str, priority| {
+        let mut row = Registration::command(Dialect::Pyro, "p", handler, "work");
+        row.kind = kind.into();
+        row.permission = Some(permission.into());
+        row.priority = priority;
+        row
+    };
+    let router = Router::new(
+        config(),
+        vec![
+            pyro("denied", "edited", "plugins_root.work", -5),
+            pyro("new", "message", "plugins.work", -4),
+            pyro("duplicate", "edited", "plugins.work", 9),
+            pyro("filter", "edited", "plugins.work", 1),
+            pyro("accepted", "edited", "plugins.work", 1),
+            listener(Dialect::Pyro, "same-group", "raw", 52),
+            listener(Dialect::Pyro, "next-group", "raw", 53),
+            command(Dialect::Modify, "m", "work"),
+        ],
+    )
+    .unwrap();
+    let mut dispatch = router.route(&event("/work", false, "edited"));
+    assert_eq!(dispatch.next().unwrap().registration.handler, "filter");
+    dispatch.complete(Propagation::Skipped);
+    assert_eq!(dispatch.next().unwrap().registration.handler, "accepted");
+    dispatch.complete(Propagation::Handled);
+    assert_eq!(dispatch.next().unwrap().registration.handler, "next-group");
+    assert!(dispatch.next().is_none());
+}
+
+#[test]
 fn running_packet_pins_rows_and_failed_reloads_leave_the_previous_generation_intact() {
     let old = listener(Dialect::Modify, "old", "message", 4);
     let fresh = listener(Dialect::Pm, "new", "message", 3);
@@ -366,7 +456,7 @@ fn wire_fields_roundtrip_with_explicit_kind_and_sudo() {
 #[test]
 fn regex_aliases_see_the_original_prefix_and_preserve_its_capture() {
     let mut cfg = config();
-    cfg.aliases.insert("echo".into(), r"(?<=,)x\1".into());
+    cfg.aliases.insert("echo".into(), r"(?<=[,/])x\1".into());
     let router = Router::new(
         cfg,
         vec![
@@ -376,9 +466,9 @@ fn regex_aliases_see_the_original_prefix_and_preserve_its_capture() {
     )
     .unwrap();
     assert_eq!(plugins(calls(&router, ",x, payload", true)), ["p"]);
+    assert_eq!(plugins(calls(&router, "/X/ payload", false)), ["p"]);
     assert!(calls(&router, ".x,", true).is_empty());
     assert!(calls(&router, ".absent", true).is_empty());
-    assert!(calls(&router, ".pyro:x.", true).is_empty());
 }
 
 #[test]
@@ -400,71 +490,51 @@ fn each_unicode_scalar_matches_one_command_character() {
 }
 
 #[test]
-fn qualified_pm_commands_precede_legacy_observers_even_at_the_lowest_sdk_priority() {
+fn native_commands_precede_observers_and_ordinary_events_keep_their_order() {
     let mut prefix = command(Dialect::Pm, "@pagermaid", "prefix");
     prefix.builtin = true;
     prefix.sudo = false;
-    let mut builtin_ping = command(Dialect::Pm, "@pagermaid", "ping");
-    builtin_ping.builtin = true;
     let router = Router::new(
         config(),
         vec![
             listener(Dialect::Pyro, "early", "raw", -100),
             listener(Dialect::Modify, "earlier", "messages", i32::MIN),
+            listener(Dialect::Pm, "native-observer", "raw", -1),
             command(Dialect::Pyro, "legacy", "old"),
             prefix,
-            builtin_ping,
-            command(Dialect::Pm, "native", "ping"),
+            command(Dialect::Pm, "ping", "ping"),
         ],
     )
     .unwrap();
-    let labels = |text, outgoing| {
+    let handlers = |text, outgoing| {
         calls(&router, text, outgoing)
             .into_iter()
-            .map(|call| {
-                (
-                    call.registration.plugin.clone(),
-                    call.registration.handler.clone(),
-                )
-            })
+            .map(|call| call.registration.handler.clone())
             .collect::<Vec<_>>()
     };
-    let earlier = ("sample".to_owned(), "earlier".to_owned());
-    let early = ("sample".to_owned(), "early".to_owned());
-    for (text, outgoing, owner, handler) in [
-        (",pm:prefix", true, "@pagermaid", "prefix"),
-        (".PM:ping", true, "native", "ping"),
-        ("/pm:ping", false, "native", "ping"),
+    for (text, outgoing, handler) in [
+        (",prefix", true, "prefix"),
+        (".PiNg", true, "ping"),
+        ("/ping", false, "ping"),
     ] {
         assert_eq!(
-            labels(text, outgoing),
-            [
-                (owner.into(), handler.into()),
-                earlier.clone(),
-                early.clone()
-            ],
+            handlers(text, outgoing),
+            [handler, "earlier", "early", "native-observer"],
             "{text}"
         );
     }
     assert_eq!(
-        labels(",ping", true),
-        [
-            earlier.clone(),
-            early.clone(),
-            ("@pagermaid".into(), "ping".into())
-        ]
+        handlers(".old", true),
+        ["earlier", "early", "native-observer", "old"]
     );
-    assert_eq!(
-        labels(".pyro:old", true),
-        [
-            earlier.clone(),
-            early.clone(),
-            ("legacy".into(), "old".into())
-        ]
-    );
-    assert_eq!(labels("/pm:prefix", false), [earlier, early]); // owner-only command
-    let mut stopped = router.route(&event(".pm:ping", true, "message"));
-    assert_eq!(stopped.next().unwrap().registration.plugin, "native");
+    for (text, outgoing) in [("/prefix", false), (",pm:prefix", true), ("notice", false)] {
+        assert_eq!(
+            handlers(text, outgoing),
+            ["earlier", "early", "native-observer"]
+        );
+    }
+    let mut stopped = router.route(&event(".ping", true, "message"));
+    assert_eq!(stopped.next().unwrap().registration.plugin, "ping");
     stopped.complete(Propagation::Stop);
     assert!(stopped.next().is_none());
 }

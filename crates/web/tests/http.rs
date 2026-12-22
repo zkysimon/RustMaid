@@ -37,6 +37,7 @@ enum Stage {
 struct Mock {
     calls: AtomicUsize,
     enabled: Mutex<bool>,
+    setting: Mutex<Option<String>>,
     aliases: Mutex<Vec<Alias>>,
     groups: Mutex<BTreeMap<i64, bool>>,
     stage: Mutex<Stage>,
@@ -53,7 +54,9 @@ impl Management for Mock {
             }
             Query::Commands => json!([{"command":"zeta","use":"z"},{"command":"alpha","use":"a"}]),
             Query::LocalPlugins => json!([{"name":"ping","status": *self.enabled.lock().unwrap()}]),
-            Query::RemotePlugins => json!([{"name":"pyro:sample","status":false}]),
+            Query::RemotePlugins => {
+                json!([{"name":"sample","qualified_name":"pyro:sample","status":false}])
+            }
             Query::Aliases => json!(*self.aliases.lock().unwrap()),
             Query::TestAlias { message } => {
                 let aliases = self.aliases.lock().unwrap();
@@ -76,7 +79,9 @@ impl Management for Mock {
     async fn apply(&self, change: Change) -> WebResult<()> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         match change {
-            Change::SetLocalPlugin { plugin, enabled } if plugin == "legacy:ping" => {
+            Change::SetLocalPlugin { plugin, enabled }
+                if matches!(plugin.as_str(), "ping" | "legacy:ping") =>
+            {
                 *self.enabled.lock().unwrap() = enabled
             }
             Change::ReplaceAliases(rows) => *self.aliases.lock().unwrap() = rows,
@@ -88,6 +93,40 @@ impl Management for Mock {
             _ => return Err(ManagementError::Unsupported),
         }
         Ok(())
+    }
+
+    async fn search_plugins(&self, query: &str) -> WebResult<Value> {
+        assert_eq!(query, "^sample$");
+        self.query(Query::RemotePlugins).await
+    }
+
+    async fn show_plugin(&self, plugin: &str) -> WebResult<Value> {
+        assert_eq!(plugin, "sample");
+        Ok(json!({"name":plugin,"version":"1.2.3"}))
+    }
+
+    async fn update_plugin(&self, plugin: &str) -> WebResult<()> {
+        assert_eq!(plugin, "sample");
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn plugin_setting(
+        &self,
+        plugin: &str,
+        key: &str,
+        value: Option<&str>,
+        unset: bool,
+    ) -> WebResult<Value> {
+        assert_eq!((plugin, key), ("sample", "label"));
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let mut setting = self.setting.lock().unwrap();
+        if unset || value.is_some() {
+            *setting = value.map(str::to_owned);
+            Ok(Value::Null)
+        } else {
+            Ok(json!(*setting))
+        }
     }
 
     async fn login(&self, step: LoginStep) -> WebResult<LoginState> {
@@ -223,6 +262,8 @@ async fn routes_authenticate_before_extraction_and_never_dispatch_shell_or_eval(
         "help",
         "get_local_plugins",
         "get_remote_plugins",
+        "get_remote_plugins?query=sample",
+        "get_remote_plugin?plugin=sample",
         "command_alias",
         "test_command_alias",
         "get_ignore_group_list",
@@ -245,6 +286,8 @@ async fn routes_authenticate_before_extraction_and_never_dispatch_shell_or_eval(
         "set_local_plugin_status",
         "remove_local_plugin",
         "set_remote_plugin_status",
+        "update_plugin",
+        "plugin_setting",
         "command_alias",
         "set_ignore_group_status",
         "clear_ignore_group",
@@ -562,8 +605,63 @@ async fn management_queries_and_mutations_use_the_application_state() {
     );
     assert_eq!(
         json_body(get("get_remote_plugins")).await["data"]["rows"][0]["name"],
-        "pyro:sample"
+        "sample"
     );
+    assert_eq!(
+        json_body(get("get_remote_plugins?query=%5Esample%24")).await["data"]["total"],
+        1
+    );
+    assert_eq!(
+        json_body(get("get_remote_plugin?plugin=sample")).await["data"],
+        json!({"name":"sample","version":"1.2.3"})
+    );
+    assert_eq!(
+        json_body(post("update_plugin", json!({"plugin":"sample"}))).await["status"],
+        0
+    );
+    let setting = json!({"plugin":"sample","key":"label"});
+    assert_eq!(
+        json_body(post("plugin_setting", setting.clone())).await["data"]["value"],
+        Value::Null
+    );
+    assert_eq!(
+        json_body(post(
+            "plugin_setting",
+            json!({"plugin":"sample","key":"label","value":""})
+        ))
+        .await["status"],
+        0
+    );
+    assert_eq!(
+        json_body(post("plugin_setting", setting.clone())).await["data"]["value"],
+        ""
+    );
+    assert_eq!(
+        json_body(post(
+            "plugin_setting",
+            json!({"plugin":"sample","key":"label","unset":true})
+        ))
+        .await["status"],
+        0
+    );
+    assert_eq!(
+        json_body(post("plugin_setting", setting)).await["data"]["value"],
+        Value::Null
+    );
+    let calls = site.app.calls.load(Ordering::Relaxed);
+    assert_ne!(
+        json_body(post(
+            "plugin_setting",
+            json!({"plugin":"sample","key":"label","unset":true,"value":"x"})
+        ))
+        .await["status"],
+        0
+    );
+    assert_ne!(
+        json_body(post("update_plugin", json!({"plugin":"../sample"}))).await["status"],
+        0
+    );
+    assert_eq!(site.app.calls.load(Ordering::Relaxed), calls);
     assert_eq!(
         post("bot_update", json!({})).send().await.unwrap().status(),
         StatusCode::NOT_IMPLEMENTED

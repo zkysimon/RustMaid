@@ -35,6 +35,8 @@ mod state;
 mod subscriptions;
 mod telemetry;
 mod web_views;
+pub use managers::bind_plugin_settings;
+pub use web_views::WebChange;
 
 pub(crate) fn item<'py>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
     dict.get_item(key)?
@@ -248,6 +250,10 @@ pub fn service_modules(
         }
     }
     managers::install(py, root, dialect, &modules, shared)?;
+    services.setattr(
+        "_command_prefix",
+        item(shared, "_management_instance")?.getattr("command_prefix")?,
+    )?;
     paste::install(&modules, shared, modify)?;
     commands::install(py, &modules, bridge, modify)?;
     telemetry::install(py, &modules, shared, modify)?;

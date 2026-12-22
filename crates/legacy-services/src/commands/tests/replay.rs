@@ -88,7 +88,7 @@ fn replay(app: &Path, worker: &Path, dialect: &str, observer: &str) -> Result<()
     let dir = instance(dialect, &format!("{PROBE}{observer}"))?;
     let root = dir.path();
     let outgoing = json!({"id":617,"chat_id":CHAT,"sender_id":101,"outgoing":true,"kind":"message",
-        "topic_id":29,"text":format!(",{dialect}:bridgehelp id"),"raw":{"self_id":101,"dc_id":2}});
+        "topic_id":29,"text":",bridgehelp id","raw":{"self_id":101,"dc_id":2}});
     let incoming = json!({"id":618,"chat_id":CHAT,"sender_id":303,"outgoing":false,"kind":"message",
         "topic_id":31,"text":"ordinary incoming","raw":{"self_id":101,"dc_id":2}});
     let expected = json!({"op":"edit","chat_id":CHAT,"message_id":617,"extra":{"topic_id":29}});
@@ -234,16 +234,15 @@ fn compare_connection(app: &Path, worker: &Path, dialect: &str) -> Result<()> {
             "kind": "message", "topic_id": 29, "text": text, "raw": {"self_id": OWNER, "dc_id": 2}
         })
     };
-    let imported = format!("/{dialect}:authorizedprobe");
     let events = [
-        event(799, OWNER, ",pm:sudo on"),
-        event(800, OWNER, ",pm:sudo add 303"),
-        event(801, OWNER, ",pm:sudo uaddp plugins.authorizedprobe 303"),
-        event(802, CALLER, "/pm:connection"),
-        event(803, CALLER, &imported),
-        event(804, OWNER, ",pm:sudo uaddp modules.connection 303"),
-        event(805, CALLER, "/pm:connection"),
-        event(806, CALLER, &imported),
+        event(799, OWNER, ",sudo on"),
+        event(800, OWNER, ",sudo add 303"),
+        event(801, OWNER, ",sudo uaddp plugins.authorizedprobe 303"),
+        event(802, CALLER, "/connection"),
+        event(803, CALLER, "/authorizedprobe"),
+        event(804, OWNER, ",sudo uaddp modules.connection 303"),
+        event(805, CALLER, "/connection"),
+        event(806, CALLER, "/authorizedprobe"),
     ];
     let action = |op: &str, message_id: i64| {
         json!({

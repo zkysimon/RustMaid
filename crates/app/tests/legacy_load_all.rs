@@ -72,6 +72,57 @@ async fn replay(root: &Path, texts: &[&str], expected_requests: usize) -> Result
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires the optional legacy host and the two pinned Telegram SDKs"]
+async fn shared_command_has_the_same_single_owner_for_every_prefix() -> Result<()> {
+    let instance = tempfile::tempdir()?;
+    let root = instance.path();
+    let plugins = root.join("plugins");
+    fs::create_dir(&plugins)?;
+    let data = root.join("data");
+    pagermaid_services::Services::open(&data)?.update_prefixes("add", &["!!".into()])?;
+    fs::write(
+        data.join("plugin_dialects.json"),
+        r#"{"alpha":"modify","beta":"pyro"}"#,
+    )?;
+    let source = r#"from pagermaid.listener import listener
+
+@listener(command="shared_probe")
+async def record(message):
+    with open("selected.log", "a", encoding="utf-8") as trace:
+        print(plugin_name, message.id, file=trace)
+"#;
+    for name in ["alpha", "beta"] {
+        fs::write(
+            plugins.join(format!("{name}.py")),
+            format!("plugin_name = {name:?}\n{source}"),
+        )?;
+    }
+    let commands = [
+        ",shared_probe",
+        "-shared_probe",
+        "\u{ff0c}shared_probe",
+        "!!shared_probe",
+    ];
+    for _ in 0..2 {
+        replay(root, &commands, 0).await?;
+    }
+    let trace = fs::read_to_string(root.join("selected.log"))?;
+    let owner = trace
+        .split_whitespace()
+        .next()
+        .context("no command callback")?;
+    assert!(matches!(owner, "alpha" | "beta"));
+    let expected: Vec<_> = (1..=commands.len())
+        .map(|id| format!("{owner} {id}"))
+        .collect();
+    assert_eq!(
+        trace.lines().collect::<Vec<_>>(),
+        [expected.as_slice(), expected.as_slice()].concat()
+    );
+    Ok(())
+}
+
 // Each dialect imports these functions from its actual module view.
 const PLUGIN: &str = r#"
 import asyncio
@@ -111,7 +162,7 @@ async def retiring():
     Path(f"{dialect}.pre").write_text(version)
     record("reload_pre")
 
-@listener(command="compatload")
+@listener(command="compatload_" + dialect)
 async def load_from_plugin(message):
     Path("plugins/inventory_only.py.disabled").touch()
     assert await load_all() is None
@@ -164,16 +215,18 @@ async fn legacy_load_all_then_reload_dispatches_each_handler_once() -> Result<()
         root.join("data/plugin_dialects.json"),
         r#"{"pyro_probe":"pyro","modify_probe":"modify"}"#,
     )?;
+    pagermaid_services::Services::open(root.join("data"))?
+        .update_prefixes("add", &["!!".into()])?;
     replay(
         root,
         &[
             "probe",
-            ",pyro:compatload",
-            "-modify:compatload",
+            "!!compatload_pyro",
+            "!!compatload_modify",
             "probe",
-            ",pyro:replace_probes",
+            ",replace_probes",
             "probe",
-            "-modify:compatload",
+            "!!compatload_modify",
             "probe",
         ],
         8,

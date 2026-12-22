@@ -19,9 +19,12 @@ use pagermaid_services::i18n::Catalog;
 use serde_json::{json, Value};
 
 pub use avoid::{is_local_operation, local_operation};
-pub use backup::confirm_backup_command;
+pub use backup::{confirm_backup_command, original_saved_text};
 pub use message::complete_saved_restart;
-pub use plugin_document::{read_plugin_document, send_plugin_document};
+pub use plugin_document::{
+    is_package_component, package_document_stem, read_package_document, read_plugin_document,
+    send_package_document, send_plugin_document,
+};
 pub use system_log::LogChat;
 
 pub const PLUGIN: &str = "@pagermaid-account";
@@ -90,13 +93,13 @@ const COMMANDS: &[(&str, &str, &str, bool)] = &[
     ),
     (
         "log",
-        "Send text or forward a reply to your log chat and remove the command.",
+        "Send text or forward a reply to your Saved Messages and remove the command.",
         "[text | reply]",
         false,
     ),
     (
         "uslog",
-        "Send text or forward a reply to your log chat.",
+        "Send text or forward a reply to your Saved Messages.",
         "[text | reply]",
         false,
     ),
@@ -228,7 +231,6 @@ fn profile_error(key: &'static str, fallback: impl Into<String>) -> anyhow::Erro
 struct Command<'a> {
     event: &'a Event,
     host: &'a dyn Host,
-    modify: bool,
     lang: Catalog,
 }
 
@@ -310,7 +312,6 @@ pub async fn invoke(
     let mut cmd = Command {
         event,
         host,
-        modify: reg["matched_prefix"] == "-",
         lang: Catalog::default(),
     };
     if event.id <= 0 || event.chat_id == 0 {
@@ -331,7 +332,9 @@ pub async fn invoke(
     if handler == "chat_rules" {
         return cmd.incoming_rules().await;
     }
-    if !cmd.owner() {
+    if !cmd.owner()
+        || (matches!(handler, "log" | "uslog") && cmd.self_id() != Some(event.sender_id))
+    {
         return Ok(None);
     }
     cmd.lang = host.language().await?;

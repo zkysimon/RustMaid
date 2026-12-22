@@ -200,16 +200,8 @@ pub(crate) fn check_alias(command: &str, spelling: &str) -> Result<()> {
     {
         return Err(invalid("Alias names must have a visible command spelling."));
     }
-    if spelling.starts_with('/')
-        || spelling.split_once(':').is_some_and(|(head, _)| {
-            ["pyro", "modify", "pm"]
-                .iter()
-                .any(|dialect| head.eq_ignore_ascii_case(dialect))
-        })
-    {
-        return Err(invalid(
-            "Alias spellings cannot start with a reserved command qualifier.",
-        ));
+    if spelling.starts_with('/') {
+        return Err(invalid("A leading / is reserved for sudo commands."));
     }
     Ok(())
 }
@@ -331,6 +323,18 @@ impl Services {
     /// Edit the owner's additional feeds under the same SQLite writer lock and
     /// file comparison as config.set. The catalog caller supplies a normalized URL.
     pub fn change_plugin_source(&self, url: &str, add_dialect: Option<&str>) -> Result<bool> {
+        self.edit_plugin_source(url, add_dialect.as_slice())
+    }
+
+    /// Register both formats of a probed mixed index in one configuration edit.
+    pub fn add_mixed_plugin_source(&self, url: &str, historical: &str) -> Result<bool> {
+        if !matches!(historical, "pyro" | "modify") {
+            return Err(invalid("Expected pyro or modify."));
+        }
+        self.edit_plugin_source(url, &[historical, "native"])
+    }
+
+    fn edit_plugin_source(&self, url: &str, kinds: &[&str]) -> Result<bool> {
         const KEY: &str = "plugin_catalog_remotes";
         self.write(|_| {
             self.with_config(true, |config| {
@@ -340,18 +344,26 @@ impl Services {
                     .map(|v| serde_json::from_value(v.clone()))
                     .transpose()?
                     .unwrap_or_default();
-                let position = rows
-                    .iter()
-                    .position(|(s, _)| s.trim_end_matches('/') == url.trim_end_matches('/'));
-                match (add_dialect, position) {
-                    (Some(d @ ("pyro" | "modify")), None) => {
-                        rows.push((url.to_owned(), d.to_owned()))
+                let same_url = |s: &str| s.trim_end_matches('/') == url.trim_end_matches('/');
+                let before = rows.len();
+                if kinds.is_empty() {
+                    rows.retain(|(s, _)| !same_url(s));
+                } else {
+                    for &kind in kinds {
+                        if !matches!(kind, "pyro" | "modify" | "native") {
+                            return Err(invalid("Expected pyro, modify or native."));
+                        }
+                        // Keep the first historical dialect chosen for this URL.
+                        let exists = rows
+                            .iter()
+                            .any(|(s, old)| same_url(s) && (old == "native") == (kind == "native"));
+                        if !exists {
+                            rows.push((url.to_owned(), kind.to_owned()));
+                        }
                     }
-                    (None, Some(i)) => {
-                        rows.remove(i);
-                    }
-                    (Some("pyro" | "modify"), Some(_)) | (None, None) => return Ok(false),
-                    _ => return Err(invalid("Expected pyro or modify.")),
+                }
+                if rows.len() == before {
+                    return Ok(false);
                 }
                 config.update(KEY, Some(&serde_json::to_value(rows)?))
             })

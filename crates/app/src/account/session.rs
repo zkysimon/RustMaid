@@ -8,6 +8,7 @@ pub(super) trait Session: Send + Sync {
     async fn probe(&mut self) -> Result<Option<i64>>;
     async fn start(&mut self, output: mpsc::Sender<Event>) -> Result<(i64, Pump)>;
     async fn login(&mut self, operation: &str, params: &Value) -> Result<LoginState>;
+    async fn migrate_to_dc(&mut self, dc: i32) -> Result<std::net::SocketAddr>;
     async fn execute(&self, action: Action) -> Result<Value>;
     async fn logout(&self) -> Result<()>;
     async fn disconnect(&mut self) -> Result<()>;
@@ -86,6 +87,10 @@ impl Session for LiveSession {
             "passkey" => account.sign_in_passkey(params).await?,
             _ => bail!("Unsupported Telegram login operation"),
         })
+    }
+
+    async fn migrate_to_dc(&mut self, dc: i32) -> Result<std::net::SocketAddr> {
+        Ok(self.connection()?.migrate_to_dc(dc).await?)
     }
 
     async fn execute(&self, action: Action) -> Result<Value> {

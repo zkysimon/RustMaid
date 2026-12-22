@@ -50,7 +50,7 @@ fn registered_commands_keep_their_owner_and_sudo_boundaries() -> Result<()> {
     }
     s.set_sudo_member(42, true)?;
     s.set_sudo_enabled(true)?;
-    let sudo_time = s.handle(&packet("/pm:time UTC", false))?;
+    let sudo_time = s.handle(&packet("/time UTC", false))?;
     assert_eq!(sudo_time.len(), 1);
     assert_eq!(sudo_time[0].op, "reply");
     assert_eq!(sudo_time[0].extra["topic_id"], 17);

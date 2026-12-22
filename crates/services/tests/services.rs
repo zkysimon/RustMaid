@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::Result;
 use pagermaid_model::Event;
+use pagermaid_router::{Dialect, Registration, Router};
 use pagermaid_services::{builtin_registrations, Services};
 use rusqlite::{params, Connection};
 use serde_json::json;
@@ -156,7 +157,94 @@ fn legacy_user_chat_roles_denials_and_owner_only_prefix_survive_restart() -> Res
 }
 
 #[test]
-fn builtin_actions_check_qualification_arguments_forwarding_and_live_configuration() -> Result<()> {
+fn help_uses_the_selected_command_owner_before_checking_sudo_grants() -> Result<()> {
+    let dir = tempdir()?;
+    let services = Services::open(dir.path())?;
+    services.update_prefixes("add", &["!!".into()])?;
+    let language = services.language()?;
+    let mut catalog = builtin_registrations();
+    let plugin = |dialect, name: &str, label: &str| {
+        let mut row = Registration::command(dialect, label, name, name);
+        row.metadata.insert("description".into(), label.into());
+        row
+    };
+    let mut other = plugin(Dialect::Modify, "flip", "Modify implementation");
+    other.permission = Some("plugins.alternate_flip".into());
+    catalog.extend([
+        other,
+        plugin(Dialect::Pyro, "flip", "Pyro implementation"),
+        plugin(Dialect::Pyro, "ping", "Legacy ping"),
+    ]);
+    let help = |prefix: &str, name: &str, rows: &[Registration]| -> Result<String> {
+        let text = format!("{prefix}help {name}");
+        let packet = event(text.trim_end(), prefix != "/", 42, -7);
+        Ok(services.invoke_builtin(&packet, "help", name, rows)?[0]
+            .text
+            .clone())
+    };
+    assert!(help(",", "ping", &catalog)?.contains("modules.ping"));
+    catalog.push(plugin(Dialect::Pm, "ping", "Native ping"));
+    let router = Router::new(services.router_config(None, &catalog)?, catalog.clone())?;
+    let selected = router
+        .route(&event(",flip", true, 42, -7))
+        .next()
+        .unwrap()
+        .registration;
+    for prefix in ["-", ",", "!!", "\u{ff0c}"] {
+        let packet = event(&format!("{prefix}flip"), true, 42, -7);
+        let matches: Vec<_> = router
+            .route(&packet)
+            .map(|call| call.registration)
+            .collect();
+        assert_eq!(matches, [selected.clone()]);
+        assert!(help(prefix, "flip", &catalog)?.contains(&selected.plugin));
+        assert!(help(prefix, "ping", &catalog)?.contains("Native ping"));
+    }
+    let list = help(",", "", &catalog)?;
+    assert_eq!(
+        list.lines().next().unwrap(),
+        format!("{}: flip, ping", language.text("help_list", "Commands"))
+    );
+
+    services.set_sudo_member(42, true)?;
+    services.set_sudo_enabled(true)?;
+    for grant in [
+        "modules.help",
+        "modules.ping",
+        "plugins.flip",
+        "plugins.alternate_flip",
+        "-plugins.ping",
+    ] {
+        services.set_permission("42", grant, true)?;
+    }
+    assert!(help("/", "flip", &catalog)?.contains(&selected.plugin));
+    assert_eq!(
+        help("/", "ping", &catalog)?,
+        language.text("help_no_permission", "Unknown or unavailable command.")
+    );
+    assert_eq!(
+        help("/", "", &catalog)?.lines().next().unwrap(),
+        format!("{}: flip", language.text("help_list", "Commands"))
+    );
+    services.set_permission(
+        "42",
+        &format!("-{}", selected.permission_name().unwrap()),
+        true,
+    )?;
+    assert_eq!(
+        help("/", "flip", &catalog)?,
+        language.text("help_no_permission", "Unknown or unavailable command.")
+    );
+    assert!(!help("/", "", &catalog)?
+        .lines()
+        .next()
+        .unwrap()
+        .contains("flip"));
+    Ok(())
+}
+
+#[test]
+fn builtin_actions_check_prefix_arguments_forwarding_and_live_configuration() -> Result<()> {
     let dir = tempdir()?;
     let s = Services::open(dir.path())?;
     let owner = |body| event(body, true, 11, -900);
@@ -165,9 +253,8 @@ fn builtin_actions_check_qualification_arguments_forwarding_and_live_configurati
     assert!(action.text.contains("!pprefix"));
     assert!(s.handle(&owner(",ping"))?.is_empty());
     assert!(s.handle(&owner("!prefix reset"))?.is_empty()); // !p is the longest prefix.
-    assert!(s.handle(&owner("!pyro:ping"))?.is_empty());
-    assert!(s.handle(&owner("!modify:ping"))?.is_empty());
-    assert_eq!(s.handle(&owner("!ppm:ping"))?[0].text, "Pong!");
+    assert!(s.handle(&owner("!ping"))?.is_empty()); // !p consumes the start of ping.
+    assert_eq!(s.handle(&owner("!pping"))?[0].text, "Pong!");
     assert!(s
         .invoke_builtin(
             &owner("!phelp"),
@@ -221,6 +308,44 @@ fn invalid_prefix_recovery_and_invalid_policy_import_are_nondestructive() -> Res
     assert_ne!(
         s.legacy_get_raw("pagermaid.command_prefixes")?.unwrap(),
         b"broken"
+    );
+    Ok(())
+}
+
+#[test]
+fn changing_plugin_sources_preserves_other_urls_and_both_kinds_of_a_mixed_feed() -> Result<()> {
+    let dir = tempdir()?;
+    let services = Services::open(dir.path())?;
+    let mixed = "https://mixed.example/";
+    let old = "https://old.example/";
+    let primary = json!({"pyro": old, "native": "https://primary.example/"});
+    services.set_config("plugin_sources", &primary)?;
+    assert!(services.change_plugin_source(old, Some("modify"))?);
+    assert!(services.change_plugin_source(mixed, Some("native"))?);
+    assert!(!services.change_plugin_source(mixed.trim_end_matches('/'), Some("native"))?);
+    assert!(services.add_mixed_plugin_source(mixed, "pyro")?);
+    assert!(!services.add_mixed_plugin_source(mixed, "modify")?);
+    assert!(services
+        .add_mixed_plugin_source(mixed, "unrecognized")
+        .is_err());
+    assert!(!services.change_plugin_source(mixed, Some("modify"))?);
+    assert!(services
+        .change_plugin_source(mixed, Some("unknown"))
+        .is_err());
+    let services = Services::open(dir.path())?;
+    assert_eq!(
+        services.config()?["plugin_catalog_remotes"],
+        json!([[old, "modify"], [mixed, "native"], [mixed, "pyro"]])
+    );
+    assert!(services.change_plugin_source(mixed.trim_end_matches('/'), None)?);
+    assert!(!services.change_plugin_source(mixed, None)?);
+    let config = services.config()?;
+    assert_eq!(config["plugin_catalog_remotes"], json!([[old, "modify"]]));
+    assert_eq!(config["plugin_sources"], primary);
+    assert!(services.add_mixed_plugin_source(mixed, "modify")?);
+    assert_eq!(
+        services.config()?["plugin_catalog_remotes"],
+        json!([[old, "modify"], [mixed, "modify"], [mixed, "native"]])
     );
     Ok(())
 }
@@ -405,7 +530,7 @@ fn scoped_group_changes_preserve_the_other_marked_chat_and_invalid_changes_roll_
     assert!(s
         .replace_aliases(&BTreeMap::from([
             ("a".into(), "b".into()),
-            ("z".into(), "pm:ping".into()),
+            ("z".into(), "/ping".into()),
         ]))
         .is_err());
     assert_eq!(before, s.aliases()?);

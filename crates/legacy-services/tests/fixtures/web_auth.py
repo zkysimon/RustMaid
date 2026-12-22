@@ -50,6 +50,10 @@ async def exercise():
     global issued, reissued, short_reissued
     assert inspect.iscoroutinefunction(login.login)
     assert login.login is login.login
+    params = inspect.signature(login.login).parameters
+    assert list(params) == ["user"] and params["user"].annotation is login.UserModel
+    assert params["user"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert params["user"].default is inspect.Parameter.empty
     assert login.UserModel(password=None).password is None
     try:
         login.UserModel(password=["invalid"])
@@ -62,7 +66,7 @@ async def exercise():
     assert inspect.iscoroutinefunction(policy) and policy is utils._request_policy
     assert inspect.signature(policy).parameters["request"].annotation is Request
     app = FastAPI(dependencies=[Depends(policy)])
-    app.post("/login")(login.login)
+    app.include_router(login.route)
     dependency = utils.authentication()
     record = {}
     entered = asyncio.Event()
@@ -95,9 +99,13 @@ async def exercise():
         await asyncio.Event().wait()
 
     public_app = FastAPI()
-    public_app.post("/login")(public["login"].login)
+    public_app.include_router(public["login"].route)
     public_app.get("/read", dependencies=[public["utils"].authentication()])(lambda: True)
-    params = app.openapi()["paths"]["/read"]["get"]["parameters"]
+    schema = app.openapi()["paths"]
+    sign_in_schema = schema["/login"]["post"]
+    assert not sign_in_schema.get("parameters")
+    assert sign_in_schema["requestBody"]["content"]["application/json"]["schema"]["$ref"].endswith("/UserModel")
+    params = schema["/read"]["get"]["parameters"]
     assert {(p["name"], p["in"], p["required"]) for p in params} == {
         ("token", "header", False), ("token_ck", "cookie", False)
     }
@@ -144,6 +152,20 @@ async def exercise():
     else:
         raise AssertionError("one-argument login requires a guarded request")
 
+
+    candidate = Request({"type": "http", "method": "POST", "path": "/login", "headers": []})
+    try:
+        await login.login(login.UserModel(password=password), request=candidate)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("the public login takes only user")
+    try:
+        await login.route.routes[0].endpoint(user=login.UserModel(password=password), request=candidate)
+    except HTTPException as exc:
+        assert exc.status_code == 403
+    else:
+        raise AssertionError("HTTP adapter accepted a direct call")
 
     public["config"].WEB_SECRET_KEY = password
     status, _, _ = await request(public_app, "GET", "/read", headers=[session])

@@ -11,13 +11,15 @@ use pyo3::{
     types::{PyDict, PyList, PyString},
 };
 
-use crate::{annotate, insert_module, item, new_module};
+use crate::{annotate, commands::DiagnosticInput, insert_module, item, new_module};
+use pagermaid_services::diagnostics;
 
 mod account_login;
 mod auth;
 mod html;
 mod login;
 mod management;
+pub use management::WebChange;
 mod pages;
 mod routes;
 #[cfg(test)]
@@ -129,6 +131,28 @@ fn group_failure(error: &Bound<'_, PyAny>) -> PyResult<Py<PyDict>> {
     Ok(reply.unbind())
 }
 
+/// These are in-process plugin imports. routes::install has its own explicit route list.
+fn diagnostic_stream<'py>(
+    py: Python<'py>,
+    input: DiagnosticInput,
+    read: fn(&str) -> Result<String, diagnostics::Error>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if input.0.as_deref() == Ok("") {
+        return Ok(PyString::new(py, "无效命令").into_any());
+    }
+    let output = input
+        .0
+        .and_then(|s| read(&s))
+        .unwrap_or_else(diagnostics::Error::report);
+    // split (rather than lines) also yields the historical final blank chunk after print.
+    let chunks = PyList::empty(py);
+    for line in output.split('\n') {
+        chunks.append(format!("{line}\n"))?;
+    }
+    py.import("starlette.responses")?
+        .call_method1("StreamingResponse", (chunks.try_iter()?,))
+}
+
 #[pyclass(frozen)]
 struct Views {
     bridge: Py<PyAny>,
@@ -157,6 +181,16 @@ impl Views {
 
 #[pymethods]
 impl Views {
+    #[pyo3(signature=(cmd=DiagnosticInput::default()), text_signature="($self, cmd='')")]
+    fn run_cmd<'py>(&self, py: Python<'py>, cmd: DiagnosticInput) -> PyResult<Bound<'py, PyAny>> {
+        diagnostic_stream(py, cmd, diagnostics::capture)
+    }
+
+    #[pyo3(signature=(cmd=DiagnosticInput::default()), text_signature="($self, cmd='')")]
+    fn run_sh<'py>(&self, py: Python<'py>, cmd: DiagnosticInput) -> PyResult<Bound<'py, PyAny>> {
+        diagnostic_stream(py, cmd, diagnostics::shell)
+    }
+
     fn status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.query(py, "status")
     }
@@ -217,6 +251,7 @@ pub(crate) fn install(
 ) -> PyResult<()> {
     let glue = item(modules, "pagermaid.static")?.getattr("_async")?;
     let web = new_module(py, "pagermaid.web")?;
+    web.setattr("_bridge", bridge)?;
     web.setattr(
         "__doc__",
         "Static Web resources, instance queries and account initialization for legacy plugins.",
@@ -238,7 +273,7 @@ pub(crate) fn install(
     )?;
     let functions: &[(&str, &[&str])] = &[
         ("help", &["get_help"]),
-        ("status", &["status", "runtime_health"]),
+        ("status", &["status", "runtime_health", "run_cmd", "run_sh"]),
         (
             "command_alias",
             &["get_command_alias", "test_command_alias"],
@@ -252,12 +287,13 @@ pub(crate) fn install(
             let func = glue.call_method1("coroutine", (views.getattr(name)?,))?;
             func.setattr("__module__", module.name()?)?;
             func.setattr("__qualname__", name)?;
-            if name == "test_command_alias" {
-                annotate(
-                    &func,
-                    Some(("message", py.get_type::<PyString>().as_any())),
-                    None,
-                )?;
+            let parameter = match name {
+                "test_command_alias" => Some("message"),
+                "run_cmd" | "run_sh" => Some("cmd"),
+                _ => None,
+            };
+            if let Some(arg) = parameter {
+                annotate(&func, Some((arg, py.get_type::<PyString>().as_any())), None)?;
             }
             module.setattr(name, func)?;
         }

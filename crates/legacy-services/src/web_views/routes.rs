@@ -3,11 +3,9 @@
 use std::net::IpAddr;
 
 use pyo3::{
-    exceptions::{
-        PyAttributeError, PyNotImplementedError, PyPermissionError, PyRuntimeError, PyValueError,
-    },
+    exceptions::{PyAttributeError, PyPermissionError, PyRuntimeError, PyValueError},
     prelude::*,
-    types::{PyDict, PyList, PyModule},
+    types::{PyDict, PyFunction, PyList, PyModule},
 };
 
 use crate::{
@@ -72,8 +70,17 @@ fn native_endpoints(leaf: &str) -> &'static [(&'static str, &'static str, &'stat
             ),
             ("post", "/clear_ignore_group", "clear_ignore_group"),
         ],
+        "bot_info" => &[
+            ("post", "/bot_restart", "bot_restart"),
+            ("post", "/bot_update", "bot_update"),
+        ],
         "plugin" => &[
             ("get", "/get_remote_plugins", "get_remote_plugins"),
+            (
+                "post",
+                "/set_remote_plugin_status",
+                "set_remote_plugin_status",
+            ),
             (
                 "post",
                 "/set_local_plugin_status",
@@ -93,6 +100,148 @@ fn native_endpoints(leaf: &str) -> &'static [(&'static str, &'static str, &'stat
         ],
         _ => &[],
     }
+}
+
+pub(super) fn sensitive(view: &str) -> bool {
+    matches!(
+        view,
+        "bot_restart" | "bot_update" | "set_remote_plugin_status"
+    )
+}
+
+// Only the APIRoute wrapping an installed endpoint binds this object. A
+// plugin-created Request or a copied context after dispatch has no authority.
+#[pyclass]
+struct ActiveRoute {
+    view: &'static str,
+    submitted: bool,
+    request: Option<Py<PyAny>>,
+    context: Py<PyAny>,
+    token: Option<Py<PyAny>>,
+}
+
+#[pymethods]
+impl ActiveRoute {
+    fn __enter__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        let route = slf.borrow();
+        if route.token.is_some() || route.request.is_none() {
+            return Err(PyPermissionError::new_err("Inactive Web route"));
+        }
+        let token = route.context.bind(slf.py()).call_method1("set", (slf,))?;
+        drop(route);
+        slf.borrow_mut().token = Some(token.unbind());
+        Ok(())
+    }
+
+    fn __exit__(
+        &mut self,
+        py: Python<'_>,
+        _ty: &Bound<'_, PyAny>,
+        _err: &Bound<'_, PyAny>,
+        _traceback: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        self.request = None;
+        if let Some(token) = self.token.take() {
+            self.context.bind(py).call_method1("reset", (token,))?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn request_context<'py>(shared: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
+    if let Some(context) = shared.get_item("_web_dispatch")? {
+        return Ok(context);
+    }
+    let context = shared
+        .py()
+        .import("contextvars")?
+        .call_method1("ContextVar", ("pagermaid_web_dispatch",))?;
+    shared.set_item("_web_dispatch", &context)?;
+    Ok(context)
+}
+
+fn active_route<'py>(context: &Bound<'py, PyAny>, view: &str) -> PyResult<Bound<'py, ActiveRoute>> {
+    let denied = || PyPermissionError::new_err("This view requires its original HTTP request");
+    let route = context
+        .call_method1("get", (context.py().None(),))?
+        .downcast_into::<ActiveRoute>()
+        .map_err(|_| denied())?;
+    if route.borrow().view != view || route.borrow().request.is_none() {
+        return Err(denied());
+    }
+    Ok(route)
+}
+
+pub(super) fn current_request<'py>(
+    context: &Bound<'py, PyAny>,
+    view: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let active = active_route(context, view)?;
+    let route = active.borrow();
+    Ok(route
+        .request
+        .as_ref()
+        .expect("live route")
+        .bind(context.py())
+        .clone())
+}
+
+pub(super) fn claim_change(context: &Bound<'_, PyAny>, view: &str) -> PyResult<()> {
+    let route = active_route(context, view)?;
+    if std::mem::replace(&mut route.borrow_mut().submitted, true) {
+        return Err(PyPermissionError::new_err("Web change already submitted"));
+    }
+    Ok(())
+}
+
+// Function attributes can be copied by decorators. A registration belongs
+// only to the installed function and cannot be constructed by a plugin.
+#[pyclass(frozen)]
+struct Registration {
+    view: &'static str,
+    context: Py<PyAny>,
+    endpoint: Py<PyAny>,
+}
+
+const REGISTRATION: &str = "_pagermaid_console_route";
+
+fn register_dispatch(
+    views: &Bound<'_, PyDict>,
+    endpoint: &Bound<'_, PyAny>,
+    view: &'static str,
+) -> PyResult<()> {
+    let py = views.py();
+    let registration = Registration {
+        view,
+        context: item(views, "_web_dispatch")?.unbind(),
+        endpoint: py
+            .import("weakref")?
+            .call_method1("ref", (endpoint,))?
+            .unbind(),
+    };
+    endpoint.setattr(REGISTRATION, Py::new(py, registration)?)
+}
+
+#[pyfunction]
+fn enter_route(registration: &Registration, request: &Bound<'_, PyAny>) -> PyResult<ActiveRoute> {
+    let py = request.py();
+    let endpoint = registration.endpoint.bind(py).call0()?;
+    let scope = request.getattr("scope")?.downcast_into::<PyDict>()?;
+    if endpoint.is_none()
+        || !scope
+            .get_item("endpoint")?
+            .is_some_and(|matched| matched.is(&endpoint))
+        || !item(&scope, "method")?.eq("POST")?
+    {
+        return Err(denied(request.py(), "Original console route required"));
+    }
+    Ok(ActiveRoute {
+        context: registration.context.clone_ref(py),
+        view: registration.view,
+        submitted: false,
+        request: Some(request.clone().unbind()),
+        token: None,
+    })
 }
 
 fn denied(py: Python<'_>, detail: &str) -> PyErr {
@@ -210,6 +359,9 @@ fn register_native<'py>(
         endpoint.setattr("__name__", name)?;
         endpoint.setattr("__qualname__", name)?;
         endpoint.setattr("__module__", format!("{API}.{leaf}"))?;
+        if sensitive(name) {
+            register_dispatch(views, &endpoint, name)?;
+        }
         router
             .call_method(verb, (path,), Some(&options))?
             .call1((endpoint,))?;
@@ -298,16 +450,22 @@ fn private_error(error: &Bound<'_, PyAny>) -> PyResult<()> {
 fn handle_request<'py>(
     glue: &Bound<'py, PyAny>,
     original: &Bound<'py, PyAny>,
+    scope: &Bound<'py, PyAny>,
     request: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = glue.py();
-    glue.call_method1(
+    let options = PyDict::new(py);
+    if !scope.is_none() {
+        options.set_item("context", scope.call1((request,))?)?;
+    }
+    glue.call_method(
         "then",
         (
             original.call1((request,))?,
             wrap_pyfunction!(private_response, py)?,
             wrap_pyfunction!(private_error, py)?,
         ),
+        Some(&options),
     )
 }
 
@@ -322,11 +480,33 @@ fn get_route_handler<'py>(
         .getattr("APIRoute")?
         .call_method1("get_route_handler", (instance,))?;
     let glue = web.getattr("_glue")?;
-    let partial = py.import("functools")?.call_method1(
-        "partial",
-        (wrap_pyfunction!(handle_request, py)?, &glue, original),
-    )?;
-    glue.call_method1("coroutine", (partial,))
+    let partial = py.import("functools")?.getattr("partial")?;
+    let endpoint = instance.getattr("endpoint")?;
+    let registration = match endpoint.downcast::<PyFunction>() {
+        Ok(function) => function
+            .getattr("__dict__")?
+            .downcast_into::<PyDict>()?
+            .get_item(REGISTRATION)?,
+        Err(_) => None,
+    };
+    let scope = if let Some(registration) =
+        registration.and_then(|value| value.downcast_into::<Registration>().ok())
+    {
+        let enter = partial.call1((wrap_pyfunction!(enter_route, py)?, registration))?;
+        let manager = py
+            .import("contextlib")?
+            .call_method1("asynccontextmanager", (glue.getattr("scoped_dependency")?,))?;
+        partial.call1((manager, enter))?
+    } else {
+        py.None().into_bound(py)
+    };
+    let handle = partial.call1((
+        wrap_pyfunction!(handle_request, py)?,
+        &glue,
+        original,
+        scope,
+    ))?;
+    glue.call_method1("coroutine", (handle,))
 }
 
 fn route_class<'py>(web: &Bound<'py, PyModule>) -> PyResult<Bound<'py, PyAny>> {
@@ -380,9 +560,14 @@ fn router<'py>(module: &Bound<'py, PyModule>, html: bool) -> PyResult<Bound<'py,
         authenticate_extensions(&router, &views)?;
     }
     for &(verb, path, handler) in endpoints(leaf, html) {
-        router
-            .call_method1(verb, (path,))?
-            .call1((module.getattr(handler)?,))?;
+        let endpoint = if leaf == "login" {
+            let endpoint = super::auth::http_login(module)?;
+            register_dispatch(&views, &endpoint, handler)?;
+            endpoint
+        } else {
+            module.getattr(handler)?
+        };
+        router.call_method1(verb, (path,))?.call1((endpoint,))?;
     }
     if leaf == "login" {
         authenticate_extensions(&router, &views)?;
@@ -629,20 +814,35 @@ fn guard_bind(
     Ok(())
 }
 
-fn lifecycle_unavailable() -> PyErr {
-    PyNotImplementedError::new_err("The Rust supervisor owns the console listener. This worker has no authorized console lifecycle operation.")
+fn lifecycle_call<'py>(module: &Bound<'py, PyModule>, method: &str) -> PyResult<Bound<'py, PyAny>> {
+    let call = module
+        .getattr("_bridge")
+        .and_then(|bridge| bridge.getattr("wire"))
+        .and_then(|wire| wire.getattr(method))
+        .map_err(|error| {
+            if error.is_instance_of::<PyAttributeError>(module.py()) {
+                PyPermissionError::new_err("Web lifecycle requires the current managed Rust host")
+            } else {
+                error
+            }
+        })?;
+    call.call0()
 }
 
 #[pyfunction(pass_module, text_signature = "($module, self)")]
-fn start(module: &Bound<'_, PyModule>, _instance: &Bound<'_, PyAny>) -> PyResult<()> {
-    if module
+fn start<'py>(
+    module: &Bound<'py, PyModule>,
+    instance: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if !module
         .getattr("Config")?
         .getattr("WEB_ENABLE")?
         .is_truthy()?
     {
-        return Err(lifecycle_unavailable());
+        return Ok(module.py().None().into_bound(module.py()));
     }
-    Ok(())
+    init_web(module, instance)?;
+    lifecycle_call(module, "web_start")
 }
 
 #[pyfunction(pass_module, text_signature = "($module, self)")]
@@ -652,7 +852,7 @@ fn stop(module: &Bound<'_, PyModule>, instance: &Bound<'_, PyAny>) -> PyResult<(
         .getattr("WEB_ENABLE")?
         .is_truthy()?
     {
-        return Err(lifecycle_unavailable());
+        lifecycle_call(module, "web_stop")?;
     }
     instance.getattr("shutdown_event")?.call_method0("set")?;
     Ok(())
@@ -663,7 +863,7 @@ fn web_type<'py>(module: &Bound<'py, PyModule>) -> PyResult<Bound<'py, PyAny>> {
     let glue = module.getattr("_glue")?;
     let attrs = PyDict::new(py);
     attrs.set_item("__module__", WEB)?;
-    attrs.set_item("__doc__", "Plugin FastAPI view of the instance. The host may declare app.state.requires_private_web_key=False for a verified loopback listener. The Rust supervisor owns listener startup and shutdown.")?;
+    attrs.set_item("__doc__", "Plugin FastAPI view of the instance. The host may declare app.state.requires_private_web_key=False for a verified loopback listener. The Rust supervisor owns the listener. Its start and stop operations require the current worker and an active account-owner callback.")?;
     let init = constructor(&glue, &wrap_pyfunction!(init, module)?)?;
     init.setattr("__qualname__", "Web.__init__")?;
     attrs.set_item("__init__", init)?;
@@ -717,11 +917,12 @@ pub(super) fn install<'py>(
     };
     let first = views.is_empty();
     if first {
+        views.set_item("_web_dispatch", request_context(shared)?)?;
         views.set_item("_native_handlers", PyDict::new(py))?;
         views.set_item("_native_bind", api.getattr("_management_request")?)?;
     }
     export(&web, &item(modules, "pagermaid.config")?, &["Config"])?;
-    api.setattr("__doc__", "Instance queries and account-page templates use the worker login session. Management and Telegram sign-in at their canonical /pagermaid/api paths require the running native console's own credential. Remote plugin installation, update and restart belong to the native console.")?;
+    api.setattr("__doc__", "Instance queries and account-page templates use the worker login session. Management and Telegram sign-in at their canonical /pagermaid/api paths require the running native console's own credential. This includes remote plugin changes, application update and restart.")?;
     export(
         &api,
         &item(modules, "pagermaid.web.api.utils")?,

@@ -6,6 +6,7 @@ mod backend;
 mod legacy;
 mod log;
 mod pages;
+pub mod web_lifecycle;
 pub use auth::validate_bind_host;
 pub use legacy::LegacyConsole;
 pub use log::instance_log_tail;
@@ -123,6 +124,14 @@ pub async fn serve(
 
 pub async fn serve_routes(
     listener: TcpListener,
+    routes: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), WebError> {
+    serve_on(listener, routes, shutdown).await
+}
+
+async fn serve_on(
+    listener: impl axum::serve::Listener<Addr = SocketAddr>,
     routes: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), WebError> {

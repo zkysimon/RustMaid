@@ -347,7 +347,7 @@ mod tests {
                 .iter()
                 .find(|row| row["plugin"] == BUILTINS && row["handler"] == name)
                 .unwrap();
-            let text = format!("-pm:{name} {arguments}");
+            let text = format!("-{name} {arguments}");
             let event = packet(text.trim_end(), true)?;
             let result = builtins.invoke(row, &event, arguments, &generation).await?;
             assert!(result.handled);

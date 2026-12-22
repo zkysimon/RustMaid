@@ -3,15 +3,12 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
-#[command(
-    version,
-    about = "Telegram userbot with native, Pyro and Modify plugins"
-)]
+#[command(version, about = "Telegram userbot with installable packages")]
 pub struct Cli {
     /// Instance containing data/config.yml and plugins/.
     #[arg(long, env = "PAGERMAID_ROOT", default_value = ".", global = true)]
     pub root: PathBuf,
-    /// Optional executable that loads Python plugins; located beside rustmaid by default.
+    /// Optional package worker executable. Defaults to the worker beside rustmaid.
     #[arg(long, env = "PAGERMAID_LEGACY_HOST", global = true)]
     pub legacy_host: Option<PathBuf>,
     #[command(subcommand)]
@@ -27,6 +24,12 @@ pub enum Command {
     Init,
     /// Run the account, dispatcher and configured Web interface.
     Run,
+    /// Update RustMaid and its installed release components.
+    Update {
+        /// Return to the previous verified release without downloading anything.
+        #[arg(long)]
+        rollback: bool,
+    },
     /// Replay decoded updates locally with the same dispatcher used online.
     Replay {
         /// One JSON event per line, or "-" for standard input.
@@ -35,13 +38,15 @@ pub enum Command {
         #[arg(long)]
         responses: Option<PathBuf>,
     },
-    /// List registered commands and listeners from all enabled plugin systems.
-    Plugins,
-    /// Manage locally installed plugins.
-    Plugin {
+    /// Install and manage packages and their software sources.
+    #[command(alias = "plugin")]
+    Apt {
         #[command(subcommand)]
-        operation: PluginCommand,
+        operation: AptCommand,
     },
+    /// Print the complete local package report.
+    #[command(hide = true, override_usage = "rustmaid apt status --json [OPTIONS]")]
+    Plugins,
     /// Create a local archive of this stopped instance.
     Backup { archive: PathBuf },
     /// Restore a local archive into this stopped instance.
@@ -49,20 +54,47 @@ pub enum Command {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum PluginCommand {
-    /// Install a native package directory or a historical .py file.
-    Install { source: PathBuf },
-    /// Enable an installed plugin, e.g. pm:ping or legacy:hello.
+pub enum AptCommand {
+    /// Install packages by name or install one local package file or directory.
+    #[command(alias = "move")]
+    Install {
+        #[arg(required = true, value_name = "NAME_OR_PATH")]
+        targets: Vec<PathBuf>,
+    },
+    /// Show the state of each local package.
+    Status {
+        /// Include registrations and load errors in the full JSON report.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Load the installed packages and validate their registrations.
+    Reload,
+    /// List installed packages and packages available from configured sources.
+    List,
+    /// Search available packages by name.
+    Search { query: String },
+    /// Show details for a package.
+    Show { name: String },
+    /// Print a rustmaid apt install command for packages that can be reinstalled by name.
+    Export,
+    /// Export an installed package to a file.
+    Upload { name: String },
+    /// Update the named packages, or all installed packages with a source when no name is given.
+    Update {
+        #[arg(value_name = "NAME")]
+        names: Vec<String>,
+    },
+    /// Enable an installed package.
     Enable { name: String },
-    /// Disable an installed plugin while preserving its files.
+    /// Disable an installed package while preserving its files.
     Disable { name: String },
-    /// Uninstall plugin files from this instance.
+    /// Uninstall a package from this instance.
     Remove { name: String },
-    /// Read or change a native plugin setting.
+    /// Read or change a package setting.
     Setting {
-        /// Installed native plugin ID, e.g. pm:services-test.
+        /// Installed package name.
         plugin: String,
-        /// Key exposed through the plugin's setting-get import.
+        /// Setting key.
         key: String,
         /// New string value. Omit to print the current value as JSON.
         value: Option<String>,
@@ -70,10 +102,26 @@ pub enum PluginCommand {
         #[arg(long, conflicts_with = "value")]
         unset: bool,
     },
-    /// Search the configured Pyro and Modify catalogs.
-    Search { query: String },
-    /// Install a named remote plugin, e.g. modify:hyperlink.
+    /// List, add or delete package sources.
+    Source {
+        #[command(subcommand)]
+        operation: Option<SourceCommand>,
+    },
+    /// Install a package by name.
+    #[command(hide = true, override_usage = "rustmaid apt install [OPTIONS] <NAME>")]
     Fetch { name: String },
-    /// Update an already installed catalog plugin.
-    Update { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SourceCommand {
+    /// List configured sources.
+    List,
+    /// Validate and add a source URL.
+    Add {
+        url: String,
+        #[arg(hide = true, value_parser = ["native", "pyro", "modify"])]
+        kind: Option<String>,
+    },
+    /// Delete a custom source URL.
+    Del { url: String },
 }

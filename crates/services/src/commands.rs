@@ -189,6 +189,32 @@ struct Context<'a> {
     prefix: String,
 }
 
+/// Select a usable prefix for a command example or a reconstructed framework call.
+pub fn command_example_prefix<'a>(
+    preferred: &str,
+    spelling: &str,
+    prefixes: &'a [String],
+) -> &'a str {
+    if preferred == "/" {
+        return "/";
+    }
+    let prefix = prefixes
+        .iter()
+        .find(|p| p.as_str() == preferred)
+        .or_else(|| prefixes.iter().find(|p| p.as_str() == ","))
+        .or_else(|| prefixes.iter().find(|p| p.as_str() == "\u{ff0c}"))
+        .or_else(|| prefixes.first())
+        .map_or(",", String::as_str);
+    if prefixes.iter().any(|p| {
+        p.strip_prefix(prefix)
+            .is_some_and(|suffix| !suffix.is_empty() && spelling.starts_with(suffix))
+    }) {
+        // The longest configured prefix cannot be shadowed by another prefix.
+        return prefixes.iter().max_by_key(|p| p.len()).unwrap().as_str();
+    }
+    prefix
+}
+
 impl Context<'_> {
     fn name<'a>(&'a self, command: &'a str, literal: bool) -> &'a str {
         if literal {
@@ -203,34 +229,12 @@ impl Context<'_> {
 
     fn example(&self, command: &str, prefixes: &[String]) -> String {
         let name = self.name(command, command == "alias");
-        let prefix = if self.prefix == "/" {
-            "/"
-        } else if prefixes.contains(&self.prefix) {
-            &self.prefix
-        } else {
-            prefixes
-                .iter()
-                .find(|p| p.as_str() == ",")
-                .or_else(|| prefixes.iter().find(|p| p.as_str() == "\u{ff0c}"))
-                .unwrap_or(&prefixes[0])
-        };
-        let mut example = format!("{prefix}{name}");
-        if prefix != "/"
-            && prefixes
-                .iter()
-                .any(|p| p.len() > prefix.len() && example.starts_with(p))
-        {
-            let longest = prefixes
-                .iter()
-                .max_by_key(|s| s.len())
-                .expect("validated prefixes are nonempty");
-            example = format!("{longest}{name}");
-        }
-        example
+        let prefix = command_example_prefix(&self.prefix, name, prefixes);
+        format!("{prefix}{name}")
     }
 
     fn help(&self, all: bool, requested: &str) -> String {
-        let mut visible = BTreeMap::<String, Vec<&Registration>>::new();
+        let mut groups = BTreeMap::new();
         for row in self.registered {
             let Some(command) = &row.command else {
                 continue;
@@ -238,30 +242,28 @@ impl Context<'_> {
             if row.parent.is_some() || self.disabled.contains(command) {
                 continue;
             }
-            if !self.event.outgoing
-                && (!row.sudo
-                    || !permissions::permission_for(row).is_some_and(|p| self.grants.permits(&p)))
-            {
-                continue;
-            }
-            visible
-                .entry(self.name(command, row.disallow_alias).to_owned())
-                .or_default()
-                .push(row);
+            let spelling = self.name(command, row.disallow_alias);
+            let (_, entries) = groups
+                .entry(spelling.to_ascii_lowercase())
+                .or_insert_with(|| (spelling, Vec::new()));
+            entries.push(row);
         }
         let mut names = BTreeMap::new();
-        for (name, entries) in visible {
-            let duplicate = entries.len() > 1;
-            for entry in entries {
-                if duplicate {
-                    let dialect = match entry.dialect {
-                        Dialect::Pyro => "pyro",
-                        Dialect::Modify => "modify",
-                        Dialect::Pm => "pm",
-                    };
-                    names.insert(format!("{dialect}:{name}"), entry);
-                }
-                names.entry(name.clone()).or_insert(entry);
+        for (name, entries) in groups.values() {
+            // A sudo denial cannot transfer ownership of this spelling to another plugin.
+            let precedence = entries
+                .iter()
+                .map(|row| row.command_precedence())
+                .min()
+                .expect("each command group contains at least one registration");
+            if let Some(&row) = entries.iter().find(|row| {
+                row.command_precedence() == precedence
+                    && (self.event.outgoing
+                        || (row.sudo
+                            && permissions::permission_for(row)
+                                .is_some_and(|p| self.grants.permits(&p))))
+            }) {
+                names.insert(*name, row);
             }
         }
         let requested = requested.trim();
@@ -270,16 +272,8 @@ impl Context<'_> {
                 .iter()
                 .find(|(key, _)| key.eq_ignore_ascii_case(requested))
             else {
-                let denied = !self.event.outgoing
-                    && self.registered.iter().any(|r| {
-                        r.parent.is_none()
-                            && r.command.as_deref().is_some_and(|n| {
-                                !self.disabled.contains(n)
-                                    && self
-                                        .name(n, r.disallow_alias)
-                                        .eq_ignore_ascii_case(requested)
-                            })
-                    });
+                let denied =
+                    !self.event.outgoing && groups.contains_key(&requested.to_ascii_lowercase());
                 let key = if denied {
                     "help_no_permission"
                 } else {
@@ -291,7 +285,8 @@ impl Context<'_> {
                     .to_owned();
             };
             let (usage, description) = help_fields(row, &self.language);
-            let example = format!("{}{name} {usage}", self.prefix);
+            let prefix = command_example_prefix(&self.prefix, name, &self.prefixes);
+            let example = format!("{prefix}{name} {usage}");
             let heading = self.language.text("use_method", "");
             let mut lines = vec![if heading.is_empty() {
                 example.trim_end().to_owned()
@@ -312,7 +307,7 @@ impl Context<'_> {
         let list: Vec<_> = names
             .iter()
             .filter(|(_, row)| !only_plugins || !row.builtin)
-            .map(|(name, _)| name.as_str())
+            .map(|(name, _)| *name)
             .collect();
         let help = self.example("help", &self.prefixes);
         let example = if self.language.is_configured() {

@@ -39,7 +39,6 @@ pub async fn complete_saved_restart(
     let cmd = Command {
         event: &event,
         host,
-        modify: false,
         lang: Default::default(),
     };
     let dialog = cmd.dialog(target.cid).await?;
@@ -210,19 +209,6 @@ impl Command<'_> {
         Ok(vec![])
     }
 
-    async fn log_target(&self) -> Result<Option<Dialog>> {
-        let value = self
-            .op("account.log_settings", self.event.chat_id, Value::Null)
-            .await?;
-        if value.is_null() {
-            return Ok(None);
-        }
-        Ok(Some(
-            self.target(value.as_str().context("invalid log destination")?)
-                .await?,
-        ))
-    }
-
     async fn send_text(&self, target: &Dialog, text: &str) -> Result<()> {
         self.rpc(&f::messages::SendMessage {
             peer: target.input.clone(),
@@ -252,26 +238,17 @@ impl Command<'_> {
         Ok(())
     }
 
-    pub(super) async fn audit(&self, text: &str) {
-        let result = async {
-            if let Some(target) = self.log_target().await? {
-                self.send_text(&target, text).await?;
-            }
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        if result.is_err() {
-            // The requested mutation already succeeded. A log delivery failure
-            // must not cause Telegram mutations to be retried.
-            tracing::warn!("Could not deliver the account command log entry");
-        }
-    }
-
     pub(super) async fn log_command(&self, remove: bool, args: &str) -> Result<Vec<Action>> {
-        let dest = self
-            .log_target()
-            .await?
-            .ok_or_else(|| translated_error("uslog_log_disable", "Logging is disabled."))?;
+        let enabled = self
+            .op("account.log_enabled", self.event.chat_id, Value::Null)
+            .await?;
+        if enabled != true {
+            return Err(translated_error(
+                "uslog_log_disable",
+                "Logging is disabled.",
+            ));
+        }
+        let dest = self.self_dialog().await?;
         if let Some(id) = self.reply_id()? {
             let source = self.dialog(self.event.chat_id).await?;
             let reply = self.reply(&source, id).await?;

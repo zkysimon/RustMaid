@@ -22,7 +22,7 @@ interpreter=$(readelf -l "$app" | sed -n 's/.*Requesting program interpreter: \(
 test -f "$interpreter"
 install -D -m 755 "$interpreter" "$scratch$interpreter"
 cp "$package/plugin.toml" "$package/plugin.wasm" "$scratch/guest/"
-printf '%s\n' '{"id":9,"chat_id":-1000000000901,"outgoing":true,"text":",pm:ping","topic_id":17}' > "$scratch/input.ndjson"
+printf '%s\n' '{"id":9,"chat_id":-1000000000901,"outgoing":true,"text":",ping","topic_id":17}' > "$scratch/input.ndjson"
 files=$(find "$scratch" -mindepth 1 -type f \( -iname '*python*' -o -name '*.py' \) -print | wc -l)
 test "$files" -eq 0
 echo "Python interpreters, libraries or source files under root: $files"
@@ -33,7 +33,7 @@ inside() {
         "$chroot_bin" "$scratch" /bin/rustmaid --root /instance "$@"
 }
 inside init
-inside plugin install /guest
+inside apt install /guest
 response=$(inside replay /input.ndjson)
 printf '%s\n' "$response"
 expected='{"action":{"chat_id":-1000000000901,"extra":{"topic_id":17},"message_id":9,"op":"reply","text":"pong"},"type":"action"}'

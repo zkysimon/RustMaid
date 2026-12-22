@@ -3,6 +3,7 @@ name: Build
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -18,17 +19,32 @@ jobs:
     name: ${{ matrix.target }} / CPython ${{ matrix.python }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
+    outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            arch: x64
+            python: '3.10'
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: arm64
             python: '3.10'
           - runner: windows-2022
             target: x86_64-pc-windows-msvc
+            arch: x64
+            python: '3.13'
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            arch: arm64
             python: '3.13'
     env:
+      BUILD_ARCH: ${{ matrix.arch }}
+      BUILD_TARGET: ${{ matrix.target }}
+      CACHE_SCOPE: ${{ github.event_name == 'pull_request' && 'pr' || 'trusted' }}
       RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.target }}
       CARGO_BUILD_JOBS: '2'
       CARGO_TARGET_DIR: target
@@ -37,7 +53,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up CPython
@@ -45,12 +63,39 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-          architecture: x64
-          cache: pip
+          architecture: ${{ matrix.arch }}
+          cache: ${{ github.event_name != 'pull_request' && 'pip' || '' }}
           cache-dependency-path: utils/legacy-requirements.txt
 
       - name: Install Rust and the Wasm target
         run: rustup toolchain install "${{ env.RUSTUP_TOOLCHAIN }}" --profile minimal --target wasm32-unknown-unknown
+
+      - name: Verify native runner, Rust host and CPython ABI
+        shell: python
+        env:
+          PYTHON_VERSION: ${{ matrix.python }}
+        run: |
+          import os
+          import struct
+          import subprocess
+          import sys
+          import sysconfig
+
+          arch = os.environ["BUILD_ARCH"]
+          host = subprocess.check_output(["rustc", "-vV"], text=True).splitlines()
+          platform = sysconfig.get_platform().lower()
+          machine = platform.rsplit("-", 1)[-1]
+          machines = {"x64": {"x86_64", "amd64"}, "arm64": {"aarch64", "arm64"}}
+          print(f"Runner {os.environ['RUNNER_ARCH']}, CPython {sys.version} ({platform})", flush=True)
+          print("\n".join(host), flush=True)
+          if os.environ["RUNNER_ARCH"].lower() != arch or machine not in machines[arch]:
+              sys.exit("Runner or CPython architecture differs from the build matrix")
+          if f"host: {os.environ['BUILD_TARGET']}" not in host or "release: 1.100.1" not in host:
+              sys.exit("Unexpected Rust host toolchain")
+          if (sys.implementation.name != "cpython" or struct.calcsize("P") != 8
+                  or f"{sys.version_info.major}.{sys.version_info.minor}" != os.environ["PYTHON_VERSION"]
+                  or sysconfig.get_config_var("Py_GIL_DISABLED")):
+              sys.exit("Unexpected CPython ABI")
 
       - name: Cache Cargo downloads and release builds
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -60,28 +105,55 @@ jobs:
             ~/.cargo/registry/index
             target/release
             target/wasm32-unknown-unknown/release
-          key: cargo-${{ matrix.runner }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'examples/ping/Cargo.toml') }}
+          key: cargo-${{ env.CACHE_SCOPE }}-${{ matrix.runner }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'examples/ping/Cargo.toml') }}
           restore-keys: |
-            cargo-${{ matrix.runner }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ steps.python.outputs.python-version }}-
+            cargo-${{ env.CACHE_SCOPE }}-${{ matrix.runner }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ steps.python.outputs.python-version }}-
 
-      - name: Enter the x64 MSVC developer environment
+      - name: Enter the native MSVC developer environment
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $vs) { throw 'The x64 MSVC toolset is missing' }
+          $arch = $env:BUILD_ARCH
+          $component = if ($arch -eq 'arm64') { 'ARM64' } else { 'x86.x64' }
+          $vs = & $vswhere -latest -products '*' -requires "Microsoft.VisualStudio.Component.VC.Tools.$component" -property installationPath
+          if (-not $vs) { throw "The $arch MSVC toolset is missing" }
 
-          $before = @{}
-          Get-ChildItem Env: | ForEach-Object { $before[$_.Name] = $_.Value }
-          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
-          Get-Command cl.exe -ErrorAction Stop | Select-Object -ExpandProperty Source
-          Get-ChildItem Env: | Where-Object { $before[$_.Name] -cne $_.Value } | ForEach-Object {
-            "$($_.Name)=$($_.Value)" >> $env:GITHUB_ENV
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          $vcarch = if ($arch -eq 'arm64') { 'arm64' } else { 'amd64' }
+          $settings = & $env:ComSpec /d /s /c "call `"$vcvars`" $vcarch >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "vcvarsall failed for $vcarch" }
+          foreach ($line in $settings) {
+            $name, $value = $line -split '=', 2
+            if ($name -and $null -ne $value -and [Environment]::GetEnvironmentVariable($name) -cne $value) {
+              [Environment]::SetEnvironmentVariable($name, $value)
+              $line >> $env:GITHUB_ENV
+            }
+          }
+          $cl = (Get-Command cl.exe -ErrorAction Stop).Source
+          if (-not $cl.EndsWith("\Host$arch\$arch\cl.exe", [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Expected a native $arch compiler, found $cl"
+          }
+          Write-Host $cl
+          if ($arch -eq 'arm64') {
+            $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
+            $clang = Join-Path $llvm 'clang.exe'
+            $triple = & $clang -dumpmachine
+            if ($LASTEXITCODE -ne 0 -or $triple -notlike 'aarch64-*-windows-msvc*') {
+              throw "Expected Windows ARM64 clang, found $triple"
+            }
+            "CLANG_PATH=$clang" >> $env:GITHUB_ENV
+            "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
           }
 
-      - name: Test native CLI entrypoints
-        run: cargo test --locked --release --package rustmaid --test entrypoint
+      - name: Test routing, Wasm dispatch and native CLI entrypoints
+        run: >-
+          cargo test --locked --release
+          -p rustmaid -p pagermaid-router -p pagermaid-wasm
+          --test entrypoint --test apt_cli --test parity --test ping
+
+      - name: Test update verification and plugin catalogs
+        run: cargo test --locked --release -p rustmaid-self-update -p pagermaid-catalog
 
       - name: Package and check Wasm ping and both legacy registrations
         shell: bash
@@ -106,12 +178,89 @@ jobs:
           bash utils/package.sh core "dist/$CORE_ARCHIVE" "$core_binary"
           bash utils/package.sh legacy "dist/$LEGACY_ARCHIVE"
           cd dist
+          commit=$(git rev-parse --verify HEAD)
+          target=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+          verify_release_info() {
+            tar -xOzf "$1" "$2" |
+              jq -e --arg commit "$commit" --arg target "$target" --arg flavor "$3" '
+                .schema == 1 and .repository == "zkysimon/RustMaid"
+                and .commit == $commit and .target == $target and .flavor == $flavor
+                and (.version | type == "string" and length > 0)' >/dev/null
+          }
+          verify_release_info "$CORE_ARCHIVE" ./RELEASE-INFO.json core
+          verify_release_info "$LEGACY_ARCHIVE" ./legacy/RELEASE-INFO.json legacy
           sha256sum -- "$CORE_ARCHIVE" "$LEGACY_ARCHIVE" > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
+
+      - name: Test the published Python API and managed update from the archives
+        shell: bash
+        env:
+          PYO3_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          python=$PYO3_PYTHON
+          suffix=
+          if [[ $RUNNER_OS == Windows ]]; then
+            suffix=.exe
+            python=$(cygpath -u "$python")
+            cl_path=$(command -v cl.exe)
+            export PATH="${cl_path%/*}:/usr/bin:$PATH"
+          fi
+          payload="$scratch/release"
+          mkdir -p "$payload"
+          tar -xzf "dist/$CORE_ARCHIVE" -C "$payload"
+          tar -xzf "dist/$LEGACY_ARCHIVE" -C "$payload"
+
+          "$python" -I -m venv "$scratch/venv"
+          pip_python="$scratch/venv/bin/python"
+          [[ -x $pip_python ]] || pip_python="$scratch/venv/Scripts/python.exe"
+          "$pip_python" -I -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
+            --require-hashes --find-links "$payload/legacy/wheels" -r "$payload/legacy/requirements.txt"
+          export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+          VIRTUAL_ENV=$("$pip_python" -I -c 'import sys; print(sys.prefix)' | tr -d '\r')
+          PYTHONHOME=$("$python" -I -c 'import sys; print(sys.base_prefix)' | tr -d '\r')
+          export VIRTUAL_ENV PYTHONHOME
+          if [[ $RUNNER_OS == Windows ]]; then
+            export PATH="$(cygpath -u "$PYTHONHOME"):$PATH"
+            RUSTMAID_TEST_RELEASE_BIN=$(cygpath -aw "$payload/bin")
+            RUSTMAID_TEST_RELEASE_WHEELS=$(cygpath -aw "$payload/legacy/wheels")
+          else
+            export LD_LIBRARY_PATH="$PYTHONHOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            RUSTMAID_TEST_RELEASE_BIN="$payload/bin"
+            RUSTMAID_TEST_RELEASE_WHEELS="$payload/legacy/wheels"
+          fi
+          export RUSTMAID_TEST_RELEASE_BIN RUSTMAID_TEST_RELEASE_WHEELS
+
+          cargo build --locked --release -p pagermaid-compat-audit
+          rc=0
+          "target/release/pagermaid-compat-audit$suffix" --reference-repo "$PWD" \
+            --legacy-host "$payload/bin/pagermaid-legacy-host$suffix" --report "$scratch/surface.json" || rc=$?
+          [[ $rc == 1 ]]
+          jq -e --arg runner "$RUNNER_OS" '
+            def verified($total):
+              .groups.declared_symbols as $s |
+              $s.counts.total == $total and $s.counts.resolved == $total - 1
+              and $s.counts.lookup_errors == 0 and $s.counts.inspection_errors == 0
+              and ([$s.differences | to_entries[] | select(.value.status == "changed") | .key] | sort)
+                == (if $runner == "Linux" then ["pagermaid.enums.command:CommandHandlerDecorator",
+                      "pagermaid.enums.command:CommandHandlerFunc"] else [] end)
+              and (.groups.roles.counts.matched == .groups.roles.counts.total)
+              and (.groups.native_identities.counts.matched == .groups.native_identities.counts.total)
+              and ([$s.differences | to_entries[] | select(.value.status == "missing") | .key]
+                == ["pagermaid.utils.bot_utils:attach_report"]);
+            .measurement_complete and .runtime.frame == "ready" and .runtime.worker_exit_code == 0
+              and (.runtime.blocked_python_audit_events | length) == 0
+              and (.dialects.pyro | verified(525)) and (.dialects.modify | verified(427))
+          ' "$scratch/surface.json" >/dev/null
+          cargo test --locked --release -p rustmaid-self-update --lib tests::real_packaged_legacy_release \
+            -- --exact --ignored
 
       - name: Upload core archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: ${{ env.CORE_ARCHIVE }}
+          overwrite: true
           path: dist/${{ env.CORE_ARCHIVE }}
           archive: false
           if-no-files-found: error
@@ -119,6 +268,8 @@ jobs:
       - name: Upload legacy archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: ${{ env.LEGACY_ARCHIVE }}
+          overwrite: true
           path: dist/${{ env.LEGACY_ARCHIVE }}
           archive: false
           if-no-files-found: error
@@ -127,5 +278,197 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: SHA256SUMS-${{ matrix.target }}
+          overwrite: true
           path: dist/SHA256SUMS
           if-no-files-found: error
+
+  release:
+    name: Publish verified archives
+    needs: build
+    if: >-
+      needs.build.result == 'success' && github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-${{ github.ref_type == 'tag' && github.ref_name || needs.build.outputs.commit }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Download the native archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rustmaid-*.tar.gz
+          path: archives
+          merge-multiple: true
+          skip-decompress: true
+          digest-mismatch: error
+
+      - name: Download the build checksums
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: SHA256SUMS-*
+          path: checksums
+          digest-mismatch: error
+
+      - name: Verify all eight archives against their build jobs
+        shell: python
+        run: |
+          import hashlib
+          from pathlib import Path
+
+          targets = (
+              "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+              "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
+          )
+          archives = Path("archives")
+          digests = {}
+          for target in targets:
+              python = "3.13" if target.endswith("windows-msvc") else "3.10"
+              names = [f"rustmaid-core-{target}.tar.gz", f"rustmaid-legacy-{target}-py{python}.tar.gz"]
+              lines = []
+              for name in names:
+                  path = archives / name
+                  if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                      raise SystemExit(f"Missing or invalid archive: {name}")
+                  with path.open("rb") as stream:
+                      digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+                  lines.append(f"{digests[name]}  {name}")
+              receipt = Path("checksums") / f"SHA256SUMS-{target}" / "SHA256SUMS"
+              if receipt.read_text("ascii").replace(" *", "  ").splitlines() != lines:
+                  raise SystemExit(f"Archive digests differ from the {target} build")
+          if {p.name for p in archives.iterdir()} != set(digests):
+              raise SystemExit("Unexpected files in the release archives directory")
+          manifest = "".join(f"{digests[name]}  {name}\n" for name in sorted(digests))
+          (archives / "SHA256SUMS").write_bytes(manifest.encode("ascii"))
+
+      - name: Publish a complete draft or verify the existing release
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import time
+
+          owner, repo = os.environ["GH_REPO"].split("/")
+          base = f"repos/{owner}/{repo}"
+          commit = os.environ["BUILD_COMMIT"]
+          if not re.fullmatch(r"[0-9a-f]{40}", commit):
+              raise SystemExit("Missing checkout commit")
+          version_tag = os.environ["GITHUB_REF_TYPE"] == "tag"
+          tag = os.environ["GITHUB_REF_NAME"] if version_tag else f"build-{commit[:12]}"
+          prerelease = not version_tag or "-" in tag
+          notes = f"Built from commit `{commit}`."
+          archives = Path("archives")
+          manifest = (archives / "SHA256SUMS").read_bytes()
+          local = {}
+          for line in manifest.decode("ascii").splitlines():
+              digest, name = line.split("  ")
+              local[name] = f"sha256:{digest}"
+          local["SHA256SUMS"] = "sha256:" + hashlib.sha256(manifest).hexdigest()
+
+          def api(endpoint, *args):
+              return json.loads(subprocess.check_output(["gh", "api", endpoint, *args]))
+
+          def lookup():
+              # GraphQL also finds a draft whose pending tag does not exist yet.
+              query = """
+              query($owner:String!, $repo:String!, $tag:String!, $ref:String!) {
+                repository(owner:$owner, name:$repo) {
+                  release(tagName:$tag) { databaseId }
+                  ref(qualifiedName:$ref) { target { type:__typename sha:oid } }
+                }
+              }"""
+              data = api("graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"repo={repo}",
+                         "-f", f"tag={tag}", "-f", f"ref=refs/tags/{tag}")["data"]["repository"]
+              ref = data["ref"]
+              if ref:
+                  obj = ref["target"]
+                  while obj["type"].lower() == "tag":
+                      obj = api(f"{base}/git/tags/{obj['sha']}")["object"]
+                  if obj["type"].lower() != "commit" or obj["sha"] != commit:
+                      raise SystemExit(f"Tag {tag} points to a different object")
+              elif version_tag:
+                  raise SystemExit(f"Pushed tag {tag} disappeared")
+              release = data["release"]
+              return release["databaseId"] if release else None, bool(ref)
+
+          def assets(release):
+              found = {a["name"]: a["digest"] if a["state"] == "uploaded" and a["size"] > 0 else None
+                       for a in release["assets"]}
+              if len(found) != len(release["assets"]) or found.keys() - local.keys():
+                  raise SystemExit(f"Unexpected assets on release {tag}")
+              return found
+
+          def check_draft(release, tag_exists):
+              target = release["target_commitish"]
+              if (not release["draft"] or release["body"] != notes or release["tag_name"] != tag
+                      or release["prerelease"] != prerelease
+                      or ((not tag_exists or re.fullmatch(r"[0-9a-f]{40}", target)) and target != commit)):
+                  raise SystemExit(f"Release {tag} is not this build's draft")
+
+          release_id, tag_exists = lookup()
+          if release_id is None:
+              release = api(f"{base}/releases", "-X", "POST", "-f", f"tag_name={tag}", "-f", f"name={tag}",
+                            "-f", f"target_commitish={commit}", "-f", f"body={notes}", "-F", "draft=true",
+                            "-F", f"prerelease={str(prerelease).lower()}")
+              release_id = release["id"]
+          else:
+              release = api(f"{base}/releases/{release_id}")
+          remote = assets(release)
+          if not release["draft"]:
+              # A rebuild can have fresh archive timestamps. Verify the published
+              # manifest against GitHub's stored asset digests and keep those bytes.
+              if (not tag_exists or release["prerelease"] != prerelease or remote.keys() != local.keys()
+                      or not all(re.fullmatch(r"sha256:[0-9a-f]{64}", d or "") for d in remote.values())):
+                  raise SystemExit(f"Published release {tag} is incomplete or has a different kind")
+              known = "".join(f"{remote[n][7:]}  {n}\n" for n in sorted(remote) if n != "SHA256SUMS")
+              if "sha256:" + hashlib.sha256(known.encode("ascii")).hexdigest() != remote["SHA256SUMS"]:
+                  raise SystemExit(f"Published release {tag} has inconsistent checksums")
+              print(f"Verified existing release {release['html_url']}")
+              raise SystemExit(0)
+
+          check_draft(release, tag_exists)
+          endpoint = f"{base}/releases/{release_id}"
+          for name, digest in local.items():
+              if remote.get(name) == digest:
+                  continue
+              # Address this draft by ID, including when repairing a partial upload.
+              draft = api(endpoint)
+              check_draft(draft, tag_exists)
+              old = next((a for a in draft["assets"] if a["name"] == name), None)
+              if old:
+                  subprocess.run(["gh", "api", f"{base}/releases/assets/{old['id']}",
+                                  "-X", "DELETE", "--silent"], check=True)
+              upload = f"https://uploads.github.com/{endpoint}/assets?name={name}"
+              asset = api(upload, "-X", "POST", "-H", "Content-Type: application/octet-stream",
+                          "--input", str(archives / name))
+              if asset["state"] != "uploaded" or asset["digest"] != digest:
+                  raise SystemExit(f"GitHub returned an incorrect digest for {name}")
+          current_id, tag_exists = lookup()
+          if current_id != release_id:
+              raise SystemExit(f"Release {tag} changed during upload")
+          release = api(endpoint)
+          check_draft(release, tag_exists)
+          if assets(release) != local:
+              raise SystemExit(f"Draft {tag} does not contain the nine verified assets")
+          result = api(endpoint, "-X", "PATCH", "-F", "draft=false",
+                       "-f", "make_latest=false" if prerelease else "make_latest=legacy")
+          if result["draft"]:
+              raise SystemExit(f"Release {tag} is still a draft")
+          for delay in (0, 1, 2, 4, 8):
+              time.sleep(delay)
+              if lookup() == (release_id, True):
+                  break
+          else:
+              raise SystemExit(f"Could not verify publication of {tag} at {commit}")
+          print(f"Published {result['html_url']}")

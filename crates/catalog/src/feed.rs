@@ -18,65 +18,98 @@ pub struct CatalogSource {
 impl CatalogSource {
     /// The URL is a directory containing list.json. Plain HTTP is supported for local fixtures.
     pub fn new(dialect: Dialect, directory_url: &str) -> Result<Self> {
-        let normalized = format!("{}/", directory_url.trim_end_matches('/'));
-        let base = Url::parse(&normalized).context("invalid catalog directory URL")?;
-        ensure!(
-            base.host().is_some() && !base.cannot_be_a_base(),
-            "expected a catalog directory URL"
-        );
-        ensure!(
-            base.username().is_empty()
-                && base.password().is_none()
-                && base.query().is_none()
-                && base.fragment().is_none(),
-            "expected a plain catalog directory URL"
-        );
-        ensure!(
-            allowed_url(&base),
-            "catalog URLs require HTTPS or loopback HTTP"
-        );
-        Ok(Self { dialect, base })
+        Ok(Self {
+            dialect,
+            base: parse_directory(directory_url)?,
+        })
     }
 
     pub fn url(&self) -> &str {
         self.base.as_str()
     }
 
-    fn path(&self, segments: &[&str]) -> Url {
-        let mut url = self.base.clone();
-        url.path_segments_mut()
-            .expect("validated hierarchical URL")
-            .pop_if_empty()
-            .extend(segments.iter().copied());
-        url
-    }
-
     async fn entries(&self, client: &Client) -> Result<Vec<Entry>> {
-        #[derive(Deserialize)]
-        struct Feed {
-            list: Vec<serde_json::Value>,
-        }
-        let response = client.get(self.path(&["list.json"])).send().await?;
-        let bytes = read_response(response, 8 * 1024 * 1024).await?;
-        let feed: Feed =
-            serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
-                .context("invalid list.json")?;
+        let response = historical_get(client, child_url(&self.base, &["list.json"])).await?;
         let mut names = BTreeSet::new();
-        Ok(feed
-            .list
+        Ok(read_list(response)
+            .await?
             .into_iter()
-            .filter_map(|value| {
-                let row: Row = serde_json::from_value(value).ok()?;
-                (valid_name(&row.name) && names.insert(row.name.clone())).then(|| Entry {
-                    source: self.clone(),
-                    row,
-                })
+            .filter_map(Row::historical)
+            .filter(|row| names.insert(row.name.clone()))
+            .map(|row| Entry {
+                source: self.clone(),
+                row,
             })
             .collect())
     }
 }
 
-pub(crate) fn allowed_url(url: &Url) -> bool {
+pub(crate) fn parse_directory(directory_url: &str) -> Result<Url> {
+    let normalized = format!("{}/", directory_url.trim_end_matches('/'));
+    let base = Url::parse(&normalized).context("invalid catalog directory URL")?;
+    ensure!(
+        base.host().is_some() && !base.cannot_be_a_base(),
+        "expected a catalog directory URL"
+    );
+    ensure!(
+        base.username().is_empty()
+            && base.password().is_none()
+            && base.query().is_none()
+            && base.fragment().is_none(),
+        "expected a plain catalog directory URL"
+    );
+    ensure!(
+        allowed_url(&base),
+        "catalog URLs require HTTPS or loopback HTTP"
+    );
+    Ok(base)
+}
+
+pub(crate) fn child_url(base: &Url, segments: &[&str]) -> Url {
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .expect("validated hierarchical URL")
+        .pop_if_empty()
+        .extend(segments.iter().copied());
+    url
+}
+
+pub(crate) async fn read_list(response: Response) -> Result<Vec<serde_json::Value>> {
+    #[derive(Deserialize)]
+    struct Feed {
+        list: Vec<serde_json::Value>,
+    }
+    let bytes = read_response(response, 8 * 1024 * 1024).await?;
+    let feed: Feed =
+        serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
+            .context("invalid list.json")?;
+    Ok(feed.list)
+}
+
+// reqwest sets the redirect policy on the shared Client. Only historical requests opt
+// into redirects. A native index, manifest or component must come from its fixed URL.
+tokio::task_local! { static HISTORICAL_GET: (); }
+
+async fn historical_get(client: &Client, url: Url) -> Result<Response> {
+    Ok(HISTORICAL_GET.scope((), client.get(url).send()).await?)
+}
+
+pub(crate) fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if HISTORICAL_GET.try_with(|_| ()).is_err()
+            || attempt.previous().len() >= 10
+            || !allowed_url(attempt.url())
+            || (attempt.url().scheme() == "http"
+                && attempt.previous().iter().any(|u| u.scheme() == "https"))
+        {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+fn allowed_url(url: &Url) -> bool {
     if url.scheme() == "https" {
         return true;
     }
@@ -90,7 +123,7 @@ pub(crate) fn allowed_url(url: &Url) -> bool {
         })
 }
 
-async fn read_response(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+pub(crate) async fn read_response(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     ensure!(
         response.status() == StatusCode::OK,
         "catalog returned HTTP {}",
@@ -126,6 +159,20 @@ pub(crate) struct Row {
     des: String,
     #[serde(default, alias = "des-short")]
     des_short: String,
+}
+
+pub(crate) fn has_native_hash_fields(row: &serde_json::Value) -> bool {
+    row.get("manifest_sha256").is_some() || row.get("wasm_sha256").is_some()
+}
+
+impl Row {
+    pub(crate) fn historical(value: serde_json::Value) -> Option<Self> {
+        if has_native_hash_fields(&value) {
+            return None;
+        }
+        let row: Self = serde_json::from_value(value).ok()?;
+        valid_name(&row.name).then_some(row)
+    }
 }
 
 // Old RemotePlugin models accept bools, 0/1 and the usual boolean strings.
@@ -173,15 +220,14 @@ impl Entry {
 
     pub async fn download(&self, client: &Client) -> Result<Vec<u8>> {
         let name = &self.row.name;
-        let mut response = client
-            .get(self.source.path(&[name, "main.py"]))
-            .send()
-            .await?;
+        let mut response =
+            historical_get(client, child_url(&self.source.base, &[name, "main.py"])).await?;
         if response.status() == StatusCode::NOT_FOUND {
-            response = client
-                .get(self.source.path(&[&format!("{name}.py")]))
-                .send()
-                .await?;
+            response = historical_get(
+                client,
+                child_url(&self.source.base, &[&format!("{name}.py")]),
+            )
+            .await?;
         }
         read_response(response, 16 * 1024 * 1024).await
     }

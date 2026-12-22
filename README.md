@@ -1,14 +1,8 @@
 # RustMaid
 
-RustMaid 在一个 Telegram 账号上运行三类插件。主程序用 Rust 编写，管理连接、事件路由和实例数据。自家插件由 Wasmtime 执行。启用旧版 Python 插件时，主程序启动独立的兼容进程，Pyro 和 Modify 共用其中的 CPython 解释器，分别使用 Pyrogram 和 Telethon 的对象。
+RustMaid 在你的 Telegram 账号上运行插件。聊天命令使用实例的前缀和插件注册的名字。例如，发送 `,apt install ping` 安装示例，再发送 `,ping` 就会收到 `pong`。
 
-| 插件 | 放到实例中的文件 | 命令示例 |
-| --- | --- | --- |
-| RustMaid 原生插件 | `plugins/<id>/plugin.toml` 和 `plugin.wasm` | `,pm:ping` |
-| PagerMaid-Pyro | `plugins/<name>.py` | `,pyro:get_status` |
-| PagerMaid-Modify | `plugins/<name>.py` | `-modify:hl https://example.org` |
-
-RustMaid 的源码和后续更新由本仓库发布。源码部署可以从 `main` 拉取更新后重新构建。[GitHub 仓库](https://github.com/zkysimon/RustMaid) · [升级已有实例](INSTALL.md#迁移更新与回退)
+GitHub Actions 为 Windows 和 Linux 的 x64、ARM64 构建并测试安装包。`main` 上的提交通过全部平台检查后，工作流会自动将归档和 SHA-256 清单发布到对应提交的预发行版。源码部署也可以拉取 `main` 重新构建。[下载安装包](https://github.com/zkysimon/RustMaid/releases) · [自动构建](https://github.com/zkysimon/RustMaid/actions/workflows/build.yml) · [升级已有实例](INSTALL.md#迁移更新与回退)
 
 ## 启动实例
 
@@ -27,36 +21,46 @@ target/release/rustmaid --root ./instance run
 
 同一实例目录只允许一个 Rust 主进程持有写锁。离线管理命令在实例停止时执行。运行中的实例通过已授权的 Telegram 命令或 Web 界面管理。下文的 `rustmaid` 指安装后的命令，从源码运行时可换成刚编译的可执行文件路径。升级旧实例前先停止旧进程并备份其数据。[安装与发行说明](INSTALL.md)
 
-## 原生插件
+## 插件管理
 
-示例 `ping` 收到命令后回复 `pong`。Rust SDK 使用 WIT v1 描述事件、命令、回复、存储和定时器。插件在清单中声明订阅和所需能力，编译后的同一组件可用于不同平台的 RustMaid。[示例源码](examples/ping/src/lib.rs) · [插件清单](examples/ping/plugin.toml) · [WIT 接口](crates/plugin-sdk/wit/plugin.wit)
+在 Telegram 里，账号主人用 `apt` 管理全部插件。默认前缀为 `-`、`,` 和 `，`。以下命令都使用逗号。
 
-在源码根目录执行以下三个命令即可构建示例组件。
+| 想做什么 | 聊天命令示例 |
+| --- | --- |
+| 查看可用插件、搜索或查看详情 | `,apt list`、`,apt search ping`、`,apt show ping` |
+| 安装插件 | `,apt install ping` |
+| 查看已安装插件的状态 | `,apt status` |
+| 暂停或恢复插件 | `,apt disable ping`、`,apt enable ping` |
+| 更新一个插件或所有已安装的目录插件 | `,apt update ping`、`,apt update` |
+| 移除插件 | `,apt remove ping` |
+| 分享插件、导出重装命令 | `,apt upload ping`、`,apt export` |
+| 重新加载插件 | `,apt reload` |
+| 读写插件的设置 | `,apt setting reminders greeting`、`,apt setting reminders greeting 到时间了` |
+| 添加软件源 | `,apt source add URL` |
+
+服务停止时，终端使用相同的命令名。可以按名称安装，也可以指定本地插件文件或目录。
 
 ```sh
-rustup target add wasm32-unknown-unknown
-cargo build --release --target wasm32-unknown-unknown -p pagermaid-example-ping
-cargo run --release -p pagermaid-plugin-sdk --features pack --bin pagermaid-plugin-pack -- target/wasm32-unknown-unknown/release/pagermaid_example_ping.wasm examples/ping/plugin.wasm
+rustmaid --root ./instance apt install ping
+rustmaid --root ./instance apt status
+rustmaid --root ./instance apt install ./my-plugin
 ```
 
-含有 `plugin.toml` 和 `plugin.wasm` 的目录就是可安装的插件包。
+发送 `,prefix set .` 后，直接使用 `.ping`、`.help` 或 `.apt status`。同名命令只选一个处理器，已启用的 RustMaid 原生插件优先。停用示例 `ping` 后，同名内置命令会恢复响应。
 
-```sh
-rustmaid --root ./instance plugin install ./examples/ping
-rustmaid --root ./instance plugins
-rustmaid --root ./instance plugin disable pm:ping
-rustmaid --root ./instance plugin enable pm:ping
-```
+## 更新 RustMaid
 
-声明了 `settings` 能力的原生插件可以读取按插件 ID 保存的配置。例如，已安装的 `reminders` 插件可以通过 `rustmaid --root ./instance plugin setting reminders greeting "到时间了"` 设置 `greeting`。省略最后一个值可读取当前设置，追加 `--unset` 可清除它。
+在 Telegram 中用自己的账号发送 `-update`，可以更新整套 RustMaid。更新器从本项目的 GitHub Releases 选择当前系统和架构的发行包，核对校验清单，再切换到新版本并重启。已经安装的兼容工作进程随主程序一起更新。实例的配置、账号会话和已安装插件保存在原处。只更新插件时，使用 `-apt update`。[安装与回退](INSTALL.md#迁移更新与回退)
 
-## 旧版插件
+## 开发与兼容
 
-兼容发行包提供单独的 `pagermaid-legacy-host` 和 Python 依赖。本次 Windows x64 兼容包对应 CPython 3.13，Linux x86_64 兼容包对应 CPython 3.10。项目自有的 Python 运行时代码集中在 `compat/python/`，由可选宿主嵌入。主程序默认在自身可执行文件旁查找它，也可通过 `--legacy-host PATH` 或 `PAGERMAID_LEGACY_HOST` 指定。将插件需要的第三方依赖装进兼容宿主的 Python 环境。旧插件文件可以直接放进 `plugins/`。扩展名 `.py.disabled` 表示停用。需要手动选择方言时使用 `data/plugin_dialects.json`，例如 `{"my_command":"modify"}`。[兼容适配源码](compat/python/) · [最终兼容审计](docs/rust-compatibility.md#最终兼容审计)
+原生插件使用 Rust SDK 与 WIT v1。清单声明命令、订阅事件和宿主能力，同一组件能在所有支持的平台运行。[构建示例](examples/ping/README.md) · [插件接口](crates/plugin-sdk/wit/plugin.wit)
 
-启动时可用插件继续提供服务。损坏的组件或不可用的兼容宿主会出现在 `plugins` 清单的 `load_errors` 和健康状态中。热重载先验证新注册，再替换当前注册表。旧插件的被动回调、命令和事件循环心跳分别使用 `health.callback_timeout`、`health.command_timeout` 和 `health.watchdog_timeout`，默认值为 120、3600 和 60 秒。
+已有的 PagerMaid-Pyro 和 PagerMaid-Modify 插件也使用相同的 `apt` 操作。它们的代码需要可选的 `pagermaid-legacy-host` 和匹配架构的 CPython 环境。插件加载失败会出现在安装状态里。热重载先验证新注册，再替换运行中的注册表。[安装兼容环境](INSTALL.md) · [兼容性实测](docs/rust-compatibility.md)
 
-三个系统共用前缀。默认前缀为 `-`、`,` 和 `，`。例如，账号本人可发送 `,prefix set .`，随后用 `.pm:ping`、`.pyro:命令`、`.modify:命令` 显式选择插件系统。普通事件监听可以同时观察一条更新。
+## 日志
+
+主程序把运行日志写入实例的 `data/pagermaid.log.txt`。账号本人在收藏夹执行 `,send_log` 时，只能取回筛选后的运行记录。旧实例的外部日志聊天设置不再用作目标。兼容层已移除 `attach_report()`，Sentry 和 Mixpanel 的旧配置也不会启用上报。自行安装的第三方插件仍由其作者决定如何使用网络。
 
 ## 离线验证
 

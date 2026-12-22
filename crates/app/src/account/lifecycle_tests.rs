@@ -3,6 +3,8 @@ use std::{collections::VecDeque, sync::Mutex};
 use super::*;
 use pagermaid_telegram::RpcError;
 
+mod qr_sdk;
+
 fn rpc(code: i32, name: &str) -> TransportError {
     TransportError::Rpc(RpcError {
         code,
@@ -26,6 +28,7 @@ struct Server {
     login_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     update_failure: Option<oneshot::Receiver<(TransportError, oneshot::Sender<()>)>>,
     clear_fails: bool,
+    sdk_fixture: bool,
 }
 
 struct Scripted(Arc<Mutex<Server>>);
@@ -84,7 +87,7 @@ impl Session for Scripted {
         ))
     }
 
-    async fn login(&mut self, operation: &str, _params: &Value) -> Result<LoginState> {
+    async fn login(&mut self, operation: &str, params: &Value) -> Result<LoginState> {
         let gate = self.0.lock().unwrap().login_gate.take();
         if let Some((entered, release)) = gate {
             let _ = entered.send(());
@@ -93,6 +96,18 @@ impl Session for Scripted {
         let mut server = self.0.lock().unwrap();
         let (expected, response) = server.logins.pop_front().expect("unexpected login RPC");
         assert_eq!(operation, expected);
+        if server.sdk_fixture && operation == "password" {
+            let accepted = matches!(response, Ok(LoginState::Authorized));
+            ensure!(
+                params["password"]
+                    == if accepted {
+                        "correct fixture"
+                    } else {
+                        "wrong fixture"
+                    },
+                "unexpected password submission"
+            );
+        }
         let state = response?;
         if state == LoginState::Authorized {
             server.owner = Some(42);
@@ -100,8 +115,21 @@ impl Session for Scripted {
         Ok(state)
     }
 
-    async fn execute(&self, _: Action) -> Result<Value> {
-        self.0.lock().unwrap().calls.push("execute");
+    async fn migrate_to_dc(&mut self, dc: i32) -> Result<std::net::SocketAddr> {
+        if dc == 3 && self.0.lock().unwrap().sdk_fixture {
+            return Err(rpc(400, "DC_ID_INVALID").into());
+        }
+        ensure!(dc == 4, "Unknown Telegram login data center");
+        self.0.lock().unwrap().calls.push("migrate");
+        Ok("127.0.0.1:443".parse()?)
+    }
+
+    async fn execute(&self, action: Action) -> Result<Value> {
+        let mut server = self.0.lock().unwrap();
+        server.calls.push("execute");
+        if server.sdk_fixture {
+            return qr_sdk::sdk_reply(&action);
+        }
         Ok(json!(42))
     }
 
@@ -632,4 +660,83 @@ async fn final_close_keeps_the_directory_lease_while_logout_cleanup_needs_retry(
         1
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn direct_dc_migration_reprobes_and_preserves_other_login_methods() -> Result<()> {
+    let fixture = Fixture::open(None).await?;
+    let migrate = |dc| {
+        let mut request = action("account.migrate_to_dc");
+        request.extra = json!({"dc_id":dc});
+        fixture.account.invoke(request)
+    };
+    assert!(migrate(-1).await.is_err());
+    fixture.server.lock().unwrap().logins.extend([
+        (
+            "qr",
+            Ok(LoginState::Qr {
+                url: "fixture scan".into(),
+                expires: 77,
+            }),
+        ),
+        ("phone", Ok(LoginState::CodeSent)),
+    ]);
+    fixture.account.login("qr", Value::Null).await?;
+    assert!(migrate(999).await.is_err());
+    assert_eq!(
+        fixture.account.login("status", Value::Null).await?["state"],
+        "qr"
+    );
+    assert_eq!(
+        migrate(4).await?,
+        json!({"dc_id":4,"server_address":"127.0.0.1","port":443})
+    );
+    assert_eq!(
+        fixture.account.login("status", Value::Null).await?["state"],
+        "unauthorized"
+    );
+    fixture
+        .account
+        .login("phone", json!({"phone":"+15550100"}))
+        .await?;
+    assert!(migrate(4).await.is_err());
+    assert_eq!(
+        fixture.account.login("status", Value::Null).await?["state"],
+        "code_sent"
+    );
+    fixture.server.lock().unwrap().owner = Some(42);
+    assert!(migrate(4).await.is_err());
+    assert_eq!(fixture.op("account.start").await?["self_id"], 42);
+    assert_eq!(
+        fixture
+            .server
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|&&op| op == "migrate")
+            .count(),
+        1
+    );
+    fixture.account.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn qr_retry_recovers_a_late_authorization_before_exporting_another_token() -> Result<()> {
+    let mut f = Fixture::open(None).await?;
+    f.server
+        .lock()
+        .unwrap()
+        .logins
+        .push_back(("qr", Ok(LoginState::Expired)));
+    assert_eq!(
+        f.account.login("qr", Value::Null).await?["state"],
+        "expired"
+    );
+    f.server.lock().unwrap().owner = Some(42);
+    let observed = f.account.login("qr", Value::Null).await?;
+    assert_eq!(observed["self_id"], 42);
+    assert_eq!(f.event().await?.sender_id, 42);
+    f.account.close().await
 }

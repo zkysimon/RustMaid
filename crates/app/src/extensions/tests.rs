@@ -38,9 +38,11 @@ async fn staged_identity_routed_commands_and_filtered_raw_subscription() -> Resu
         r#"["message","user_typing"]"#,
         r#"["reply"]"#,
     )?;
-    let (id, component) = native_info(staged.path())?;
+    let id = pagermaid_wasm::Plugin::load(staged.path())?
+        .metadata()
+        .id
+        .clone();
     assert_eq!(id, "ping");
-    assert_eq!(component, Path::new("plugin.wasm"));
     fs::create_dir_all(plugins.join("broken.disabled"))?;
     fs::write(plugins.join("broken.disabled/plugin.toml"), "broken")?;
     fs::write(plugins.join("old.py.disabled"), "raise Exception()")?;
@@ -285,7 +287,7 @@ async def passive(client, message):
 "#,
     )?;
     let event = serde_json::from_value(json!({
-        "id": 8, "chat_id": -123, "sender_id": 42, "outgoing": true, "text": ".slow"
+        "id": 8, "chat_id": -123, "sender_id": 42, "outgoing": true, "text": ",slow"
     }))?;
     for unlimited_command in [true, false] {
         let (callback, command) = if unlimited_command {
@@ -487,7 +489,7 @@ async def last(context):
     assert!(rows
         .iter()
         .all(|row| matches!(row["plugin"].as_str(), Some("alpha" | "zulu"))));
-    for (id, owner, text) in [(1, "alpha", ".first"), (2, "zulu", ".last")] {
+    for (id, owner, text) in [(1, "alpha", ",first"), (2, "zulu", ",last")] {
         let row = rows
             .iter()
             .find(|row| row["plugin"] == owner && row["kind"] == "message")
@@ -502,7 +504,7 @@ async def last(context):
         fs::read_to_string(root.path().join("calls.txt"))?
             .lines()
             .collect::<Vec<_>>(),
-        [".first", ".last"]
+        [",first", ",last"]
     );
     Ok(())
 }

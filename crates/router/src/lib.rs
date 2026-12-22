@@ -61,7 +61,7 @@ pub struct Registration {
     pub permission: Option<String>,
     #[serde(default)]
     pub need_admin: bool,
-    /// Builtins belong to the pm dialect and retain their short names.
+    /// Trusted builtins use the pm dialect and their own permission namespace.
     #[serde(default)]
     pub builtin: bool,
     /// Additional spellings declared by this handler. Legacy spellings can be regexes.
@@ -91,6 +91,16 @@ fn allow_sudo() -> bool {
 }
 
 impl Registration {
+    /// Lower values win ownership of a shared command spelling, for every prefix.
+    pub fn command_precedence(&self) -> u8 {
+        match (self.builtin, self.dialect) {
+            (false, Dialect::Pm) => 0,
+            (true, _) => 1,
+            (false, Dialect::Pyro) => 2,
+            (false, Dialect::Modify) => 3,
+        }
+    }
+
     /// The permission belonging to the declared command, independent of its alias.
     pub fn permission_name(&self) -> Option<String> {
         let command = self.command.as_deref()?;
@@ -239,8 +249,9 @@ impl Router {
     }
 
     /// Route with a host's packet-specific enablement and resolved sudo grants.
-    /// Disabled rows relinquish their names. Permission denial never changes
-    /// ownership, and the slash path still requires an incoming non-self update.
+    /// For every prefix, the order is enabled native plugins, builtins, Pyro,
+    /// then Modify. Registrations from the selected source must pass their own
+    /// event and permission checks.
     pub fn route_resolved(
         &self,
         event: &Event,

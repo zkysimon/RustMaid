@@ -25,7 +25,7 @@ fn main() -> Result<()> {
         root.join("plugins/observer.py"),
         b"# served by test worker\n",
     )?;
-    let event = json!({"id":77,"chat_id":101,"sender_id":101,"outgoing":true,"text":",pm:prefix"});
+    let event = json!({"id":77,"chat_id":101,"sender_id":101,"outgoing":true,"text":",prefix"});
     let input = root.join("events.ndjson");
     fs::write(&input, event.to_string())?;
     let mut app = Command::new(env!("CARGO_BIN_EXE_rustmaid"))
@@ -35,6 +35,7 @@ fn main() -> Result<()> {
         .arg(env::current_exe()?)
         .arg("replay")
         .arg(input)
+        .env("PGM_LANGUAGE", "en")
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()?;
@@ -69,14 +70,24 @@ fn main() -> Result<()> {
     let line = first.context("native command waited for the frozen interpreter")??;
     let output: Value = serde_json::from_str(&line)?;
     ensure!(
-        output["action"]["op"] == "edit" && output["action"]["message_id"] == 77,
+        output["type"] == "action"
+            && output["action"]["op"] == "edit"
+            && output["action"]["chat_id"] == 101
+            && output["action"]["message_id"] == 77
+            && output["action"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(",prefix")),
         "unexpected native response: {output}"
     );
     ensure!(
         rx.try_recv().is_err(),
         "the replay emitted a duplicate response"
     );
-    println!("qualified native command replied while the legacy event loop was paused");
+    ensure!(
+        root.join("observe-seen").is_file() && root.join("dispatch-seen").is_file(),
+        "the worker did not receive both the update and its observer callback"
+    );
+    println!("native prefix command replied while the legacy event loop was paused");
     Ok(())
 }
 
@@ -91,7 +102,12 @@ fn worker(root: &Path) -> Result<()> {
     writer.flush()?;
     for line in io::stdin().lock().lines() {
         let req: Value = serde_json::from_str(&line?)?;
-        if req["type"] == "observe" || req["type"] == "dispatch" {
+        if let Some(kind @ ("observe" | "dispatch")) = req["type"].as_str() {
+            ensure!(
+                req["event"]["id"] == 77 && req["event"]["text"] == ",prefix",
+                "unexpected worker update"
+            );
+            fs::File::create_new(root.join(format!("{kind}-seen")))?;
             while !root.join("release-worker").is_file() {
                 thread::sleep(Duration::from_millis(10));
             }

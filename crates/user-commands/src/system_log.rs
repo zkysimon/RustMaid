@@ -4,46 +4,29 @@ use pagermaid_services::i18n::Catalog;
 
 use crate::{plugin_document::send_document, Command, Host};
 
-/// A verified log destination is tied to its original owner message and account transport.
+/// A verified Saved Messages command tied to its original account transport.
 pub struct LogChat<'a> {
     event: &'a Event,
     host: &'a dyn Host,
 }
 
 impl<'a> LogChat<'a> {
-    pub async fn from_command(
-        event: &'a Event,
-        host: &'a dyn Host,
-        setting: Option<&str>,
-    ) -> Result<Self> {
+    pub fn from_command(event: &'a Event, host: &'a dyn Host) -> Result<Self> {
         let cmd = Command {
             event,
             host,
-            modify: false,
             lang: Default::default(),
         };
         ensure!(
-            cmd.owner()
+            pagermaid_services::accepts_builtin_event(event)
+                && cmd.owner()
                 && cmd.self_id() == Some(event.sender_id)
+                && event.chat_id == event.sender_id
                 && event.sender_id > 0
                 && event.id > 0
                 && !cmd.has_subdialog()?,
-            "send_log requires the original account owner message"
+            "send_log requires the account owner's message in Saved Messages"
         );
-        if cmd.self_id() != Some(event.chat_id) {
-            let setting = setting.map(str::trim).unwrap_or_default();
-            let matches = match setting {
-                "" | "me" | "self" => false,
-                target => match target.parse::<i64>() {
-                    Ok(id) => id != 0 && id == event.chat_id,
-                    Err(_) => cmd.target(target).await?.id == event.chat_id,
-                },
-            };
-            ensure!(
-                matches,
-                "send_log requires Saved Messages or the enabled log chat"
-            );
-        }
         Ok(Self { event, host })
     }
 

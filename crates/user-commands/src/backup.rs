@@ -23,6 +23,25 @@ fn ordinary_owner_text(m: &t::Message, owner: i64, text: &str) -> bool {
         }
 }
 
+/// Verify the origin of a diagnostic without fetching anything. The parent supplies
+/// the owner already checked against the pinned event and the account-bound transport.
+pub fn original_saved_text(event: &Event, owner: i64) -> bool {
+    if event.kind != "message" || event.chat_id != owner || event.topic_id.is_some() {
+        return false;
+    }
+    let Some(encoded) = event.raw.as_ref().and_then(|raw| raw["tl"].as_str()) else {
+        return false;
+    };
+    let Ok(e::Update::NewMessage(update)) = crate::rpc::decode(encoded) else {
+        return false;
+    };
+    matches!(update.message, e::Message::Message(m)
+        if i64::from(m.id) == event.id
+            && matches!(&m.peer_id, e::Peer::User(user) if user.user_id == owner)
+            && m.edit_date.is_none()
+            && ordinary_owner_text(&m, owner, &event.text))
+}
+
 /// Confirm a new command against its parent-held Telegram update and its current
 /// message. An old update after a restart cannot re-run a command already edited
 /// to a receipt. A recovery reply must still be the owner's exact receipt.
@@ -34,7 +53,6 @@ pub async fn confirm_backup_command(
     let cmd = Command {
         event,
         host,
-        modify: false,
         lang: Default::default(),
     };
     let owner = cmd.self_id().context("missing Telegram account identity")?;

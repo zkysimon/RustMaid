@@ -35,6 +35,50 @@ struct Instance {
     catalog: Mutex<Option<(Vec<CatalogSource>, Catalog)>>,
 }
 
+#[pyclass(frozen)]
+struct PluginSettings {
+    instance: Py<Instance>,
+    owner: String,
+}
+
+#[pymethods]
+impl PluginSettings {
+    fn get_plugin_setting(&self, py: Python<'_>, key: &str) -> PyResult<Option<String>> {
+        let db = self.instance.borrow(py).services()?.clone();
+        py.allow_threads(|| db.plugin_setting(&self.owner, key))
+            .map_err(service_error)
+    }
+}
+
+/// The loader supplies the installed plugin ID when it creates this services view.
+pub fn bind_plugin_settings(
+    services: &Bound<'_, PyAny>,
+    shared: &Bound<'_, PyDict>,
+    owner: &str,
+) -> PyResult<()> {
+    let scoped = Bound::new(
+        services.py(),
+        PluginSettings {
+            instance: item(shared, "_management_instance")?.extract()?,
+            owner: owner.to_owned(),
+        },
+    )?;
+    services.setattr("get_plugin_setting", scoped.getattr("get_plugin_setting")?)
+}
+
+#[pymethods]
+impl Instance {
+    fn command_prefix(&self, text: &str) -> PyResult<Option<String>> {
+        Ok(self
+            .services()?
+            .prefixes()
+            .map_err(service_error)?
+            .into_iter()
+            .filter(|prefix| text.starts_with(prefix.as_str()))
+            .max_by_key(|prefix| prefix.len()))
+    }
+}
+
 impl Instance {
     fn local(&self) -> PyResult<Catalog> {
         if let Some(catalog) = self.local.get() {
@@ -273,4 +317,49 @@ pub(crate) fn install(
     }
     modules.call_method1("update", (&views,))?;
     shared.set_item(cache_key, views)
+}
+
+#[cfg(test)]
+mod scoped_settings_tests {
+    use super::*;
+
+    #[test]
+    fn plugin_views_read_only_their_bound_settings_and_observe_edits() -> PyResult<()> {
+        let root = tempfile::tempdir()?;
+        let db = Services::open(root.path().join("data")).map_err(service_error)?;
+        db.set_plugin_setting("one", "color", Some("red"))
+            .map_err(service_error)?;
+        db.set_plugin_setting("two", "color", Some("blue"))
+            .map_err(service_error)?;
+        Python::with_gil(|py| {
+            let shared = PyDict::new(py);
+            shared.set_item(
+                "_management_instance",
+                Bound::new(
+                    py,
+                    Instance {
+                        root: root.path().to_path_buf(),
+                        local: OnceLock::new(),
+                        services: OnceLock::from(db.clone()),
+                        catalog: Mutex::new(None),
+                    },
+                )?,
+            )?;
+            let view = |owner| -> PyResult<_> {
+                let module = PyModule::new(py, "pagermaid.services")?;
+                bind_plugin_settings(module.as_any(), &shared, owner)?;
+                module.getattr("get_plugin_setting")
+            };
+            let one = view("one")?;
+            let two = view("two")?;
+            assert_eq!(one.call1(("color",))?.extract::<String>()?, "red");
+            assert_eq!(two.call1(("color",))?.extract::<String>()?, "blue");
+            assert!(one.call1(("unset",))?.is_none());
+            assert!(one.call1(("two", "color")).is_err());
+            db.set_plugin_setting("one", "color", Some("green"))
+                .map_err(service_error)?;
+            assert_eq!(one.call1(("color",))?.extract::<String>()?, "green");
+            Ok(())
+        })
+    }
 }

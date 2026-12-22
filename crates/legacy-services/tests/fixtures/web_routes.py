@@ -1,4 +1,5 @@
 """Exercise the plugin-scoped modules with real AMIS and in-process ASGI."""
+import contextvars
 import inspect
 import secrets
 import sys
@@ -23,6 +24,14 @@ for modules in (pyro_views, modify_views):
     with patch.dict(sys.modules, web_modules):
         from pagermaid.web import Config, Web
         from pagermaid.web.api import base_api_router, help_route
+        from pagermaid.web.api.login import UserModel, login
+        from pagermaid.web.api.bot_info import bot_restart, bot_update
+        from pagermaid.web.api.plugin import set_remote_plugin_status
+        params = inspect.signature(login).parameters
+        assert list(params) == ["user"] and params["user"].annotation is UserModel
+        for fn, shape in ((bot_restart, "()"), (bot_update, "()"), (set_remote_plugin_status, "(data: dict)")):
+            assert inspect.iscoroutinefunction(fn) and str(inspect.signature(fn)) == shape
+            assert getattr(modules[fn.__module__], fn.__name__) is fn
         from pagermaid.web.api.web_login_passkey import html_route
         from pagermaid.web.pages.main import admin_app
         assert Web is modules["pagermaid.web"].Web and Config is modules["pagermaid.config"].Config
@@ -71,16 +80,24 @@ async def exercise():
     instance.stop()
     assert instance.shutdown_event.is_set() and instance.web_server is None
     web.Config.WEB_ENABLE = True
-    for control in (instance.start, instance.stop):
-        try:
-            result = control()
-            if inspect.isawaitable(result):
-                await result
-        except NotImplementedError:
-            pass
-        else:
-            raise AssertionError("the worker has no supervisor lifecycle capability")
+    wire.web_start.assert_not_called()
+    wire.web_stop.assert_not_called()
+    wire.web_start.return_value = None
+    assert await instance.start() is None
+    wire.web_start.assert_called_once_with()
+    instance.shutdown_event.clear()
+    wire.web_stop.side_effect = PermissionError("inactive worker")
+    try:
+        instance.stop()
+    except PermissionError:
+        assert not instance.shutdown_event.is_set()
+    else:
+        raise AssertionError("failed stop was reported as successful")
+    wire.web_stop.side_effect = None
+    assert instance.stop() is None and instance.shutdown_event.is_set()
+    wire.web_stop.assert_called_with()
     web.Config.WEB_ENABLE = False
+    instance = web.Web()
     with ThreadPoolExecutor(max_workers=2) as threads:
         for result in (threads.submit(instance.init_web), threads.submit(instance.init_web)):
             result.result()
@@ -93,13 +110,14 @@ async def exercise():
 
     direct = FastAPI()
     @api.login_route.post("/rotate-before-login")
-    async def rotate_before_login(request: Request):
+    async def rotate_before_login():
         web.Config.WEB_SECRET_KEY = ""
-        return await api.login.login(api.login.UserModel(), request=request)
+        return await api.login.login(api.login.UserModel())
 
     direct.include_router(api.login_route)
     direct.include_router(api.help_route, prefix="/mounted")
     direct.include_router(api.plugin_route, prefix="/different")
+    direct.include_router(api.bot_info_route, prefix="/different")
     direct.include_router(api.web_login_passkey_html_route, prefix="/mounted")
     @api.base_api_router.get("/extension")
     async def extension():
@@ -119,6 +137,24 @@ async def exercise():
         value = "native fixture log\n" if view == "get_log" else {"status": 0, "fixture_view": view}
         return {"receipt": receipt, "value": value}
     wire.web_view.side_effect = native_view
+    changes = []
+    def native_change(change):
+        try:
+            unpack_change(object(), change)
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("another worker accepted the change")
+        name, data, headers = unpack_change(wire, change)
+        try:
+            unpack_change(wire, change)
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("the request could be replayed")
+        changes.append((name, data, dict(headers)))
+        return native_view(name, data, headers)
+    wire.web_change.side_effect = native_change
     transport = httpx2.ASGITransport(app=direct, client=("127.0.0.1", 1234))
     async with httpx2.AsyncClient(transport=transport, base_url="http://127.0.0.1") as http:
         protected = ["/mounted/help", "/mounted/web_login_passkey", "/pagermaid/api/help", "/pagermaid/api/extension"]
@@ -141,6 +177,9 @@ async def exercise():
                      "response": dict.fromkeys(("authenticatorData", "clientDataJSON", "signature", "userHandle"), "Zg==")}
         cases = [
             ("GET", "get_remote_plugins", "get_remote_plugins", None),
+            ("POST", "bot_restart", "bot_restart", None),
+            ("POST", "bot_update", "bot_update", {}),
+            ("POST", "set_remote_plugin_status", "set_remote_plugin_status", {"plugin":"fixture", "status":1, "url":"ignored"}),
             ("POST", "set_local_plugin_status", "set_local_plugin_status", {"plugin":"fixture", "status":1}),
             ("POST", "remove_local_plugin", "remove_local_plugin", {"plugin":"fixture"}),
             ("POST", "set_ignore_group_status", "set_ignore_group_status", {"id":-42, "status":1}),
@@ -156,6 +195,56 @@ async def exercise():
             answer = await http.request(method, "/pagermaid/api/" + path, headers=native, **args)
             assert answer.status_code == 200 and answer.json()["fixture_view"] == name, (name, answer.text)
             wire.finish_web_views.assert_called_with([receipt])
+        forwarded = {"host":"127.0.0.1", "token":native_token}
+        assert changes == [
+            ("bot_restart", {}, forwarded),
+            ("bot_update", {}, forwarded),
+            ("set_remote_plugin_status", {"plugin":"fixture", "status":1}, forwarded),
+        ]
+        for name, arg in (("bot_restart", None), ("bot_update", None),
+                          ("set_remote_plugin_status", {"plugin": "fixture", "status": False})):
+            fn = getattr(api.plugin if arg is not None else api.bot_info, name)
+            path = "/pagermaid/api/" + name
+            candidate = Request({"type":"http", "method":"POST", "path":path,
+                                 "headers":[(b"host", b"localhost"), (b"token", native_token.encode())]})
+            with api._management_request(candidate):
+                try:
+                    await fn(*([] if arg is None else [arg]))
+                except PermissionError:
+                    pass
+                else:
+                    raise AssertionError("a directly constructed request authorized " + name)
+            assert (await http.get(path, headers=native)).status_code == 405
+            assert (await http.post("/different/" + name, headers=native, json=arg)).status_code == 403
+            assert (await http.post(path, json=arg)).status_code == 403
+            foreign = {"origin": "https://foreign.invalid", "cookie": "token_ck=" + native_token}
+            assert (await http.post(path, headers=foreign, json=arg)).status_code == 403
+        assert (await http.post("/pagermaid/api/bot_update", headers=native, json={"url":"invalid"})).status_code == 403
+        original = api.plugin.set_remote_plugin_status
+        async def different_plugin(data: dict):
+            return await original(dict(data, plugin="other"))
+        direct.dependency_overrides[original] = different_plugin
+        try:
+            changed = await http.post("/pagermaid/api/set_remote_plugin_status", headers=native,
+                                      json={"plugin":"fixture", "status":True})
+            assert changed.status_code == 403
+        finally:
+            del direct.dependency_overrides[original]
+        assert wire.web_change.call_count == 3
+        held = {}
+        def refuse_change(change):
+            held.update(change=change, context=contextvars.copy_context())
+            raise RuntimeError("Web management permission denied")
+        wire.web_change.side_effect = refuse_change
+        refused = await http.post("/pagermaid/api/bot_update", headers=native)
+        assert refused.status_code == 403
+        try:
+            held["context"].run(unpack_change, wire, held["change"])
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("an unused change survived its HTTP request")
+        wire.web_change.side_effect = native_change
         # A cookie stays a cookie. Unrelated headers and cookies stay in ASGI.
         cookie_only = {"cookie": "unrelated=unshared; token_ck=" + native_token}
         assert (await http.get("/pagermaid/api/get_remote_plugins", headers=cookie_only)).status_code == 200
@@ -185,10 +274,13 @@ async def exercise():
         assert (await http.get(protected[1])).headers["content-type"].startswith("text/html")
         assert (await http.get("/pagermaid/api/extension")).json() == {"ok": True}
         assert (await http.get("/mounted/help", headers={"origin": "https://foreign.invalid"})).status_code == 403
-        for path in ("/pagermaid/api/run_sh", "/pagermaid/api/run_eval"):
-            assert (await http.get(path)).status_code == 404
-        assert (await http.post("/pagermaid/api/bot_restart")).status_code == 404
-        assert (await http.post("/rotate-before-login")).status_code == 503
+        for name in ("run_cmd", "run_sh", "run_eval"):
+            for method in ("GET", "POST"):
+                assert (await http.request(method, "/pagermaid/api/" + name, headers=native)).status_code == 404
+        for name in ("bot_restart", "bot_update", "set_remote_plugin_status"):
+            body = {"plugin":"fixture", "status":False} if name == "set_remote_plugin_status" else {}
+            assert (await http.post("/pagermaid/api/" + name, json=body)).status_code == 403
+        assert (await http.post("/rotate-before-login")).status_code == 400
         # ASGI reports the per-connection destination even on a wildcard listener.
         # A loopback-looking scope cannot establish the underlying socket's bind.
         calls = wire.framework.call_count

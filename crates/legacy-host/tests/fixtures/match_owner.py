@@ -6,9 +6,10 @@ command_event = None
 
 
 @listener(command="original", ignore_edited=True)
-async def qualified(event):
+async def command(event):
     global command_event
     assert isinstance(event, events.NewMessage.Event)
+    assert event.pattern_match.groups() == ("!!", "payload")
     assert event.arguments == "payload"
     assert vars(event.message)["_pagermaid_match"] == ("!!", "renamed")
     command_event = event

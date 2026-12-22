@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use pyo3::{
     exceptions::{PyAttributeError, PyValueError},
     prelude::*,
-    types::{PyBytes, PyDict, PyModule, PyTuple},
+    types::{PyDict, PyModule, PyTuple},
 };
 
 use crate::{export, helpers::asynchronous, insert_module, item, new_module};
@@ -127,86 +127,20 @@ pub(crate) fn constant_after<'py>(
         .call_method1("then", (pending, after))
 }
 
-#[pyfunction(pass_module, name = "_disable_log")]
-fn disable_log(module: &Bound<'_, PyModule>, _exc: &Bound<'_, PyAny>) -> PyResult<()> {
-    let config = module.getattr("Config")?;
-    config.setattr("LOG", false)?;
-    config.setattr("LOG_ID", "me")
-}
-
-fn send_log<'py>(
-    module: &Bound<'py, PyModule>,
-    message: &str,
-    notice: bool,
-    archived: bool,
-) -> PyResult<Bound<'py, PyAny>> {
-    let py = module.py();
-    let none = py.None().into_bound(py);
-    module
-        .getattr("logs")?
-        .call_method1("info", (message.replace('`', "\""),))?;
-    let config = module.getattr("Config")?;
-    if !config.getattr("LOG")?.is_truthy()? {
-        return Ok(none);
-    }
-    let mut target = config.getattr("LOG_ID")?;
-    let modify = modify(module)?;
-    let kwargs = PyDict::new(py);
-    if archived && modify {
-        target = match py.import("builtins")?.call_method1("int", (target,)) {
-            Ok(id) => id,
-            Err(err) if err.is_instance_of::<PyValueError>(py) => return Ok(none),
-            Err(err) => return Err(err),
-        };
-    } else if !archived {
-        let schedule = if notice {
-            let dt = py.import("datetime")?;
-            let delta = dt.call_method1("timedelta", (0, 3))?;
-            dt.getattr("datetime")?
-                .call_method0("now")?
-                .call_method1("__add__", (delta,))?
-        } else {
-            none.clone()
-        };
-        kwargs.set_item(if modify { "schedule" } else { "schedule_date" }, schedule)?;
-    }
-    let pending =
-        module
-            .getattr("bot")?
-            .call_method("send_message", (target, message), Some(&kwargs));
-    if archived {
-        return constant_after(module, &pending?, none);
-    }
-    match pending {
-        Ok(sent) => {
-            let args = PyDict::new(py);
-            args.set_item("failure", module.getattr("_disable_log")?)?;
-            module.getattr("_async")?.call_method(
-                "then",
-                (constant_after(module, &sent, none)?,),
-                Some(&args),
-            )
-        }
-        Err(err) if err.is_instance_of::<pyo3::exceptions::PyException>(py) => {
-            disable_log(module, err.value(py))?;
-            Ok(none)
-        }
-        Err(error) => Err(error),
-    }
+fn record_log(module: &Bound<'_, PyModule>, text: &str) -> PyResult<()> {
+    module.getattr("logs")?.call_method1("info", (text,))?;
+    Ok(())
 }
 
 #[pyfunction(pass_module, signature=(message, notice=false))]
-fn log<'py>(
-    module: &Bound<'py, PyModule>,
-    message: &str,
-    notice: bool,
-) -> PyResult<Bound<'py, PyAny>> {
-    send_log(module, message, notice, false)
+fn log(module: &Bound<'_, PyModule>, message: &str, notice: bool) -> PyResult<()> {
+    let _ = notice;
+    archived_log(module, message)
 }
 
 #[pyfunction(pass_module, name = "_archived_log")]
-fn archived_log<'py>(module: &Bound<'py, PyModule>, message: &str) -> PyResult<Bound<'py, PyAny>> {
-    send_log(module, message, false, true)
+fn archived_log(module: &Bound<'_, PyModule>, message: &str) -> PyResult<()> {
+    record_log(module, &message.replace('`', "\""))
 }
 
 #[pyfunction]
@@ -343,41 +277,20 @@ fn obtain_message<'py>(
 }
 
 #[pyfunction(pass_module, signature=(plaintext, chat_id, file_name, reply_id=None, caption=None))]
-fn attach_log<'py>(
-    module: &Bound<'py, PyModule>,
+fn attach_log(
+    module: &Bound<'_, PyModule>,
     plaintext: &str,
-    chat_id: &Bound<'py, PyAny>,
+    chat_id: &Bound<'_, PyAny>,
     file_name: PathBuf,
-    reply_id: Option<&Bound<'py, PyAny>>,
-    caption: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let py = module.py();
-    let file = py
-        .import("io")?
-        .call_method1("BytesIO", (PyBytes::new(py, plaintext.as_bytes()),))?;
-    file.setattr(
-        "name",
-        file_name
-            .file_name()
-            .ok_or_else(|| PyValueError::new_err("expected a log filename"))?,
-    )?;
-    let modify = modify(module)?;
-    let kwargs = PyDict::new(py);
-    kwargs.set_item(
-        if modify {
-            "reply_to"
-        } else {
-            "reply_to_message_id"
-        },
-        reply_id,
-    )?;
-    kwargs.set_item("caption", caption)?;
-    let sent = module.getattr("bot")?.call_method(
-        if modify { "send_file" } else { "send_document" },
-        (chat_id, file),
-        Some(&kwargs),
-    )?;
-    constant_after(module, &sent, py.None().into_bound(py))
+    reply_id: Option<&Bound<'_, PyAny>>,
+    caption: Option<&Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    // Legacy plugins can still supply delivery options. Record the text locally.
+    let _ = (chat_id, reply_id, caption);
+    if file_name.file_name().is_none() {
+        return Err(PyValueError::new_err("expected a log filename"));
+    }
+    record_log(module, plaintext)
 }
 
 pub(crate) fn add<'py>(
@@ -435,7 +348,6 @@ pub(crate) fn add<'py>(
         item(modules, "pagermaid.config")?.getattr("Config")?,
     )?;
     bot.setattr("lang", utils.getattr("lang")?)?;
-    bot.add_function(wrap_pyfunction!(disable_log, &bot)?)?;
     bot.add_function(wrap_pyfunction!(log, &bot)?)?;
     bot.add_function(wrap_pyfunction!(archived_log, &bot)?)?;
     bot.add_function(wrap_pyfunction!(obtain_message, &bot)?)?;

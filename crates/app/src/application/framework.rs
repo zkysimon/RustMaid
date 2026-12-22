@@ -29,6 +29,7 @@ struct Entry {
     system: Option<Arc<super::system::PacketState>>,
     package: Option<Arc<super::apt::PacketState>>,
     backup: Option<Arc<super::backup::Packet>>,
+    update: Option<Arc<super::update::Packet>>,
 }
 
 #[derive(Default)]
@@ -60,6 +61,7 @@ impl Deliveries {
                 system: None,
                 package: None,
                 backup: None,
+                update: None,
             },
         );
         Ok(Delivery { book: self, id })
@@ -72,6 +74,18 @@ impl Deliveries {
             .map_err(|_| anyhow!("packet registry poisoned"))?;
         let entry = active.get_mut(&id).context("package command has expired")?;
         Ok(entry.package.get_or_insert_with(Default::default).clone())
+    }
+
+    pub(super) fn update(&self, id: u64) -> Result<(Packet, Arc<super::update::Packet>)> {
+        let mut active = self
+            .active
+            .lock()
+            .map_err(|_| anyhow!("packet registry poisoned"))?;
+        let entry = active.get_mut(&id).context("update command has expired")?;
+        Ok((
+            entry.packet.clone(),
+            entry.update.get_or_insert_with(Default::default).clone(),
+        ))
     }
 
     pub(super) fn backup(&self, id: u64) -> Result<(Packet, Arc<super::backup::Packet>)> {
@@ -98,7 +112,7 @@ impl Deliveries {
         ))
     }
 
-    fn get(&self, id: u64) -> Result<Packet> {
+    pub(super) fn get(&self, id: u64) -> Result<Packet> {
         self.active
             .lock()
             .map_err(|_| anyhow!("packet registry poisoned"))?
@@ -174,6 +188,20 @@ impl Transport for WorkerEndpoint {
         let packet_id = action.extra["packet_id"]
             .as_u64()
             .context("framework commands require an active plugin callback")?;
+        if method == "update" {
+            let force = params["force"]
+                .as_bool()
+                .context("update requires a boolean force flag")?;
+            ensure!(
+                params == &json!({"force":force})
+                    && action.extra.as_object().is_some_and(|fields| fields.len() == 3),
+                "unexpected update parameters"
+            );
+            runtime
+                .run_update(packet_id, Some((&self.worker_updates, force)))
+                .await?;
+            return Ok(json!({"handled":true,"stop":false}));
+        }
         if super::backup::handles(method) {
             ensure!(
                 params == &json!({"arguments":""}),
@@ -185,10 +213,7 @@ impl Transport for WorkerEndpoint {
             return Ok(json!({"handled":true,"stop":false}));
         }
         if super::system::handles(method) {
-            ensure!(
-                params == &json!({"arguments":""}),
-                "system commands do not accept worker parameters"
-            );
+            super::system::validate_worker_request(method, &action)?;
             runtime
                 .run_system(packet_id, method, Some(&self.worker_updates))
                 .await?;
@@ -216,7 +241,13 @@ impl Transport for WorkerEndpoint {
             .await?;
         let command = row.command.as_deref().unwrap();
         ensure!(
-            !rules.ignored && !rules.disabled.contains(command),
+            !rules.ignored
+                && !rules.disabled.contains(command)
+                && row
+                    .parent
+                    .as_ref()
+                    .is_none_or(|p| !rules.disabled.contains(p))
+                && (row.plugin != MANAGEMENT || !rules.disabled.contains(&row.handler)),
             "command is disabled for this update"
         );
         if !original.outgoing {
@@ -238,14 +269,6 @@ impl Transport for WorkerEndpoint {
                 Some(values) => values.iter().map(String::as_str).collect(),
                 None => super::apt::arguments(&row.handler, args),
             };
-            ensure!(
-                !rules.disabled.contains(&row.handler)
-                    && row
-                        .parent
-                        .as_ref()
-                        .is_none_or(|p| !rules.disabled.contains(p)),
-                "command is disabled for this update"
-            );
             let sensitive = super::apt::sensitive(&row.handler, &parts);
             let matched = generation.routes.plan(&original, &rules)?.find(|c| {
                 c.registration.plugin == MANAGEMENT
@@ -301,8 +324,7 @@ impl Transport for WorkerEndpoint {
             return Ok(json!({"handled":true,"stop":false}));
         }
         if row.plugin == MANAGEMENT
-            && !(matches!(command, "plugins" | "apt")
-                && matches!(args.trim(), "" | "list" | "status")
+            && !(command == "apt" && matches!(args.trim(), "" | "list" | "status")
                 || command == "reload")
         {
             bail!("this management action requires its own owner command");
@@ -316,15 +338,6 @@ impl Transport for WorkerEndpoint {
             runtime.reload().await?;
             return Ok(Value::Null);
         }
-        let prefix = if original.outgoing {
-            rules
-                .prefixes
-                .first()
-                .context("missing command prefix")?
-                .as_str()
-        } else {
-            "/"
-        };
         let parent = row.parent.as_deref().unwrap_or(command);
         let spelling = if row.disallow_alias {
             parent
@@ -339,7 +352,21 @@ impl Transport for WorkerEndpoint {
             Some(_) => format!("{spelling} {command}"),
             None => spelling.to_owned(),
         };
-        let mut text = format!("{prefix}pm:{matched}");
+        let preferred = if original.outgoing {
+            rules
+                .prefixes
+                .iter()
+                .filter(|p| original.text.starts_with(p.as_str()))
+                .max_by_key(|p| p.len())
+                .or_else(|| rules.prefixes.first())
+                .context("missing command prefix")?
+                .as_str()
+        } else {
+            "/"
+        };
+        let prefix =
+            pagermaid_services::command_example_prefix(preferred, &matched, &rules.prefixes);
+        let mut text = format!("{prefix}{matched}");
         if !args.is_empty() {
             text.push(' ');
             text.push_str(args);
@@ -408,7 +435,12 @@ mod tests {
             .pin(Arc::new(event.clone()), generation.clone())?;
         assert!(endpoint.invoke(command(incoming.id)).await.is_err());
         assert!(accounts.0.lock().unwrap().is_empty());
+        runtime
+            .builtins
+            .services()
+            .update_prefixes("set", &["!".into(), "!p".into()])?;
         event.outgoing = true;
+        event.text = "!legacy_plugin".into();
         let outgoing = runtime.deliveries.pin(Arc::new(event), generation)?;
         assert_eq!(
             endpoint.invoke(command(outgoing.id)).await?["handled"],
@@ -417,6 +449,17 @@ mod tests {
         let delivered = accounts.0.lock().unwrap()[0].clone();
         assert_eq!((delivered.chat_id, delivered.message_id), (101, Some(42)));
         assert_eq!(delivered.extra["topic_id"], 13);
+        assert!(delivered.text.contains("!pprefix"));
+
+        runtime
+            .builtins
+            .services()
+            .set_config("disabled_cmd", &json!(["apt"]))?;
+        let mut reload = command(outgoing.id);
+        reload.extra["method"] = "reload".into();
+        reload.extra["params"]["notify"] = false.into();
+        let error = endpoint.invoke(reload).await.unwrap_err();
+        assert!(format!("{error:#}").contains("disabled"));
         let expired = outgoing.id;
         drop(outgoing);
         assert!(endpoint.invoke(command(expired)).await.is_err());

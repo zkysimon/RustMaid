@@ -28,7 +28,23 @@
     </section>
     <section id="plugins" hidden>
       <button type="button" id="reload">Reload plugins</button><h2>Local plugins</h2><div id="local-plugins"></div>
-      <h2>Plugin catalog</h2><div id="remote-plugins"></div>
+      <h2>Plugin catalog</h2>
+      <form id="search-plugins"><label>Plugin name or pattern <input type="search" name="query"></label><button>Search</button></form>
+      <div id="remote-plugins"></div>
+      <dialog id="plugin-details" aria-labelledby="plugin-title">
+        <h2 id="plugin-title"></h2><dl id="plugin-fields"></dl>
+        <form method="dialog"><button>Close</button></form>
+      </dialog>
+      <dialog id="plugin-settings" aria-labelledby="settings-title">
+        <h2 id="settings-title"></h2>
+        <form id="plugin-setting"><fieldset id="setting-fields">
+          <label>Setting key <input name="key" required></label>
+          <label>Value <textarea name="value" rows="3" autocomplete="off" spellcheck="false"></textarea></label>
+          <div class="actions"><button value="read">Read</button><button value="set">Save</button><button value="unset">Unset</button></div>
+        </fieldset></form>
+        <p>Use a key that this plugin reads.</p><output id="setting-result" role="status"></output>
+        <form method="dialog"><button>Close</button></form>
+      </dialog>
     </section>
     <section id="groups" hidden>
       <h2>Ignored groups</h2>

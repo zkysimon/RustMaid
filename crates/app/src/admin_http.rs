@@ -35,7 +35,12 @@ impl Console {
 
     async fn commands(&self) -> WebResult<Value> {
         let (mut data, aliases) = tokio::try_join!(self.read("help"), self.aliases())?;
-        for row in data.as_array_mut().ok_or(ManagementError::Unavailable)? {
+        let mut commands = BTreeMap::new();
+        for mut row in data
+            .as_array_mut()
+            .ok_or(ManagementError::Unavailable)?
+            .drain(..)
+        {
             let command = row["command"]
                 .as_str()
                 .ok_or(ManagementError::Unavailable)?;
@@ -57,12 +62,30 @@ impl Console {
                     .unwrap_or_else(|| preview_alias(&aliases, command)),
                 None => command.to_owned(),
             };
+            let mut registration: pagermaid_router::Registration =
+                serde_json::from_value(row.clone()).map_err(|_| ManagementError::Unavailable)?;
+            registration.builtin = crate::contract::is_builtin(&registration.plugin);
+            let rank = registration.command_precedence();
+            let key = spelling.to_ascii_lowercase();
             row["command"] = spelling.into();
             if row["use"].is_null() && row["description"].is_string() {
                 row["use"] = row["description"].clone();
             }
+            if commands.get(&key).is_none_or(|(best, _)| rank < *best) {
+                commands.insert(key, (rank, row));
+            }
         }
-        Ok(data)
+        Ok(Value::Array(
+            commands.into_values().map(|(_, row)| row).collect(),
+        ))
+    }
+}
+
+fn change_error(error: anyhow::Error) -> ManagementError {
+    if error.is::<crate::packages::NotInstalled>() {
+        ManagementError::LocalPluginNotFound
+    } else {
+        ManagementError::Rejected("The application could not apply this change")
     }
 }
 
@@ -81,20 +104,7 @@ impl Management for Console {
             Query::Status => self.read("status").await,
             Query::Health => self.read("health").await,
             Query::Commands => self.commands().await,
-            Query::LocalPlugins => {
-                let mut plugins = self.read("plugins").await?;
-                let rows = plugins.as_array_mut().ok_or(ManagementError::Unavailable)?;
-                for row in rows {
-                    let name = row["name"].as_str().ok_or(ManagementError::Unavailable)?;
-                    let family = match row["family"].as_str() {
-                        Some("native") => "pm",
-                        Some("legacy") => "legacy",
-                        _ => continue,
-                    };
-                    row["selector"] = format!("{family}:{name}").into();
-                }
-                Ok(plugins)
-            }
+            Query::LocalPlugins => self.read("plugins").await,
             Query::RemotePlugins => self.read("catalog.list").await,
             Query::Aliases => {
                 let rows: Vec<_> = self
@@ -144,19 +154,81 @@ impl Management for Console {
             Change::ClearIgnoredGroups => ("groups.clear", json!({})),
             Change::Reload => ("reload", json!({})),
             Change::Restart => ("restart", json!({})),
-            Change::Update => return Err(ManagementError::Unsupported),
+            Change::Update => {
+                // Only the listener with a nonempty authentication key publishes this handle.
+                if self
+                    .runtime
+                    .web_console
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_none()
+                {
+                    return Err(ManagementError::Rejected(
+                        "Set a Web secret key to authorize RustMaid updates",
+                    ));
+                }
+                return self
+                    .runtime
+                    .admin("update", json!({}))
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| {
+                        self.runtime.record(format!("RustMaid update: {error:#}"));
+                        ManagementError::Rejected(crate::self_update::public_error(&error))
+                    });
+            }
         };
         self.runtime
             .admin(operation, params)
             .await
             .map(|_| ())
-            .map_err(|e| {
-                if e.is::<crate::packages::NotInstalled>() {
+            .map_err(change_error)
+    }
+
+    async fn search_plugins(&self, query: &str) -> WebResult<Value> {
+        self.runtime
+            .admin("catalog.search", json!({"query":query}))
+            .await
+            .map_err(|_| ManagementError::Rejected("Unable to search the plugin catalog"))
+    }
+
+    async fn show_plugin(&self, plugin: &str) -> WebResult<Value> {
+        self.runtime
+            .admin("catalog.show", json!({"name":plugin}))
+            .await
+            .map_err(|_| ManagementError::Unavailable)
+    }
+
+    async fn update_plugin(&self, plugin: &str) -> WebResult<()> {
+        self.runtime
+            .admin("catalog.update", json!({"name":plugin}))
+            .await
+            .map(|_| ())
+            .map_err(change_error)
+    }
+
+    async fn plugin_setting(
+        &self,
+        plugin: &str,
+        key: &str,
+        value: Option<&str>,
+        unset: bool,
+    ) -> WebResult<Value> {
+        self.runtime.manage_plugin_setting(plugin.to_owned(), key.to_owned(), value.map(str::to_owned), unset)
+            .await.map_err(|error| {
+                if error.is::<crate::packages::NotInstalled>() {
                     ManagementError::LocalPluginNotFound
                 } else {
-                    ManagementError::Rejected("The application could not apply this change")
+                    ManagementError::Rejected("Cannot access this setting. Check the key, plugin permissions and storage limits.")
                 }
             })
+    }
+
+    async fn legacy_remote_plugins(&self) -> WebResult<Value> {
+        // The v1 worker model accepts numeric versions and historical feed records.
+        crate::catalog_admin::request(self.runtime.root(), "catalog.list", json!({}))
+            .await
+            .map_err(|_| ManagementError::Unavailable)
     }
 
     async fn login(&self, step: LoginStep) -> WebResult<LoginState> {
@@ -282,42 +354,53 @@ pub async fn serve(root: &Path, runtime: Arc<Runtime>, login: Arc<dyn Login>) ->
     let listener = TcpListener::bind((host, port))
         .await
         .context("bind the RustMaid web listener")?;
-    serve_bound(listener, runtime, login, key, origins, secure_cookies).await
+    let configured_loopback = validate_bind_host(host, "").is_ok();
+    serve_bound(
+        listener,
+        runtime,
+        login,
+        key,
+        origins,
+        secure_cookies,
+        configured_loopback,
+    )
+    .await
 }
 
-async fn serve_bound(
+pub(crate) async fn serve_bound(
     listener: TcpListener,
     runtime: Arc<Runtime>,
     login: Arc<dyn Login>,
     key: String,
     origins: Vec<String>,
     secure_cookies: bool,
+    configured_loopback: bool,
 ) -> Result<()> {
     let credential_required = !key.is_empty();
+    // A worker can only reactivate a weak-key bind if both the configured
+    // hostname and the supervisor's actual socket are loopback.
+    let worker_may_start = key.trim().len() >= 32
+        || (configured_loopback && listener.local_addr()?.ip().to_canonical().is_loopback());
     let mut config = WebConfig::new(key, release_code()?);
     config.allowed_origins = origins;
     config.secure_cookies = secure_cookies;
-    let shutdown = Arc::clone(&runtime);
     let backend = Arc::new(Console {
-        runtime,
-        account: login,
+        runtime: runtime.clone(),
+        account: login.clone(),
     });
     let routes = pagermaid_web::router(&listener, backend, config)?;
     // Keyless loopback mode relies on the actual HTTP connection. A worker
     // cannot attest a browser's address. Publish only a credential-checked console.
-    let relay = Arc::new(pagermaid_web::LegacyConsole::new(routes.clone()));
-    if credential_required {
-        shutdown
-            .web_console
-            .set(Arc::downgrade(&relay))
-            .map_err(|_| anyhow!("Web console already running"))?;
-    }
-    pagermaid_web::serve_routes(listener, routes, async move {
-        shutdown.stopping().await;
-    })
-    .await?;
-    drop(relay);
-    Ok(())
+    let relay =
+        credential_required.then(|| Arc::new(pagermaid_web::LegacyConsole::new(routes.clone())));
+    runtime
+        .serve_web(
+            || pagermaid_web::web_lifecycle::ConsoleListener::new(listener, routes),
+            relay,
+            worker_may_start,
+            login.as_ref(),
+        )
+        .await
 }
 
 #[cfg(test)]

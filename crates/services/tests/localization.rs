@@ -140,15 +140,15 @@ fn localized_commands_use_yaml_environment_and_english_fallback() -> Result<()> 
     ] {
         assert!(detail.contains(t(key)), "{key}: {detail}");
     }
-    let mut plugin = Registration::command(Dialect::Pyro, "sample", "prefix", "prefix");
+    let mut plugin = Registration::command(Dialect::Pm, "sample", "prefix", "prefix");
     plugin
         .metadata
         .insert("description".into(), "Plugin-owned description!".into());
     registered.push(plugin);
     let help_event: Event = serde_json::from_value(serde_json::json!({
-        "id":30,"chat_id":123,"sender_id":123,"outgoing":true,"text":"!!help pyro:prefix",
+        "id":30,"chat_id":123,"sender_id":123,"outgoing":true,"text":"!!help prefix",
     }))?;
-    let help = services.invoke_builtin(&help_event, "help", "pyro:prefix", &registered)?;
+    let help = services.invoke_builtin(&help_event, "help", "prefix", &registered)?;
     assert!(help[0].text.contains("Plugin-owned description!"));
     assert!(!help[0].text.contains(t("prefix_des")));
     services.set_sudo_member(999, true)?;

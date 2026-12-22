@@ -310,7 +310,10 @@ pub(super) fn sources(
         let rows: Vec<(String, String)> = serde_json::from_value(extra.clone())
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         for (url, kind) in rows {
-            list.push(source(&url, dialect(&kind)?)?);
+            // The Python manager reads only the Python entries of a mixed apt source.
+            if kind != "native" {
+                list.push(source(&url, dialect(&kind)?)?);
+            }
         }
     }
     for row in manager.call_method0("get_remotes")?.try_iter()? {

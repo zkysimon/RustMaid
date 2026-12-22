@@ -21,6 +21,9 @@ pub(crate) struct Forwarded;
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum View {
+    BotRestart,
+    BotUpdate,
+    SetRemotePluginStatus,
     AddCommandAlias,
     SetIgnoreGroupStatus,
     ClearIgnoreGroup,
@@ -79,7 +82,27 @@ impl LegacyConsole {
         {
             return Err("Web management permission denied");
         }
+        // These operations accept only their historical form. In particular the
+        // worker cannot choose a download URL, binary, filesystem path or verb.
+        match view {
+            View::BotRestart | View::BotUpdate
+                if !data.is_null() && !data.as_object().is_some_and(|form| form.is_empty()) =>
+            {
+                return Err("Invalid legacy management request");
+            }
+            View::SetRemotePluginStatus
+                if !data.as_object().is_some_and(|form| {
+                    form.len() == 2 && form.contains_key("plugin") && form.contains_key("status")
+                }) =>
+            {
+                return Err("Invalid legacy management request")
+            }
+            _ => (),
+        }
         let (method, endpoint) = match view {
+            View::BotRestart => (Method::POST, "bot_restart"),
+            View::BotUpdate => (Method::POST, "bot_update"),
+            View::SetRemotePluginStatus => (Method::POST, "set_remote_plugin_status"),
             View::AddCommandAlias => (Method::POST, "command_alias"),
             View::SetIgnoreGroupStatus => (Method::POST, "set_ignore_group_status"),
             View::ClearIgnoreGroup => (Method::POST, "clear_ignore_group"),
@@ -143,9 +166,9 @@ impl LegacyConsole {
             .expect("infallible Axum router");
         match response.status() {
             StatusCode::OK => (),
-            // A native account adapter may not support a particular login method.
-            // Preserve its safe, explicit failure envelope for the legacy handler.
-            StatusCode::NOT_IMPLEMENTED if account_view => (),
+            // Preserve a native adapter's explicit, safe failure for an
+            // unavailable login method or application update.
+            StatusCode::NOT_IMPLEMENTED if account_view || matches!(view, View::BotUpdate) => (),
             StatusCode::UNPROCESSABLE_ENTITY if matches!(view, View::AddCommandAlias) => {
                 return Ok(json!({"status":1,"msg":"命令别名保存失败"}));
             }
@@ -174,6 +197,9 @@ impl LegacyConsole {
         let mut reply: Value =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid management response")?;
         if reply["status"] != 0 {
+            if matches!(view, View::SetRemotePluginStatus) {
+                reply["status"] = 1.into();
+            }
             if matches!(view, View::WebLoginPassword) && reply["status"] == 1 {
                 reply["msg"] = "需要重新扫码".into();
             }
@@ -188,6 +214,14 @@ impl LegacyConsole {
         let enabled = data["status"] == true || data["status"] == 1;
         let plugin = || data["plugin"].as_str().ok_or("Missing plugin name");
         reply["msg"] = match view {
+            View::BotRestart => return Ok(reply),
+            View::BotUpdate => "更新成功，请重启 PagerMaid 以应用更新。".into(),
+            View::SetRemotePluginStatus => format!(
+                "成功{} {}",
+                if enabled { "安装" } else { "卸载" },
+                plugin()?
+            )
+            .into(),
             View::AddCommandAlias => "命令别名保存成功".into(),
             View::SetIgnoreGroupStatus => {
                 let id = group_id(&data).ok_or("Invalid group ID")?;

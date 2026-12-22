@@ -387,7 +387,6 @@ async fn pingdc_times_only_successful_confirmed_advertised_dcs_and_marks_failure
     let host = TimedDc {
         script: Offline {
             steps: Mutex::new(steps.into()),
-            enable_log_fixture: false,
             language: Catalog::default(),
         },
     };

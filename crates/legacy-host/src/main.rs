@@ -52,8 +52,31 @@ fn main() -> Result<()> {
                 os.call_method1("close", (null,))?;
             }
             sys.setattr("stdout", sys.getattr("stderr")?)?;
+            let cache_tag: String = sys
+                .getattr("implementation")?
+                .getattr("cache_tag")?
+                .extract()?;
+            let platform: String = py
+                .import("sysconfig")?
+                .call_method0("get_platform")?
+                .extract()?;
+            let abi = format!("{cache_tag} {platform}");
+            let exe = std::env::current_exe()?;
+            let layer = py
+                .allow_threads(|| rustmaid_self_update::legacy_site_packages(&exe, &abi))
+                .map_err(|err| pyo3::exceptions::PyRuntimeError::new_err(format!("{err:#}")))?;
+            if let Some(site) = &layer {
+                // Verify and load the release's wheels before running .pth files from the
+                // deployment venv. Bytecode writes would mutate the verified layer.
+                sys.setattr("dont_write_bytecode", true)?;
+                let directory = site.to_string_lossy();
+                sys.getattr("path")?
+                    .call_method1("insert", (0, directory.as_ref()))?;
+                py.import("site")?
+                    .call_method1("addsitedir", (directory.as_ref(),))?;
+            }
             if let Some(venv) = std::env::var_os("VIRTUAL_ENV") {
-                add_venv(py, Path::new(&venv))?;
+                add_venv(py, Path::new(&venv), usize::from(layer.is_some()))?;
             }
             let sdk = PyModule::from_code(
                 py,
@@ -75,7 +98,7 @@ fn main() -> Result<()> {
     Ok(result?)
 }
 
-fn add_venv(py: Python<'_>, root: &Path) -> PyResult<()> {
+fn add_venv(py: Python<'_>, root: &Path, position: usize) -> PyResult<()> {
     let version = py.version_info();
     let site = if cfg!(windows) {
         root.join("Lib/site-packages")
@@ -101,7 +124,7 @@ fn add_venv(py: Python<'_>, root: &Path) -> PyResult<()> {
     if path.contains(&site)? {
         path.call_method1("remove", (&site,))?;
     }
-    path.call_method1("insert", (0, &site))?;
+    path.call_method1("insert", (position, &site))?;
     let executable = root.join(if cfg!(windows) {
         "Scripts/python.exe"
     } else {

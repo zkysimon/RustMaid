@@ -20,6 +20,7 @@ clap.workspace = true
 pagermaid-legacy-facade = { path = "../legacy-facade" }
 pagermaid-model.workspace = true
 pagermaid-sqlite = { path = "../sqlite" }
+rustmaid-self-update = { path = "../self-update" }
 pyo3 = { version = "0.24", features = ["auto-initialize"] }
 serde.workspace = true
 serde_json.workspace = true

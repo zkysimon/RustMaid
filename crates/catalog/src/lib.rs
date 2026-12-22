@@ -10,6 +10,7 @@
 
 mod feed;
 mod legacy;
+mod native;
 mod settings;
 mod store;
 mod transaction;
@@ -28,6 +29,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 pub use feed::{CatalogSource, MODIFY_SOURCE, PYRO_SOURCE};
 use feed::{Index, Selection};
+pub use native::{NativeRemote, SourceProbe};
 pub use store::local_versions;
 use store::{Files, RestorePoint, Store};
 
@@ -157,6 +159,7 @@ impl Drop for Applied {
 struct Inner {
     client: Client,
     sources: Vec<CatalogSource>,
+    native_sources: Vec<Result<reqwest::Url>>,
     store: Store,
     files_lock: Arc<Mutex<()>>,
     index: AsyncMutex<Option<(Instant, Arc<Index>)>>,
@@ -226,23 +229,14 @@ impl Catalog {
         );
         let client = Client::builder()
             .user_agent(concat!("pagermaid-catalog/", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 10
-                    || !feed::allowed_url(attempt.url())
-                    || (attempt.url().scheme() == "http"
-                        && attempt.previous().iter().any(|u| u.scheme() == "https"))
-                {
-                    attempt.stop()
-                } else {
-                    attempt.follow()
-                }
-            }))
+            .redirect(feed::redirect_policy())
             .timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self {
             inner: Arc::new(Inner {
                 client,
                 sources,
+                native_sources: settings.native_sources(),
                 store,
                 files_lock,
                 index: AsyncMutex::new(None),
@@ -603,6 +597,11 @@ fn valid_name(name: &str) -> bool {
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
             )
         })
+}
+
+fn content_sha256(contents: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(contents))
 }
 
 fn numeric(value: &serde_json::Value) -> Option<f64> {

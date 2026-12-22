@@ -7,7 +7,7 @@ mod tests;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -58,15 +58,6 @@ fn legacy_rpc_error(error: anyhow::Error) -> String {
         .downcast_ref::<pagermaid_telegram::TransportError>()
         .map(|cause| cause.as_json().to_string())
         .unwrap_or_else(|| format!("{error:#}"))
-}
-
-/// Compile and link the exact staged component, including its identity export.
-/// The installer chooses the destination directory from the validated manifest.
-pub fn native_info(source: &Path) -> Result<(String, PathBuf)> {
-    let plugin = pagermaid_wasm::Plugin::load(source)?;
-    let id = &plugin.metadata().id;
-    check_owner(id)?;
-    Ok((id.clone(), PathBuf::from(pagermaid_wasm::COMPONENT_FILE)))
 }
 
 #[derive(Clone, Copy)]

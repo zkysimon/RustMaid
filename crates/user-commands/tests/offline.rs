@@ -21,7 +21,6 @@ mod status;
 type Step = Box<dyn FnOnce(Action) -> Result<Value> + Send>;
 struct Offline {
     steps: Mutex<VecDeque<Step>>,
-    enable_log_fixture: bool,
     language: Catalog,
 }
 
@@ -32,9 +31,6 @@ impl Host for Offline {
     }
 
     async fn invoke(&self, action: Action) -> Result<Value> {
-        if action.op == "account.log_settings" && !self.enable_log_fixture {
-            return Ok(Value::Null);
-        }
         let step = self
             .steps
             .lock()
@@ -152,15 +148,10 @@ async fn localized(
     language: Catalog,
 ) -> Vec<Action> {
     let mut reg = registration(name);
-    reg["matched_prefix"] = if ev.text.starts_with('-') {
-        "-".into()
-    } else {
-        ",".into()
-    };
+    reg["matched_prefix"] = json!(ev.text.chars().next());
     let host = Offline {
         language,
         steps: Mutex::new(steps.into()),
-        enable_log_fixture: matches!(name, "log" | "uslog"),
     };
     let result = invoke(&reg, ev, args, &host)
         .await
@@ -472,35 +463,40 @@ async fn remove_photos_only_uses_selected_references_and_confirmed_ids() {
 
 #[tokio::test]
 async fn contact_resolution_uses_exact_peer_and_access_hash() {
-    let ev = event(-7, None, None);
     let mut contact = user(77, "Ada");
     contact.access_hash = Some(987);
-    let peer = t::contacts::ResolvedPeer {
+    let peer: e::contacts::ResolvedPeer = t::contacts::ResolvedPeer {
         peer: peer_user(77),
         chats: vec![],
         users: vec![contact.into()],
     }
     .into();
-    let actions = run(
-        "block",
-        &ev,
-        "@ada_user",
-        vec![
-            raw::<f::contacts::ResolveUsername>(peer, |r| assert_eq!(r.username, "ada_user")),
-            raw::<f::contacts::Block>(true, |r| {
-                assert_eq!(
-                    r.id,
-                    e::InputPeer::from(t::InputPeerUser {
-                        user_id: 77,
-                        access_hash: 987
-                    })
-                );
-                assert!(!r.my_stories_from);
-            }),
-        ],
-    )
-    .await;
-    assert_eq!(actions, vec![ev.response("Blocked user 77.")]);
+    for prefix in [",", "-"] {
+        let mut ev = event(77, None, None);
+        ev.text = format!("{prefix}block @ada_user");
+        let actions = run(
+            "block",
+            &ev,
+            "@ada_user",
+            vec![
+                raw::<f::contacts::ResolveUsername>(peer.clone(), |r| {
+                    assert_eq!(r.username, "ada_user")
+                }),
+                raw::<f::contacts::Block>(true, |r| {
+                    assert_eq!(
+                        r.id,
+                        e::InputPeer::from(t::InputPeerUser {
+                            user_id: 77,
+                            access_hash: 987
+                        })
+                    );
+                    assert!(!r.my_stories_from);
+                }),
+            ],
+        )
+        .await;
+        assert_eq!(actions, vec![ev.response("Blocked user 77.")]);
+    }
     let reply = event(-7, Some(11), None);
     let unblocked = run(
         "unblock",
@@ -734,25 +730,58 @@ async fn yourprune_limits_the_explicit_sender_and_keeps_the_topic() {
 }
 
 #[tokio::test]
-async fn log_checks_config_and_sends_to_the_selected_log_chat() {
+async fn logging_commands_honor_the_enabled_flag_and_send_only_to_saved_messages() {
     let ev = event(-7, None, None);
     let disabled = run(
         "uslog",
         &ev,
         "hello",
         vec![Box::new(|a| {
-            assert_eq!(a.op, "account.log_settings");
-            Ok(Value::Null)
+            assert_eq!(a.op, "account.log_enabled");
+            Ok(json!(false))
         })],
     )
     .await;
     assert!(disabled[0].text.contains("disabled"));
+
+    // An old external log chat must never become a peer lookup or a destination.
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("config.yml"),
+        "log: true\nlog_chatid: '@former_log_chat'\n",
+    )
+    .unwrap();
+    let store = Services::open(temp.path()).unwrap();
+    let enabled = || -> Step {
+        let store = store.clone();
+        Box::new(move |a| {
+            assert_eq!(a.op, "account.log_enabled");
+            local_operation(&store, &a)
+        })
+    };
+    for ev in [
+        Event {
+            outgoing: false,
+            sender_id: 77,
+            ..ev.clone()
+        },
+        Event {
+            sender_id: 77,
+            ..ev.clone()
+        },
+        Event {
+            raw: None,
+            ..ev.clone()
+        },
+    ] {
+        assert!(run("uslog", &ev, "hello", vec![]).await.is_empty());
+    }
     let done = run(
         "log",
         &ev,
         "multi  line\nlog",
         vec![
-            Box::new(|_| Ok(json!("me"))),
+            enabled(),
             raw::<f::messages::SendMessage>(e::Updates::TooLong, |r| {
                 assert_eq!(
                     (r.peer, r.reply_to, r.message.as_str()),
@@ -770,7 +799,7 @@ async fn log_checks_config_and_sends_to_the_selected_log_chat() {
         &source,
         "",
         vec![
-            Box::new(|_| Ok(json!("me"))),
+            enabled(),
             resolve_forum(),
             forum_reply(11, msg(11, peer_forum(), 77, Some(3))),
             raw::<f::messages::ForwardMessages>(e::Updates::TooLong, |r| {

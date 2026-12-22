@@ -96,9 +96,7 @@ impl Command<'_> {
         }
         ids.push(command);
         self.delete_ids(&dialog, &ids).await?;
-        let fallback = format!("Deleted {} message(s) in chat {}.", ids.len(), dialog.id);
-        self.audit(self.lang.text("del_notification", &fallback))
-            .await;
+        tracing::info!(count = ids.len(), "Deleted messages");
         Ok(vec![])
     }
 
@@ -255,9 +253,6 @@ impl Command<'_> {
                     "The prune range may span at most 1000 preceding message IDs.",
                 ));
             }
-            if kind == "selfprune" && self.modify {
-                first += 1;
-            }
             MAX_PRUNE as usize
         } else {
             arg.parse::<usize>()
@@ -315,7 +310,7 @@ impl Command<'_> {
         }
         self.delete_ids(&dialog, &[command]).await?;
         let (reported, requested) = if range {
-            let total = removed + usize::from(!(kind == "prune" && self.modify));
+            let total = removed + 1; // The command itself was also deleted.
             (total, total)
         } else {
             (removed, limit)
@@ -325,20 +320,7 @@ impl Command<'_> {
             "{} {reported} / {requested} {end}",
             self.lang.text("spn_deleted", "Deleted")
         );
-        let audit = if self.lang.is_configured() {
-            let source = match kind {
-                "selfprune" => self.lang.text("sp_hint", "self-sent"),
-                "yourprune" => self.lang.text("yp_hint", "by the replied-to sender"),
-                _ => "",
-            };
-            format!(
-                "{} {source} {reported} / {requested} {end}",
-                self.lang.text("prune_hint1", "Deleted")
-            )
-        } else {
-            format!("{report} Chat ID: {}", dialog.id)
-        };
-        self.audit(&audit).await;
+        tracing::info!(command = kind, removed, "Pruned chat messages");
         let receipt = self.host.invoke(self.notice(report)).await?;
         // A receipt without an attributable sent message ID can occur with
         // short acknowledgements. Leave the notice in place in that case.

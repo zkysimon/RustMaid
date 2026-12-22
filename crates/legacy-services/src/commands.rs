@@ -14,8 +14,10 @@ mod helpers;
 mod plugin;
 mod profile_status;
 mod system;
+pub(crate) use system::DiagnosticInput;
 #[cfg(test)]
 mod tests;
+mod update;
 mod views;
 
 #[derive(Clone, Copy)]
@@ -433,6 +435,7 @@ pub(crate) fn install(
         }
         views::install(&module, &scope, &callbacks)?;
     }
+    update::install(py, modules, bridge, &glue, &scope)?;
     system::install(py, modules, &glue, modify)?;
     plugin::install_helpers(py, modules, &glue, modify)?;
     helpers::install(py, modules, &glue, modify)?;

@@ -4,13 +4,20 @@
 
 ## 从二进制包启动
 
+在 GitHub Releases 中选择要部署的版本，按操作系统和处理器架构下载 core 归档。需要 Pyro 或 Modify 插件时，再下载同一版本和平台的 legacy 归档。发布页的 `SHA256SUMS` 列出每份安装包的校验值。每次推送到 `main` 后，只有全部目标通过验证的构建才会公开为预发行版。[Releases 下载](https://github.com/zkysimon/RustMaid/releases) · [构建记录](https://github.com/zkysimon/RustMaid/actions/workflows/build.yml)
+
+| 操作系统 | x64 归档标识 | ARM64 归档标识 | 兼容宿主所需 CPython |
+| --- | --- | --- | --- |
+| Windows | `x86_64-pc-windows-msvc` | `aarch64-pc-windows-msvc` | 3.13 |
+| Linux（glibc） | `x86_64-unknown-linux-gnu` | `aarch64-unknown-linux-gnu` | 3.10 |
+
 将 core 归档解压到新的版本目录，以下命令都在该目录运行。`instance` 指向保存账号数据的实例目录，路径可以包含空格。升级时填入原实例的路径。
 
 ```sh
 instance="$HOME/rustmaid-account"
 ./bin/rustmaid --root "$instance" init
-./bin/rustmaid --root "$instance" plugin install ./examples/ping
-./bin/rustmaid --root "$instance" plugins
+./bin/rustmaid --root "$instance" apt install ping
+./bin/rustmaid --root "$instance" apt status
 ```
 
 `init` 创建 `data/config.yml` 和 `plugins/`。已有配置会保留。填写自己的 `api_id` 和 `api_hash`，然后在前台启动并按提示授权。配置和会话文件只需让运行账号读写。[申请 Telegram API 凭据](https://my.telegram.org/apps)
@@ -24,8 +31,8 @@ Windows PowerShell 中的对应命令为
 ```powershell
 $instance = Join-Path $env:LOCALAPPDATA "rustmaid\account"
 .\bin\rustmaid.exe --root $instance init
-.\bin\rustmaid.exe --root $instance plugin install .\examples\ping
-.\bin\rustmaid.exe --root $instance plugins
+.\bin\rustmaid.exe --root $instance apt install ping
+.\bin\rustmaid.exe --root $instance apt status
 # 填写 $instance\data\config.yml 后启动。
 .\bin\rustmaid.exe --root $instance run
 ```
@@ -35,11 +42,11 @@ $instance = Join-Path $env:LOCALAPPDATA "rustmaid\account"
 在尚未启动的测试实例中安装 ping 后，下列回放使用默认前缀，输出 JSON 操作记录，其中应包含回复文本 `pong`。每行输入是一个事件。也可以将 `-` 换为已有 JSONL 文件的路径。
 
 ```sh
-printf '%s\n' '{"id":7,"chat_id":23,"sender_id":1,"outgoing":true,"text":",pm:ping"}' |
+printf '%s\n' '{"id":7,"chat_id":23,"sender_id":1,"outgoing":true,"text":",ping"}' |
     ./bin/rustmaid --root "$instance" replay -
 ```
 
-原生包的两个文件是 `plugin.toml` 和 `plugin.wasm`。可以用 `plugin disable pm:ping` 暂停插件，再用 `plugin enable pm:ping` 启用。CLI 管理、备份和回放独占该实例，使用前先停止正在运行的进程。
+原生包的两个文件是 `plugin.toml` 和 `plugin.wasm`。可以用 `apt disable ping` 暂停插件，再用 `apt enable ping` 启用。CLI 管理、备份和回放独占该实例，使用前先停止正在运行的进程。
 
 ## 从源码构建
 
@@ -77,7 +84,7 @@ RUSTUP_TOOLCHAIN=1.100.1 bash utils/package.sh core ./rustmaid-core.tar.gz
 RUSTUP_TOOLCHAIN=1.100.1 PYO3_PYTHON=/usr/bin/python3.11 bash utils/package.sh legacy ./rustmaid-legacy.tar.gz
 ```
 
-将 legacy 归档解压到同一版本的 core 安装目录。包里的 `legacy/PYTHON-ABI.txt` 记录构建版本和平台，`legacy/sources.txt` 记录实际 SDK 的 Git 提交，`legacy/SDK-NOTICES.md` 和 wheel 内的许可证记录授权信息。每个兼容归档包含 Pyrogram 和 Telethon（layer 233），以及工作进程启动所需的存储、HTTP、调度和权限服务及其依赖。按以下示例创建专用环境，从归档提供的 wheel 和哈希清单离线安装。这里假设构建时使用 CPython 3.11。
+将 legacy 归档解压到同一版本的 core 安装目录。包里的 `legacy/PYTHON-ABI.txt` 记录构建版本和平台，`legacy/sources.txt` 记录实际 SDK 的 Git 提交，`legacy/SDK-NOTICES.md` 和 wheel 内的许可证记录授权信息。每个兼容归档包含 Pyrogram 和 Telethon（layer 233），以及存储、HTTP、调度、权限服务和旧 Web 接口所需的 FastAPI、Starlette、AMIS。按以下示例创建专用环境，从归档提供的 wheel 和哈希清单离线安装。这里假设构建时使用 CPython 3.11。
 
 ```sh
 python3.11 -m venv "$instance/legacy-venv"
@@ -85,7 +92,7 @@ export VIRTUAL_ENV="$instance/legacy-venv"
 "$VIRTUAL_ENV/bin/python" -m pip install --no-index --only-binary=:all: --require-hashes \
     --find-links ./legacy/wheels -r ./legacy/requirements.txt
 export PYTHONHOME="$(python3.11 -I -c 'import sys; print(sys.base_prefix)')"
-./bin/rustmaid --root "$instance" plugins
+./bin/rustmaid --root "$instance" apt status
 ```
 
 ```powershell
@@ -95,10 +102,10 @@ $pythonHome = py -3.11 -c "import sys; print(sys.base_prefix)"
 $env:PATH = "$pythonHome;$env:PATH"
 & "$env:VIRTUAL_ENV\Scripts\python.exe" -m pip install --no-index --only-binary=:all: --require-hashes --find-links .\legacy\wheels -r .\legacy\requirements.txt
 $env:PYTHONHOME = $pythonHome
-.\bin\rustmaid.exe --root $instance plugins
+.\bin\rustmaid.exe --root $instance apt status
 ```
 
-`PYTHONHOME` 指向基础解释器，以便嵌入式 CPython 找到标准库，这对可移动的 CPython 安装尤其重要。`VIRTUAL_ENV` 指向专用虚拟环境，工作进程从中读取 site-packages。Linux 使用非系统解释器时，还要将其 `lib` 目录加入动态链接器的搜索路径。如果工作进程安装在其他目录，设置 `PAGERMAID_LEGACY_HOST` 为它的完整路径。将历史插件及其依赖分别装入实例的 `plugins/` 和该专用环境。插件需要的额外 Python 包、外部程序和动态库按插件说明安装。旧实例配置了 Redis 时，可在此虚拟环境中另装 `redis==7.4.1`。可用 `plugin install /path/to/plugin.py` 安装本地文件。以 `.py.disabled` 结尾的文件保留在磁盘上，直到启用。
+`PYTHONHOME` 指向基础解释器，以便嵌入式 CPython 找到标准库，这对可移动的 CPython 安装尤其重要。`VIRTUAL_ENV` 指向专用虚拟环境，工作进程从中读取 site-packages。Linux 使用非系统解释器时，还要将其 `lib` 目录加入动态链接器的搜索路径。如果工作进程安装在其他目录，设置 `PAGERMAID_LEGACY_HOST` 为它的完整路径。将历史插件及其依赖分别装入实例的 `plugins/` 和该专用环境。插件需要的额外 Python 包、外部程序和动态库按插件说明安装。旧实例配置了 Redis 时，可在此虚拟环境中另装 `redis==7.4.1`。可用 `apt install /path/to/plugin.py` 安装本地文件。以 `.py.disabled` 结尾的文件保留在磁盘上，直到启用。
 
 ## systemd 与 runit
 
@@ -124,6 +131,10 @@ exec chpst -u rustmaid /opt/rustmaid/bin/rustmaid --root /srv/rustmaid/account r
 
 停止使用这个账号的旧进程，在一致的状态下备份整个实例，包括根目录配置、`data/`、`plugins/`、会话、SQLite 的 WAL/SHM 文件、自定义语言文件及服务环境配置。保留原安装和原始备份，在副本上验证迁移。原来的 `data/config.yml` 优先使用。只有根目录 `config.yml` 时，`init` 会将其内容复制到新的数据目录。RustMaid 使用独立的 `data/pagermaid-rust.session`。首次连接时，程序可从旧的 Pyrogram / Telethon SQLite 会话导入，也可读取 `STRING_SESSION`。保留旧会话文件及其附属文件。若存在多账号冲突，先在备份副本上确认选用的账号。对仍启用历史插件的实例先准备兼容包和插件依赖。
 
+使用官方发行包部署时，由账号本人发送 `-update` 更新应用。更新器从 `zkysimon/RustMaid` 的 Releases 获取与当前平台匹配的 core 归档。安装了配套工作进程的部署还会获取同一提交的 legacy 归档。更新器用已校验的 wheel 在新版本的私有目录离线准备依赖，已有虚拟环境继续提供插件自带的其他依赖。全部文件校验完成后才会切换版本。发行目录需要可写，实例配置、会话和插件目录独立保留。也可在终端执行 `rustmaid update`。成功切换后，可用 `rustmaid update --rollback` 选回上一个已验证的发行版。容器镜像或只读安装可通过宿主机部署替换版本。
+
+`-apt update` 只检查已安装的插件。`-apt update 名称` 检查单个插件。升级使用安装时的来源，已停用的插件在更新后仍保持停用。[GitHub Releases](https://github.com/zkysimon/RustMaid/releases)
+
 源码部署可在 RustMaid 仓库中拉取 `main` 的更新并按锁定依赖构建。启用了 Python 插件的实例也需使用匹配的 CPython 构建兼容工作进程。
 
 ```sh
@@ -134,6 +145,6 @@ cargo build --locked --release -p rustmaid
 cargo build --locked --release -p pagermaid-legacy-host
 ```
 
-将生成的程序放入新的版本目录，按下述步骤验证并切换服务。正式发布的安装包可从 GitHub Releases 获取。`apt update` 更新插件包。[源码仓库](https://github.com/zkysimon/RustMaid) · [GitHub Releases](https://github.com/zkysimon/RustMaid/releases)
+将生成的程序放入新的版本目录，按下述步骤验证并切换服务。`apt update` 更新插件包。[源码仓库](https://github.com/zkysimon/RustMaid) · [GitHub Releases](https://github.com/zkysimon/RustMaid/releases)
 
-升级时将各归档解压到新的版本目录，让 `bin/rustmaid` 使用原实例的 `--root`。自定义启动命令或 `PAGERMAID_BIN` 若指向旧主程序，请改为新文件的路径。现有 `PAGERMAID_*` 环境变量继续生效。先在停机备份的副本上运行 `plugins` 和回放，核对注册和行为，再切换服务路径。若升级涉及数据库或会话格式变更，回退时用旧程序打开升级前的备份。容器升级由宿主机重建镜像，保留已有的数据卷。
+升级时将各归档解压到新的版本目录，让 `bin/rustmaid` 使用原实例的 `--root`。自定义启动命令或 `PAGERMAID_BIN` 若指向旧主程序，请改为新文件的路径。现有 `PAGERMAID_*` 环境变量继续生效。先在停机备份的副本上运行 `apt status` 和回放，核对注册和行为，再切换服务路径。若升级涉及数据库或会话格式变更，回退时用旧程序打开升级前的备份。容器升级由宿主机重建镜像，保留已有的数据卷。

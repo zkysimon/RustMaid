@@ -202,7 +202,7 @@ async def verify_conversions():
     check_signatures()
 
 
-@listener(command="sessionconvert_probe")
+@listener(command="sessionconvert_probe_" + DIALECT)
 async def probe(message):
     try:
         await verify_conversions()
@@ -240,7 +240,7 @@ async fn legacy_session_convert_reopens_both_sdk_formats_offline() -> Result<()>
 
     let events = root.join("events.ndjson");
     let responses = root.join("responses.ndjson");
-    let commands = [",pyro:sessionconvert_probe", "-modify:sessionconvert_probe"];
+    let commands = [",sessionconvert_probe_pyro", ",sessionconvert_probe_modify"];
     let updates: Vec<_> = commands
         .iter()
         .enumerate()

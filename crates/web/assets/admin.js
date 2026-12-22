@@ -63,38 +63,134 @@ async function overview() {
 
 async function commands() {
   const {rows} = await manage("help");
-  table(el("command-list"), [["command", "Command"], ["plugin", "Plugin"], ["dialect", "Dialect"], ["use", "Usage"]], rows);
+  table(el("command-list"), [["command", "Command"], ["plugin", "Plugin"], ["use", "Usage"]], rows);
 }
 
-async function loadPlugins(local) {
-  const target = el(local ? "local-plugins" : "remote-plugins");
+function showDetails(item) {
+  el("plugin-title").textContent = item.name;
+  const fields = [];
+  for (const [label, value] of [
+    ["Version", item.version], ["State", item.state], ["Description", item.des || item.des_short],
+    ["Maintainer", item.maintainer], ["Source", item.remote_source], ["Section", item.section],
+    ["Size", item.size], ["Error", item.error],
+  ]) {
+    if (value != null && value !== "") fields.push(textElement("dt", label), textElement("dd", value));
+  }
+  el("plugin-fields").replaceChildren(...fields);
+  el("plugin-details").showModal();
+}
+
+let settingRequest = 0;
+function editSettings(plugin) {
+  const form = el("plugin-setting");
+  settingRequest++;
+  form.reset();
+  form.dataset.plugin = plugin;
+  el("setting-fields").disabled = false;
+  el("settings-title").textContent = plugin + " settings";
+  el("setting-result").textContent = "";
+  el("plugin-settings").showModal();
+}
+
+el("plugin-settings").addEventListener("close", () => {
+  settingRequest++;
+  el("plugin-setting").reset();
+  el("setting-result").textContent = "";
+});
+
+el("plugin-setting").elements.key.addEventListener("input", () => {
+  el("plugin-setting").elements.value.value = "";
+  el("setting-result").textContent = "";
+});
+
+el("plugin-setting").addEventListener("submit", async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const request = ++settingRequest;
+  const action = event.submitter?.value ?? "read";
+  const body = {plugin: form.dataset.plugin, key: form.elements.key.value};
+  if (action === "set") body.value = form.elements.value.value;
+  if (action === "unset") body.unset = true;
+  el("setting-fields").disabled = true;
   try {
-    const {rows} = await manage(local ? "get_local_plugins" : "get_remote_plugins");
-    const columns = local
-      ? [["name", "Plugin"], ["family", "Family"], ["dialect", "Dialect"]]
-      : [["name", "Plugin"], ["version", "Version"], ["des_short", "Description"]];
-    table(target, columns, rows, item => {
-      const active = local ? item.status : (item.installed ?? item.status);
-      const selector = local ? (item.selector ?? item.name) : (item.qualified_name ?? item.name);
-      const label = local ? (active ? "Disable" : "Enable") : (active ? "Uninstall" : "Install");
-      const toggle = button(label, async () => {
-        if (!local && active && !confirm("Uninstall " + selector + "?")) return;
-        await manage(local ? "set_local_plugin_status" : "set_remote_plugin_status",
-          {plugin: selector, status: !active});
-        await plugins();
-      });
-      if (!local) return [toggle];
-      const remove = button("Remove", async () => {
-        if (!confirm("Remove " + selector + "?")) return;
-        await manage("remove_local_plugin", {plugin: selector});
-        await plugins();
-      });
-      return [toggle, remove];
-    });
+    const result = await manage("plugin_setting", body);
+    if (request !== settingRequest) return;
+    if (action === "read") {
+      form.elements.value.value = result.value ?? "";
+      el("setting-result").textContent = result.value == null ? "No value stored." : "Value loaded.";
+    } else if (action === "unset") {
+      form.elements.value.value = "";
+      el("setting-result").textContent = "Value removed.";
+    } else {
+      el("setting-result").textContent = "Value saved.";
+    }
   } catch (error) {
-    target.textContent = error.message;
+    if (request === settingRequest) el("setting-result").textContent = error.message;
+  } finally {
+    if (request === settingRequest) el("setting-fields").disabled = false;
+  }
+});
+
+function pluginActions(item, local) {
+  const localOnly = local || item.source_available === false;
+  const plugin = item.name;
+  const installed = item.installed ?? item.status;
+  const details = button("Details", async () => {
+    const query = new URLSearchParams({plugin});
+    showDetails(localOnly ? item : await manage("get_remote_plugin?" + query));
+  });
+  if (localOnly) {
+    const toggle = button(item.status ? "Disable" : "Enable", async () => {
+      await manage("set_local_plugin_status", {plugin, status: !item.status});
+      await plugins();
+    });
+    const remove = button("Remove", async () => {
+      if (!confirm("Remove " + plugin + "?")) return;
+      await manage("remove_local_plugin", {plugin});
+      await plugins();
+    });
+    return [details, button("Settings", () => editSettings(plugin)), toggle, remove];
+  }
+  const actions = [details];
+  if (installed) {
+    actions.push(button("Settings", () => editSettings(plugin)));
+    actions.push(button("Update", async () => {
+      await manage("update_plugin", {plugin});
+      await plugins();
+    }));
+  }
+  actions.push(button(installed ? "Uninstall" : "Install", async () => {
+    if (installed && !confirm("Uninstall " + plugin + "?")) return;
+    await manage("set_remote_plugin_status", {plugin, status: !installed});
+    await plugins();
+  }));
+  return actions;
+}
+
+let catalogQuery = "";
+const requests = {"local-plugins": 0, "remote-plugins": 0};
+async function loadPlugins(local) {
+  const panel = local ? "local-plugins" : "remote-plugins";
+  const target = el(panel);
+  const request = ++requests[panel];
+  try {
+    const query = catalogQuery ? "?" + new URLSearchParams({query: catalogQuery}) : "";
+    const {rows} = await manage(local ? "get_local_plugins" : "get_remote_plugins" + query);
+    if (request !== requests[panel]) return;
+    const columns = local
+      ? [["name", "Plugin"], ["version", "Version"], ["state", "State"]]
+      : [["name", "Plugin"], ["version", "Version"], ["des_short", "Description"]];
+    table(target, columns, rows, item => pluginActions(item, local));
+  } catch (error) {
+    if (request === requests[panel]) target.textContent = error.message;
   }
 }
+
+el("search-plugins").addEventListener("submit", event => {
+  event.preventDefault();
+  catalogQuery = event.currentTarget.elements.query.value.trim();
+  loadPlugins(false);
+});
 
 function plugins() {
   return Promise.all([loadPlugins(true), loadPlugins(false)]);

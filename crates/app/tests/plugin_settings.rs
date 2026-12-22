@@ -1,4 +1,4 @@
-//! Exercise the public setting command and the real v1 WIT import in the services-test component.
+//! Exercise the public apt setting command and the real v1 WIT import in the services-test component.
 
 use std::{
     fs,
@@ -41,7 +41,7 @@ async fn success(command: &mut Command) -> Result<Vec<u8>> {
 }
 
 async fn install(root: &Path, package: &Path) -> Result<()> {
-    success(app(root).args(["plugin", "install"]).arg(package)).await?;
+    success(app(root).args(["apt", "install"]).arg(package)).await?;
     Ok(())
 }
 
@@ -51,7 +51,7 @@ fn fixture() -> PathBuf {
 
 fn setting(root: &Path, plugin: &str, key: &str) -> Command {
     let mut cmd = app(root);
-    cmd.args(["plugin", "setting", plugin, key]);
+    cmd.args(["apt", "setting", plugin, key]);
     cmd
 }
 
@@ -62,7 +62,7 @@ async fn get(root: &Path, plugin: &str, key: &str) -> Result<Value> {
 }
 
 fn event(id: i64) -> Value {
-    json!({"id":id,"chat_id":-123,"sender_id":42,"outgoing":true,"topic_id":19,"text":",pm:exercise"})
+    json!({"id":id,"chat_id":-123,"sender_id":42,"outgoing":true,"topic_id":19,"text":",exercise"})
 }
 
 fn check_reply(line: &str, id: i64, expected: &str) -> Result<()> {
@@ -114,7 +114,7 @@ async fn cli_and_live_service_writes_reach_only_the_selected_guest() -> Result<(
 
     assert_eq!(get(&root, PLUGIN, "label").await?, Value::Null);
     success(setting(&root, "pm:ping", "label").arg("other scope")).await?;
-    success(setting(&root, "pm:services-test", "label").arg("from CLI")).await?;
+    success(setting(&root, PLUGIN, "label").arg("from CLI")).await?;
     assert_eq!(get(&root, PLUGIN, "label").await?, "from CLI");
 
     // An older standalone checkpoint still exists. Its read-only settings
@@ -155,7 +155,7 @@ async fn cli_and_live_service_writes_reach_only_the_selected_guest() -> Result<(
         saved["settings"],
         json!({"label": "old explicit checkpoint"})
     );
-    assert_eq!(saved["kv"]["message"], ",pm:exercise");
+    assert_eq!(saved["kv"]["message"], ",exercise");
 
     success(setting(&root, PLUGIN, "label").arg("--unset")).await?;
     assert_eq!(get(&root, PLUGIN, "label").await?, Value::Null);

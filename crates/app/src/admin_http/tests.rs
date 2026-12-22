@@ -76,22 +76,34 @@ async fn passkey_console_uses_dedicated_steps_and_redacts_adapter_errors() -> Re
 }
 
 async fn feed() -> Result<(String, JoinHandle<Result<()>>)> {
+    mirror(2, |path| Ok(match path {
+        "/pyro/list.json" => json!({"list":[
+            {"name":"z","version":2.5,"section":"chat","maintainer":"tester","size":"1K","supported":true},
+            {"name":"a","version":1,"installed":1,"section":"chat","maintainer":"tester","size":"2K","supported":false,"des":"full","des_short":"short"}
+        ]}),
+        "/modify/list.json" => json!({"list":[]}),
+        _ => bail!("unexpected catalog request"),
+    }.to_string())).await
+}
+
+async fn mirror(
+    requests: usize,
+    response: impl Fn(&str) -> Result<String> + Send + 'static,
+) -> Result<(String, JoinHandle<Result<()>>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     let serving = tokio::spawn(async move {
-        for _ in 0..2 {
+        for _ in 0..requests {
             let (socket, _) = listener.accept().await?;
             let mut connection = BufReader::new(socket);
             let mut request = String::new();
             connection.read_line(&mut request).await?;
-            let body = match request.split_whitespace().nth(1) {
-                Some("/pyro/list.json") => json!({"list":[
-                    {"name":"z","version":2.5,"section":"chat","maintainer":"tester","size":"1K","supported":true},
-                    {"name":"a","version":1,"installed":1,"section":"chat","maintainer":"tester","size":"2K","supported":false,"des":"full","des_short":"short"}
-                ]}),
-                Some("/modify/list.json") => json!({"list":[]}),
-                _ => bail!("unexpected catalog request"),
-            }.to_string();
+            let body = response(
+                request
+                    .split_whitespace()
+                    .nth(1)
+                    .context("missing request path")?,
+            )?;
             loop {
                 request.clear();
                 if connection.read_line(&mut request).await? == 0 || request == "\r\n" {
@@ -123,6 +135,273 @@ async fn feed() -> Result<(String, JoinHandle<Result<()>>)> {
     Ok((url, serving))
 }
 
+#[tokio::test]
+async fn browser_uses_one_catalog_and_rolls_back_rejected_generations() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let version = Arc::new(AtomicUsize::new(1));
+    let published = version.clone();
+    let (base, feed) = mirror(usize::MAX, move |path| {
+        let version = published.load(Ordering::Relaxed);
+        match path {
+            "/pyro/list.json" | "/modify/list.json" => {
+                let rows = ["ping", "solo", "calendar"].map(|name| {
+                    json!({"name":name,"version":version,"section":"chat","maintainer":"tester",
+                            "size":"1K","supported":true,"des_short":path})
+                });
+                Ok(json!({"list":rows}).to_string())
+            }
+            "/modify/solo/main.py" => Ok(format!("# version {version}")),
+            "/pyro/calendar/main.py" | "/modify/calendar/main.py" => {
+                Ok("# historical source".into())
+            }
+            _ => bail!("unexpected catalog request {path}"),
+        }
+    })
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let instance = Instance::open(root)?;
+    fs::write(root.join("data/config.yml"), format!(
+        "git_source: '{base}/pyro/'\nplugin_sources:\n  pyro: '{base}/pyro/'\n  modify: '{base}/modify/'\nplugin_dialects:\n  solo: modify\n"
+    ))?;
+    let runtime = Runtime::open(instance, None, Arc::new(NoAccount))?;
+    let console = Console {
+        runtime: runtime.clone(),
+        account: Arc::new(NoAccount),
+    };
+    let remote = |name: &str, installed| Change::SetRemotePlugin {
+        plugin: name.to_owned(),
+        installed,
+    };
+    let enable = |name: &str, enabled| Change::SetLocalPlugin {
+        plugin: name.to_owned(),
+        enabled,
+    };
+
+    let index = console.query(Query::RemotePlugins).await.unwrap();
+    let rows = index.as_array().unwrap();
+    let named = |name: &str| {
+        rows.iter()
+            .filter(|row| row["name"] == name)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(named("ping").len(), 1);
+    assert_eq!(named("ping")[0]["version"], "0.1.0");
+    assert_eq!(named("solo").len(), 1);
+    assert_eq!(named("solo")[0]["des_short"], "/modify/list.json");
+    assert_eq!(
+        console.search_plugins("^PiNg$").await.unwrap(),
+        json!(named("ping"))
+    );
+    assert_eq!(console.show_plugin("solo").await.unwrap(), named("solo")[0]);
+
+    let plugins = root.join("plugins");
+    console.apply(remote("solo", true)).await.unwrap();
+    assert_eq!(fs::read_to_string(plugins.join("solo.py"))?, "# version 1");
+    console.apply(enable("solo", false)).await.unwrap();
+    version.store(2, Ordering::Relaxed);
+    console.update_plugin("solo").await.unwrap();
+    assert_eq!(
+        fs::read_to_string(plugins.join("solo.py.disabled"))?,
+        "# version 2"
+    );
+    assert!(console.apply(remote("pyro:solo", false)).await.is_err());
+    console.apply(remote("solo", false)).await.unwrap();
+    assert!(!plugins.join("solo.py.disabled").exists());
+
+    let calendar = root.join("packages/calendar");
+    fs::create_dir_all(&calendar)?;
+    fs::write(calendar.join("__init__.py"), "# first")?;
+    console.apply(remote("calendar", true)).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(plugins.join("calendar/__init__.py"))?,
+        "# first"
+    );
+    assert!(!plugins.join("calendar.py").exists());
+    let calendar_offer =
+        crate::local_apt::lookup(root, "calendar")?.context("missing local offer")?;
+    let shown = console.show_plugin("calendar").await.unwrap();
+    assert_eq!(shown["installed"], true);
+    assert_eq!(shown["version"], calendar_offer.version);
+    console
+        .plugin_setting("calendar", "zone", Some("UTC"), false)
+        .await
+        .unwrap();
+    let services = pagermaid_services::Services::open(root.join("data"))?;
+    assert_eq!(
+        services.plugin_setting("calendar", "zone")?.as_deref(),
+        Some("UTC")
+    );
+    console.apply(enable("calendar", false)).await.unwrap();
+    fs::write(calendar.join("__init__.py"), "# updated")?;
+    assert_eq!(
+        console.show_plugin("calendar").await.unwrap()["update_available"],
+        true
+    );
+    console.update_plugin("calendar").await.unwrap();
+    assert_eq!(
+        console.show_plugin("calendar").await.unwrap()["update_available"],
+        false
+    );
+    let entry = plugins.join("calendar.disabled/__init__.py");
+    let state = plugins.join("calendar.disabled/state.txt");
+    fs::write(&state, "user data")?;
+    assert_eq!(fs::read_to_string(&entry)?, "# updated");
+    fs::rename(&calendar, root.join("calendar-offline"))?;
+    assert!(console.update_plugin("calendar").await.is_err());
+    assert!(!plugins.join("calendar.py").exists());
+    assert_eq!(
+        console
+            .plugin_setting("calendar", "zone", None, false)
+            .await
+            .unwrap(),
+        "UTC"
+    );
+    console.apply(remote("calendar", false)).await.unwrap();
+    assert!(!entry.exists());
+    assert_eq!(fs::read_to_string(&state)?, "user data");
+    assert!(!crate::local_apt::managed_names(root)?.contains("calendar"));
+
+    // Start a live generation before the package changes. A broken neighbour
+    // must reject the candidate and undo the staged install, including its receipt.
+    runtime.reload().await?;
+    let broken = plugins.join("broken");
+    fs::create_dir(&broken)?;
+    fs::write(broken.join("plugin.toml"), "invalid manifest")?;
+    assert!(console.apply(remote("ping", true)).await.is_err());
+    assert!(!plugins.join("ping").exists());
+    assert!(!runtime
+        .registered()
+        .await
+        .iter()
+        .any(|row| row["plugin"] == "ping"));
+    fs::remove_file(broken.join("plugin.toml"))?;
+    fs::remove_dir(broken)?;
+
+    let source = root.join("packages/ping");
+    fs::create_dir_all(&source)?;
+    let manifest = include_str!("../../../../examples/ping/plugin.toml");
+    let component = include_bytes!("../../../wasm/tests/fixtures/ping.wasm");
+    fs::write(source.join("plugin.toml"), manifest)?;
+    fs::write(source.join("plugin.wasm"), component)?;
+    console.apply(remote("ping", true)).await.unwrap();
+    fs::write(plugins.join("ping.py.disabled"), "# keep this package")?;
+    let local = console.query(Query::LocalPlugins).await.unwrap();
+    assert_eq!(local.as_array().unwrap().len(), 1);
+    assert_eq!(local[0]["selector"], "ping");
+    assert!(console
+        .plugin_setting("ping", "label", Some("ungranted"), false)
+        .await
+        .is_err());
+    assert!(console
+        .plugin_setting("legacy:ping", "label", Some("shadowed"), false)
+        .await
+        .is_err());
+    assert_eq!(services.plugin_setting("ping", "label")?, None);
+    let commands = console.query(Query::Commands).await.unwrap();
+    let ping: Vec<_> = commands
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["command"] == "ping")
+        .collect();
+    assert_eq!(ping.len(), 1);
+    assert_eq!(ping[0]["plugin"], "ping");
+    console.apply(enable("ping", false)).await.unwrap();
+    assert!(plugins.join("ping.disabled/plugin.wasm").is_file());
+
+    // Publish a new version of the fixture with the matching guest identity.
+    let mut next = component.to_vec();
+    let offset = next
+        .windows(5)
+        .position(|v| v == b"0.1.0")
+        .context("missing fixture version")?;
+    next[offset..offset + 5].copy_from_slice(b"0.2.0");
+    fs::write(source.join("plugin.wasm"), next)?;
+    fs::write(
+        source.join("plugin.toml"),
+        manifest.replace("0.1.0", "0.2.0"),
+    )?;
+    assert_eq!(
+        console.show_plugin("ping").await.unwrap()["update_available"],
+        true
+    );
+    console.update_plugin("ping").await.unwrap();
+    assert_eq!(
+        console.query(Query::LocalPlugins).await.unwrap()[0]["version"],
+        "0.2.0"
+    );
+    assert!(plugins.join("ping.disabled/plugin.wasm").is_file());
+    console.apply(enable("ping", true)).await.unwrap();
+    console.apply(remote("ping", false)).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(plugins.join("ping.py.disabled"))?,
+        "# keep this package"
+    );
+    console
+        .apply(Change::RemoveLocalPlugin {
+            plugin: "ping".into(),
+        })
+        .await
+        .unwrap();
+    assert!(console
+        .query(Query::LocalPlugins)
+        .await
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+    runtime.close_plugins().await?;
+    feed.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn browser_removes_a_local_file_receipt_without_switching_sources() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let runtime = Runtime::open(Instance::open(root)?, None, Arc::new(NoAccount))?;
+    let console = Console {
+        runtime,
+        account: Arc::new(NoAccount),
+    };
+    let sources = root.join("packages");
+    fs::create_dir_all(&sources)?;
+    let source = sources.join("calendar.py");
+    fs::write(&source, "# approved local file")?;
+    console
+        .apply(Change::SetRemotePlugin {
+            plugin: "calendar".into(),
+            installed: true,
+        })
+        .await
+        .unwrap();
+    console
+        .apply(Change::SetLocalPlugin {
+            plugin: "calendar".into(),
+            enabled: false,
+        })
+        .await
+        .unwrap();
+    fs::remove_file(source)?;
+    let installed = root.join("plugins/calendar.py.disabled");
+    assert_eq!(fs::read_to_string(&installed)?, "# approved local file");
+    let remove = || Change::RemoveLocalPlugin {
+        plugin: "calendar".into(),
+    };
+    let versions = root.join("plugins/version.json");
+    fs::write(&versions, r#"{"calendar":1}"#)?;
+    assert!(console.apply(remove()).await.is_err());
+    assert!(installed.is_file() && crate::local_apt::managed_names(root)?.contains("calendar"));
+    fs::write(versions, "{}")?;
+    console.apply(remove()).await.unwrap();
+    assert!(!installed.exists());
+    assert!(!crate::local_apt::managed_names(root)?.contains("calendar"));
+    Ok(())
+}
+
 fn packet(view: &str, data: Value, headers: Value) -> Value {
     json!({"view":view,"data":data,"headers":headers})
 }
@@ -136,6 +415,7 @@ async fn start_console(runtime: &Arc<Runtime>, key: &str) -> Result<JoinHandle<R
         key.to_owned(),
         vec![],
         false,
+        true,
     ));
     tokio::time::timeout(Duration::from_secs(5), async {
         while runtime.web_console.get().is_none() {
@@ -188,6 +468,9 @@ async fn legacy_management_uses_the_running_instances_protected_routes() -> Resu
             ("add_command_alias", aliases.clone()),
             ("set_ignore_group_status", json!({"id":-42,"status":true})),
             ("remove_local_plugin", json!({"plugin":"z"})),
+            ("set_remote_plugin_status", json!({"plugin":"z","status":true})),
+            ("bot_update", json!({})),
+            ("bot_restart", json!({})),
             ("get_log", json!(2)),
             ("get_remote_plugins", Value::Null),
         ] {
@@ -210,7 +493,8 @@ async fn legacy_management_uses_the_running_instances_protected_routes() -> Resu
     assert!(plugins.join("z.py.disabled").is_file());
     for op in [
         "catalog.install",
-        "set_remote_plugin_status",
+        "catalog.update",
+        "run_eval",
         "run_cmd",
         "run_sh",
         "login",
@@ -382,6 +666,58 @@ async fn legacy_management_uses_the_running_instances_protected_routes() -> Resu
 }
 
 #[tokio::test]
+async fn legacy_plugin_changes_and_restart_reach_the_instance_supervisor() -> Result<()> {
+    let (base, feed) = mirror(usize::MAX, |path| match path {
+        "/pyro/list.json" => Ok(json!({"list":[{
+            "name":"fixture","version":1,"section":"test","maintainer":"test",
+            "size":"1K","supported":true
+        }]})
+        .to_string()),
+        "/modify/list.json" => Ok(json!({"list":[]}).to_string()),
+        "/pyro/fixture/main.py" => Ok("# offline plugin fixture".into()),
+        _ => bail!("unexpected fixture path {path}"),
+    })
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let instance = Arc::new(Instance::open(root)?);
+    fs::write(root.join("data/config.yml"), format!(
+        "git_source: '{base}/pyro/'\nplugin_sources:\n  pyro: '{base}/pyro/'\n  modify: '{base}/modify/'\n"
+    ))?;
+    let journal = Arc::new(crate::journal::Journal::open(root)?);
+    let runtime = Runtime::open_with_journal(instance, None, Arc::new(NoAccount), Some(journal))?;
+    let key = "private-to-this-offline-instance-for-testing";
+    let serving = start_console(&runtime, key).await?;
+    let headers = json!({"host":"localhost","token":key});
+    let call = |view, data| runtime.web_view(packet(view, data, headers.clone()));
+    let plugin = root.join("plugins/fixture.py");
+    assert_eq!(
+        call(
+            "set_remote_plugin_status",
+            json!({"plugin":"fixture","status":true})
+        )
+        .await?,
+        json!({"status":0,"msg":"成功安装 fixture"})
+    );
+    assert_eq!(fs::read_to_string(&plugin)?, "# offline plugin fixture");
+    assert_eq!(
+        call(
+            "set_remote_plugin_status",
+            json!({"plugin":"fixture","status":false})
+        )
+        .await?,
+        json!({"status":0,"msg":"成功卸载 fixture"})
+    );
+    assert!(!plugin.exists());
+    assert_eq!(call("bot_restart", json!({})).await?, json!({}));
+    tokio::time::timeout(Duration::from_secs(2), runtime.restarting()).await?;
+    runtime.stop_web();
+    tokio::time::timeout(Duration::from_secs(5), serving).await???;
+    feed.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn legacy_management_requires_a_credential_check_even_on_loopback() -> Result<()> {
     use tokio::{io::AsyncReadExt, net::TcpStream};
     let dir = tempfile::tempdir()?;
@@ -395,6 +731,7 @@ async fn legacy_management_requires_a_credential_check_even_on_loopback() -> Res
         String::new(),
         vec![],
         false,
+        true,
     ));
     // Establish that the keyless native console is actually serving loopback.
     let mut socket = TcpStream::connect(address).await?;
@@ -419,46 +756,64 @@ async fn legacy_management_requires_a_credential_check_even_on_loopback() -> Res
 }
 
 #[tokio::test]
-#[ignore = "requires the optional legacy host, both pinned SDKs and Starlette"]
+#[ignore = "requires the optional legacy host, both pinned SDKs and FastAPI"]
 async fn legacy_management_crosses_the_worker_wire_without_an_account() -> Result<()> {
     let worker = std::env::var_os("PAGERMAID_LEGACY_HOST").context("set PAGERMAID_LEGACY_HOST")?;
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let instance = Instance::open(root)?;
     let key = "private-to-this-offline-instance-for-testing";
+    fs::write(
+        root.join("data/config.yml"),
+        format!("web_interface:\n  secret_key: '{key}'\n"),
+    )?;
     fs::write(root.join("data/pagermaid.log.txt"), "first\r\nlast")?;
     fs::write(
         root.join("data/plugin_dialects.json"),
         r#"{"pyro_web":"pyro","modify_web":"modify","z":"pyro"}"#,
     )?;
     for dialect in ["pyro", "modify"] {
-        let code = format!(
-            "DIALECT={dialect:?}\nKEY={key:?}\n{}",
-            include_str!("../../../legacy-services/tests/fixtures/web_management/worker.py")
-        );
+        let probe =
+            include_str!("../../../legacy-services/tests/fixtures/web_management/worker.py");
+        let code = format!("DIALECT={dialect:?}\nKEY={key:?}\n{probe}");
         fs::write(root.join(format!("plugins/{dialect}_web.py")), code)?;
     }
     fs::write(root.join("plugins/z.py.disabled"), "# local fixture\n")?;
     let runtime = Runtime::open(instance, Some(Path::new(&worker)), Arc::new(NoAccount))?;
     let server = start_console(&runtime, key).await?;
     runtime.reload().await?;
-    for (dialect, prefix) in [("pyro", ","), ("modify", "-")] {
+    for (dialect, prefix, id) in [("pyro", ",", 1), ("modify", "-", 2)] {
+        let command = format!("legacy_web_probe_{dialect}");
+        anyhow::ensure!(
+            runtime
+                .registered()
+                .await
+                .iter()
+                .any(|row| row["plugin"] == format!("{dialect}_web") && row["command"] == command),
+            "missing {dialect} fixture registration after reload"
+        );
         runtime
             .dispatch(serde_json::from_value(json!({
-                "id":1,"sender_id":101,"chat_id":101,"outgoing":true,
-                "text":format!("{prefix}{dialect}:legacy_web_probe")
+                "id":id,"sender_id":101,"chat_id":101,"outgoing":true,
+                "text":format!("{prefix}{command}")
             }))?)
             .await?;
         // The plugin's HTTP request runs after the originating dispatch has ended.
         fs::write(root.join(format!("{dialect}.start")), "")?;
         let done = root.join(format!("{dialect}.done"));
-        tokio::time::timeout(Duration::from_secs(25), async {
+        // The last operation starts a replacement worker and waits for its
+        // load hooks. Use the actual worker RPC deadline for the response.
+        tokio::time::timeout(pagermaid_legacy_client::Timeouts::default().rpc, async {
             while !done.is_file() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .with_context(|| format!("{dialect} did not receive its Web response"))?;
+        .with_context(|| {
+            let phase = fs::read_to_string(root.join(format!("{dialect}.phase")))
+                .unwrap_or_else(|_| "waiting for the plugin callback".into());
+            format!("{dialect} did not receive its Web response while {phase}")
+        })?;
         let observed: Value = serde_json::from_slice(&fs::read(done)?)?;
         assert_eq!(
             observed,

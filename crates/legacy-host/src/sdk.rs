@@ -7,6 +7,9 @@ use serde_json::Value;
 
 use crate::tl::{self, Dialect};
 
+mod requests;
+pub(crate) mod session;
+
 pub fn configure(
     py: Python<'_>,
     wire: &Bound<'_, PyAny>,
@@ -25,6 +28,10 @@ pub fn configure(
         )));
     }
     let adapters = py.import("_pagermaid_legacy_sdk")?;
+    adapters.add_function(wrap_pyfunction!(session::_business_query, &adapters)?)?;
+    adapters.add_function(wrap_pyfunction!(session::_session_endpoint, &adapters)?)?;
+    adapters.add_function(wrap_pyfunction!(requests::_resolve_request, &adapters)?)?;
+    adapters.add_function(wrap_pyfunction!(requests::_batch_result, &adapters)?)?;
     adapters.add_function(wrap_pyfunction!(_parse_hydrated, &adapters)?)?;
     adapters.add_function(wrap_pyfunction!(_get_me_result, &adapters)?)?;
     let kw = PyDict::new(py);
@@ -39,9 +46,6 @@ pub fn configure(
         .call0()?;
     let modify = modify_type.call1((session, 1, "managed"))?;
     let event_loop = py.import("asyncio")?.call_method0("get_running_loop")?;
-    let endpoint = wire.call_method0("endpoint")?;
-    pyro.setattr("session", &endpoint)?;
-    modify.setattr("_sender", endpoint)?;
     pyro.setattr("_loop", &event_loop)?;
     modify.setattr("_loop", &event_loop)?;
     crate::lifecycle::install(py, wire.extract()?, &pyro, &modify, &event_loop)?;

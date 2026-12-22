@@ -19,6 +19,12 @@ pub(super) struct Endpoint(pub(super) WorkerEndpoint);
 #[async_trait]
 impl Transport for Endpoint {
     async fn invoke(&self, action: Action) -> Result<Value> {
+        if matches!(
+            action.op.as_str(),
+            "pagermaid.web_start" | "pagermaid.web_stop"
+        ) {
+            return self.0.web_lifecycle(action).await;
+        }
         if !matches!(
             action.op.as_str(),
             "pagermaid.web_view" | "pagermaid.web_view_done"

@@ -25,7 +25,7 @@ struct Args {
     app: PathBuf,
     #[arg(long)]
     worker: PathBuf,
-    /// Official packaged ping directory containing plugin.toml and plugin.wasm.
+    /// Directory containing the ping component and manifest that handle ,ping.
     #[arg(long)]
     ping: PathBuf,
     /// Local pinned Pyro ZIP, named as in rust-tests/fixtures/sources.json, in this directory.
@@ -108,7 +108,7 @@ fn command(args: &Args, root: &Path, mixed: bool) -> Command {
 
 async fn registrations(args: &Args, root: &Path, mixed: bool, loaded: bool) -> Result<Value> {
     let out = command(args, root, mixed)
-        .arg("plugins")
+        .args(["apt", "status", "--json"])
         .stdin(Stdio::null())
         .output()
         .await?;
@@ -164,7 +164,7 @@ async fn registrations(args: &Args, root: &Path, mixed: bool, loaded: bool) -> R
             .count();
         ensure!(
             count == usize::from(mixed || dialect == "pm"),
-            "unexpected registration count for {dialect}:{command}: {count}"
+            "unexpected registration count {count} for command {command:?} in {plugin} ({dialect})"
         );
     }
     Ok(

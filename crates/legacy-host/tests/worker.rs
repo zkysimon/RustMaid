@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 
 #[path = "fixtures/edited_wait.rs"]
 mod edited_wait;
+#[path = "fixtures/update.rs"]
+mod update;
 
 struct Worker {
     child: Child,
@@ -201,7 +203,7 @@ fn multiplexes_native_callbacks_and_conversations() {
 
 #[test]
 #[ignore = "requires the pinned SDKs and legacy services"]
-fn qualified_modify_command_clears_match_before_ordinary_callback() {
+fn renamed_modify_command_clears_match_before_ordinary_callback() {
     let root = tempfile::tempdir().unwrap();
     let plugins = root.path().join("plugins");
     fs::create_dir(&plugins).unwrap();
@@ -215,7 +217,8 @@ fn qualified_modify_command_clears_match_before_ordinary_callback() {
     assert_eq!(ready["type"], "ready", "{ready}");
     let rows = ready["registrations"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
-    let event = json!({"id":9,"chat_id":-123,"sender_id":42,"outgoing":true,"text":"!!modify:renamed payload"});
+    let event =
+        json!({"id":9,"chat_id":-123,"sender_id":42,"outgoing":true,"text":"!!renamed payload"});
     for (id, command) in [(1, json!("original")), (2, Value::Null)] {
         let row = rows.iter().find(|r| r["command"] == command).unwrap();
         let mut dispatch = json!({"type":"dispatch","id":id,"packet_id":42,
@@ -384,6 +387,50 @@ fn explicit_control_changes_both_sdk_views_and_borrowed_scopes_preserve_the_owne
     let done = worker.receive();
     assert_eq!(done["type"], "result", "{done}");
     assert_eq!(done["id"], 1);
+    worker.close();
+}
+
+#[test]
+#[ignore = "requires the pinned SDKs and legacy services"]
+fn sdk_sessions_keep_dc_identity_and_expire_with_the_parent_connection() {
+    let (_root, mut worker, handler) =
+        plugin_worker("sdk_sessions", include_bytes!("fixtures/sdk_sessions.py"));
+    worker.send(
+        json!({"type":"dispatch","id":1,"plugin":"sdk_sessions","handler":handler,
+        "event":{"id":1,"chat_id":-123,"sender_id":42,"outgoing":true,"text":"sessions"}}),
+    );
+    let running = json!({"value":{"state":"running","connected":true,"initialized":true,"authorized":true,"self_id":42}});
+    expect_account(&mut worker, "status", running.clone());
+    // Only the cache miss queries account.getBotBusinessConnection on the
+    // primary. A result naming DC 4 takes precedence over the caller's DC 2.
+    const BUSINESS_UPDATES: &str = "QEKudBXEtRwBAAAAesnlivWyNI8AAAAACHVuY2FjaGVkAAAAKgAAAAAAAAAEAAAAAQAAAAEAAAAVxLUcAAAAABXEtRwAAAAAAQAAAAEAAAA=";
+    let query = worker.receive();
+    assert_eq!(
+        query["action"]["extra"],
+        json!({"tl":"cGKodgh1bmNhY2hlZAAAAA=="}),
+        "{query}"
+    );
+    worker.send(json!({"type":"rpc_result","id":query["id"],"value":{
+        "tl":BUSINESS_UPDATES
+    }}));
+    let rpc = worker.receive();
+    assert_eq!(rpc["action"]["op"], "raw", "{rpc}");
+    assert_eq!(rpc["action"]["extra"], json!({"tl":"KojU7Q==","dc_id":4}));
+    worker.send(json!({"type":"rpc_result","id":rpc["id"],"value":{"tl":"PipspQcAAAAAAAAAAAAAAAEAAAAAAAAA"}}));
+    let late = worker.receive();
+    assert_eq!(late["action"]["extra"], query["action"]["extra"], "{late}");
+    let paused = json!({"value":{"state":"paused","connected":false,"initialized":false,"authorized":true,"self_id":42}});
+    expect_account(&mut worker, "disconnect", paused.clone());
+    expect_account(&mut worker, "status", paused);
+    worker.send(json!({"type":"rpc_result","id":late["id"],"value":{
+        "tl":BUSINESS_UPDATES
+    }}));
+    expect_account(&mut worker, "start", running.clone());
+    let mut replacement = running;
+    replacement["value"]["self_id"] = json!(99);
+    expect_account(&mut worker, "status", replacement);
+    let done = worker.receive();
+    assert_eq!(done["type"], "result", "{done}");
     worker.close();
 }
 

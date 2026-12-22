@@ -287,11 +287,11 @@ id_hint: 以下是被回复消息的信息
 id_is_bot_yes: "是"
 id_da: 死号
 ## uslog
-uslog_des: 转发一条消息到日志。
+uslog_des: 将消息存入自己的收藏夹。
 uslog_success: 已记录。
 uslog_log_disable: 出错了呜呜呜 ~ 日志记录已禁用。
 ## log
-log_des: 静默转发一条消息到日志。
+log_des: 将消息存入自己的收藏夹并移除命令。
 ## re
 re_des: 在当前会话复读回复的消息。（需要回复一条消息）
 re_parameters: <次数>
@@ -328,7 +328,7 @@ hitokoto_type_meme: 抖机灵
 #plugin
 ## apt
 apt_des: 用于管理安装到 RustMaid 的插件。
-apt_parameters: "{list|update|search|show|status|install|remove|enable|disable|upload|export} <插件名称/文件>"
+apt_parameters: "{list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting} <插件名称/文件>"
 apt_name: "RustMaid 插件管理器"
 apt_processing: 安装插件中 . . .
 apt_no_py: 出错了呜呜呜 ~ 无法从附件获取插件文件。
@@ -373,7 +373,7 @@ apt_plugin_size: 大小
 apt_plugin_support: 支持周期
 apt_plugin_des_short: 说明
 apt_source_des: "添加/删除/查看 自定义插件源"
-apt_source_parameters: "add <来源地址> [pyro|modify] / del <来源地址>"
+apt_source_parameters: "add <来源地址> / del <来源地址>"
 apt_source_not_found: 当前没有自定义插件源
 apt_source_header: "当前自定义插件源:"
 apt_source_add_success: 添加成功
@@ -526,13 +526,13 @@ sticker_search_no: 没有找到任何 Sticker 包。
 sticker_search_result: '以下是查找到的 Sticker 包：'
 #system
 ## sh
-sh_des: 在 Telegram 上远程执行 Shell 命令。
-sh_parameters: <命令>
+sh_des: 在收藏夹中查看版本或回显字面文本。仅支持只读诊断。
+sh_parameters: version | echo <文本>
 sh_channel: 出错了呜呜呜 ~ 当前 PagerMaid 的配置禁止在频道中执行 Shell 命令。
 sh_success: 远程执行 Shell 命令
 ## eval
-eval_des: 在 Telegram 上远程执行 Python 命令。
-eval_parameters: <命令>
+eval_des: 在收藏夹中显示字面值或执行有界四则运算。
+eval_parameters: <表达式>
 eval_channel: 出错了呜呜呜 ~ 当前 PagerMaid 的配置禁止在频道中执行 Python 命令。
 eval_success: 远程执行 Python 命令
 eval_need_dev: '**请注意：此命令可以直接操作您的账户** 此命令仅适用于开发者，如果您知道您在做什么的话，请手动在 Redis 数据库配置 dev 项为任意值或者在 data 文件夹下创建 dev 文件。'
@@ -541,7 +541,7 @@ eval_code: '💻 代码：'
 eval_result: '✨ 运行结果：'
 eval_time: '耗时 {} 秒'
 ## send_log
-send_log_des: 将日志文件发送给指定用户
+send_log_des: 在自己的收藏夹中接收筛选后的运行日志。
 send_log_not_found: 日志文件不存在。
 send_log_caption: RustMaid 日志文件
 ## restart

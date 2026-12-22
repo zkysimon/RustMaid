@@ -287,11 +287,11 @@ id_hint: The following is the information of the reply message in
 id_is_bot_yes: "Yes"
 id_da: dead number
 ## uslog
-uslog_des: forward message to the log.
+uslog_des: メッセージを自分の「保存したメッセージ」に保存します。
 uslog_success: ログル
 uslog_log_disable: Something went wrong, woo~ Loging has been disabled.
 ## log
-log_des: silently forward a message to the log。
+log_des: メッセージを自分の「保存したメッセージ」に保存し、コマンドを削除します。
 ## re
 re_des: Reread the reply message in the current conversation. (Need to reply to a message)
 re_parameters: <number of times>
@@ -328,7 +328,7 @@ hitokoto_type_meme: trembling
 #plugin
 ## apt
 apt_des: Used to manage plugins installed to RustMaid.
-apt_parameters: "{list|update|search|show|status|install|remove|enable|disable|upload|export} <plugin name/file>"
+apt_parameters: "{list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting} <plugin name/file>"
 apt_name: "RustMaid Plugins Manager"
 apt_processing: Installing plugins...
 apt_no_py: Something went wrong ~ Failed to get the plug-in file from the attachment.
@@ -373,7 +373,7 @@ apt_plugin_size: size
 apt_plugin_support: support period
 apt_plugin_des_short: descriptionの
 apt_source_des: "カスタムプラグインソースの追加/削除/表示。"
-apt_source_parameters: "add <URL> [pyro|modify] / del <URL>"
+apt_source_parameters: "add <URL> / del <URL>"
 apt_source_not_found: 現在、カスタムプラグインソースはありません。
 apt_source_header: "現在のカスタムプラグインソース:"
 apt_source_add_success: 追加に成功しました。
@@ -526,13 +526,13 @@ sticker_search_no: Did not find any sticker set.
 sticker_search_result: 'The following are the sticker sets we found:'
 #system
 ## sh
-sh_des: remoely execute Shell commands on Telegram
-sh_parameters: <command>
+sh_des: 「保存したメッセージ」でバージョンの確認と文字列の表示ができます。読み取り専用です。
+sh_parameters: version | echo <テキスト>
 sh_channel: Something went wrong ~ The current Maid-Pyro configuration prohibits the execution of Shell commands in the channel.
 sh_success: execute Shell commands remotey
 ## eval
-eval_des: remoely execute Python commands on Telegram
-eval_parameters: <command>
+eval_des: 「保存したメッセージ」でリテラルの表示と範囲を制限した四則演算ができます。
+eval_parameters: <式>
 eval_channel: Something went wrong ~ The current Maid-Pyro configuration prohibits the execution of Python commands in the channel.
 eval_success: execute Python commands remotey
 eval_need_dev: '**Please note: This command can directly operate your account** This command is only for developers. If you know what you are doing, and please manually configure the `dev` item in the Redis database to any value or create the `dev` file in the `data` folder。'
@@ -541,7 +541,7 @@ eval_code: '💻 コード:'
 eval_result: '✨ 結果:'
 eval_time: '{}2番 で完了しました。'
 ## send_log
-send_log_des: 指定したユーザーにログ ファイルを送信します。
+send_log_des: 自分の「保存したメッセージ」で対象の動作ログを受け取ります。
 send_log_not_found: ログファイルが存在しません。
 send_log_caption: RustMaidのログファイル。
 ## restart

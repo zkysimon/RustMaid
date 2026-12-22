@@ -4,6 +4,15 @@
 
 ## 最终兼容审计
 
+### 当前插件行为
+
+- 使用普通命令名，如 `,ping`。聊天、终端和控制台按同一插件名选取安装源、启停和更新，已启用的原生插件在命令重名时优先。整套应用使用 `-update`，插件使用 `-apt update`。[使用说明](../README.md)
+- 套接字和账号会话由主进程持有。受管插件可在已获授权的账号上下文中调用旧 Web 启停、二维码登录和管理接口。兼容函数 `login(user)` 保留单参数形式，HTTP 请求和凭据从当前请求上下文取得。真实部署域名、浏览器和 Telegram 的端到端互通仍需对应的在线账号验证。
+- 老插件的 `sh`、`eval` 相关接口提供只读版本查询、简单文本和有界算术。聊天回显限定在本人收藏夹。任意进程启动、Python 脚本执行和远程 shell 均未开放。[诊断实现](../crates/services/src/diagnostics.rs)
+- `attach_report()` 已从两个旧插件环境移除。旧日志函数只做本地记录，Sentry 和 Mixpanel 不再收集或发送事件。本人在收藏夹中可手动使用 `,send_log` 取回筛选过的运行记录。[日志回归](../crates/legacy-facade/tests/log_privacy.rs)
+
+### 改名前的冻结构建
+
 Windows x64（CPython 3.13.15）和 Linux x86_64（CPython 3.10.22）分别核对了改名前保存的主程序、兼容工作进程和审计工具的 SHA-256，再用对应平台的审计工具启动工作进程。对应的源码指纹为 `d2748fd9e9015fec870d30f86fa0b06312156357b20f971d5297e35aced81702`，覆盖 351 个冻结输入，另有 7 个测试输入。全表按方言、分组和路径与上一轮逐行对比，同一路径在两个方言中各计一项。[本轮报告](../rust-tests/observed/call-shapes.json) · [上一轮基线](../rust-tests/observed/reacted-filter.json)
 
 | 平台 | 全表严格匹配 / 3,018 | 上轮匹配、本轮失配 | 历史声明严格匹配 / 952 | 已解析但调用形态不同 | 未解析声明 | 四份归档的绑定 |
@@ -25,13 +34,15 @@ Windows x64（CPython 3.13.15）和 Linux x86_64（CPython 3.10.22）分别核�
 
 现有 `pagermaid-*` 的 `2.0.0-alpha.1` 安装包来自更早的候选版。本轮冻结审计和改名后的源码验证有各自的二进制指纹。[安装与升级](../INSTALL.md)
 
-### 部署与线上验证边界
+### 该冻结构建的部署与线上验证边界
 
 - 应用升级由部署端切换发行包。旧 `,update` 在线自更新尚未恢复，原生 `POST /pagermaid/api/bot_update` 返回 HTTP 501。`apt update` 可更新已安装的插件包。
 - Rust 主进程持有 Web 监听器。开启 `WEB_ENABLE` 时，兼容层的 `Web.start()` 和 `Web.stop()` 均抛出 `NotImplementedError`。旧版远程 shell、eval、安装、更新和重启入口未挂载到兼容 ASGI 路由。
 - QR SDK 已恢复非交互入口 `sign_in_qrcode` 和 `authorize_by_qrcode_web`。旧版交互式终端登录和直接切换数据中心仍有限制。Web 二维码、passkey 和两步验证已完成离线串接，真实浏览器、部署域名和 Telegram 的线上互通尚未验证。
 
 ## 运行回放
+
+当前示例组件在话题中响应普通命令 `,ping`。上方的冻结报告使用改动前的回放输入，复核历史二进制时应配套使用当时的事件和组件。[冻结时的回放输入](https://github.com/zkysimon/RustMaid/blob/f8170be29f6d8097ddd4b42f42ed9d3c107ecc83/rust-tests/fixtures/events.ndjson)
 
 测试使用 Rust 主程序和包含 `plugin.toml`、`plugin.wasm` 的打包示例。也可以直接指定编译得到的组件文件，此时使用仓库示例清单。Windows 验收使用 PowerShell 7.4 或以上版本，Linux 可直接使用 Bash。混合模式还需要与主程序配套的旧插件宿主、它使用的 CPython 及两个固定的 SDK。若依赖装在虚拟环境中，将 `VIRTUAL_ENV` 指向该环境。下面的 `snapshots` 是保存 Pyro ZIP 的本地目录。[构建示例组件](../examples/ping/README.md) · [旧宿主](../crates/legacy-host/README.md)
 
@@ -71,7 +82,7 @@ Linux 和 Windows 的检查都创建独立的实例目录，只复制指定的�
 | 1，自己发出的 `,get_status` | ① `users.getUsers([inputUserSelf])`，返回含有高级用户和限时表情状态的向量。② `messages.editMessage` 编辑对话 202 的消息 1，正文为「你的自定义 emoji 状态是 🔥 （有效期至：2024-01-01 08:00:00）」。`MessageEntityCustomEmoji` 的文档 ID 为 17，UTF-16 的 offset 为 16、length 为 2。 |
 | 2，自己发出的 `-hl https://example.invalid/catalog` | ③ 编辑对话 202 的消息 2 为「正在生成 . . .」，无实体并设置 `no_webpage`。④ 再次编辑同一条消息，正文为七个 U+3164，带有 offset 0、length 7 的 `MessageEntityTextUrl`，URL 与输入相同并设置 `no_webpage`。 |
 | 3，对方发出的 `-hl https://example.invalid/denied` | 零次请求。此监听器声明了 `outgoing=True`。 |
-| 4，自己在话题 17 发出的 `,pm:ping` | ⑤ `reply`，正文 `pong`，`chat_id=-1000000000901`、`message_id=4`、`extra.topic_id=17`。 |
+| 4，自己在话题 17 发出的 `,ping` | ⑤ `reply`，正文 `pong`，`chat_id=-1000000000901`、`message_id=4`、`extra.topic_id=17`。 |
 
 前四个请求的 `expect.extra.tl` 取自旧版单一客户端 RPC 边界的**实际序列化请求**，覆盖方法、标志位、目标、文本、实体及顺序。模拟的编辑响应由相同的离线用户、消息和时间生成。已用固定的 Pyrogram 与 Telethon 解码器逐个读至数据末尾。还在隔离的旧版测试副本内重放了前三条输入，通过两个原样回调核对了四个请求的每个字节及第三条输入的静默行为。原生回复由示例组件的契约给出。[旧版回调断言](https://github.com/zkysimon/RustMaid/blob/12727dc2ca29df4e5285cf7760dfc30bf6e02c86/tests/unified/catalog/callbacks.py) · [旧版离线消息工厂](https://github.com/zkysimon/RustMaid/blob/12727dc2ca29df4e5285cf7760dfc30bf6e02c86/tests/unified/offline.py) · [原生 ping 源码](../examples/ping/src/lib.rs)
 
@@ -108,7 +119,7 @@ $reviewed = Join-Path ([IO.Path]::GetTempPath()) 'pagermaid-reviewed-callbacks'
 
 账号适配器可接续标准生产环境的 Pyrogram、Telethon SQLite 会话和受支持的会话字符串。当前网络配置支持 SOCKS5。测试数据中心、未知的 Telethon 端点和需要独立 CDN 会话的媒体重定向仍有限制。Web 端的 Telegram passkey 登录已接入父进程账号状态机，离线覆盖和部署限制见下文「Web 控制台与账号登录」。已有普通媒体请求和指定 DC 的 RPC 仍通过单一托管账号发送。[旧宿主协议](../crates/legacy-host/README.md) · [账号适配器](../crates/app/src/account.rs)
 
-应用程序升级沿用部署端切换发行包的流程。原生控制台对应用自更新请求 `POST /pagermaid/api/bot_update` 返回 HTTP 501。`apt update` 用于更新已安装的目录插件。旧版依赖 Git 修改部署目录的更新命令不计入本轮功能恢复。实例级备份和恢复可通过本人命令或离线 CLI 执行。[升级与回退](../INSTALL.md#迁移更新与回退) · [备份与恢复](../crates/services/README.md#backup-and-restore)
+当时的候选版由部署端切换发行包升级。该版原生控制台对应用自更新请求 `POST /pagermaid/api/bot_update` 返回 HTTP 501。`apt update` 用于更新已安装的目录插件。旧版依赖 Git 修改部署目录的更新命令不计入本轮功能恢复。实例级备份和恢复可通过本人命令或离线 CLI 执行。[升级与回退](../INSTALL.md#迁移更新与回退) · [备份与恢复](../crates/services/README.md#backup-and-restore)
 
 ### 固定候选版的旧插件 API 对照
 
@@ -277,7 +288,7 @@ Windows 和 Linux 的本地响应均为 HTTP 200，内容类型为 `text/html; c
 
 托管 Pyro 客户端也可以在当前登录请求中调用 `get_passkey_options`、`authorize_by_passkey` 和 `authorize_by_passkey_web`。读取选项、提交设备断言和提交两步验证口令分别要求匹配的 HTTP 方法和路径。父端要求口令时，原提交断言的请求只收到两步验证状态，口令由后续的 `POST /pagermaid/api/web_login_passkey_2fa` 提交。独立客户端沿用自身已建立的 SDK 连接。[托管客户端回归](../crates/legacy-services/tests/fixtures/managed_passkey.py) · [独立连接回归](../crates/legacy-services/tests/sign_in.rs)
 
-父进程持有控制台监听套接字。工作进程在 `WEB_ENABLE` 关闭时调用 `Web.start()` 会返回 `None`，调用 `Web.stop()` 会设置本地 `shutdown_event`。开启时两者均抛出 `NotImplementedError`。Pyro 和 Modify 的非交互二维码入口为 `sign_in_qrcode(client)` 和 `authorize_by_qrcode_web(client, password=None)`。两者要求当前实例的托管客户端和仍然有效的匹配请求。父端确认已授权后，适配器调用对应 SDK 的 `get_me()` 并返回其 `User` 对象。SDK 定向测试用内存 RPC 验证二维码、两步验证、错误口令及过期处理。[兼容入口](../crates/legacy-services/src/web_views/routes.rs) · [账号路由与 SDK 回归](../crates/legacy-services/src/web_views/account_login/tests.rs)
+父进程持有控制台监听套接字。工作进程在 `WEB_ENABLE` 关闭时调用 `Web.start()` 会返回 `None`，调用 `Web.stop()` 会设置本地 `shutdown_event`。早期冻结构建开启 Web 后调用这两个方法会抛出 `NotImplementedError`。当前版本通过本地受控请求操作同一实例的监听器。Pyro 和 Modify 的非交互二维码入口为 `sign_in_qrcode(client)` 和 `authorize_by_qrcode_web(client, password=None)`。两者要求当前实例的托管客户端和仍然有效的匹配请求。父端确认已授权后，适配器调用对应 SDK 的 `get_me()` 并返回其 `User` 对象。SDK 定向测试用内存 RPC 验证二维码、两步验证、错误口令及过期处理。[兼容入口](../crates/legacy-services/src/web_views/routes.rs) · [账号路由与 SDK 回归](../crates/legacy-services/src/web_views/account_login/tests.rs)
 
 离线串接测试经 `Web().init_web()`、`LegacyConsole.forward` 和真实 Axum 鉴权路由调用账户后端替身。使用原生控制台登录签发的 cookie，5 个账户处理函数各成功调用一次。错误 token、跨源 cookie 和 worker 签发的 cookie 均返回 HTTP 403，后端总调用数保持为 5。该组 5 项定向测试全部通过，未连接 Telegram。[ASGI 绑定](../crates/legacy-services/src/web_views/routes.rs) · [原生转发](../crates/web/src/legacy.rs) · [父端凭据回归](../crates/web/src/legacy/tests.rs)
 

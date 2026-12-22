@@ -190,13 +190,67 @@ fn exercise(py: Python<'_>) -> PyResult<()> {
             .value(py)
             .is_instance(&asyncio.getattr("CancelledError")?)?);
 
-        for (leaf, name) in [
-            ("status", "run_cmd"),
-            ("status", "run_sh"),
-            ("status", "run_eval"),
+        let status = api.getattr("status")?;
+        assert!(!status.hasattr("run_eval")?);
+        wire.call_method0("reset_mock")?;
+        for (name, command, chunks, denied) in [
+            (
+                "run_cmd",
+                "print((2 + 3) * 4)",
+                vec!["20\n", "\n"],
+                "return client.me",
+            ),
+            (
+                "run_sh",
+                "echo hello world",
+                vec!["hello world\n"],
+                "echo $HOME",
+            ),
         ] {
-            assert!(!api.getattr(leaf)?.hasattr(name)?);
+            let function = status.getattr(name)?;
+            assert!(inspect
+                .call_method1("iscoroutinefunction", (&function,))?
+                .is_truthy()?);
+            assert_eq!(
+                inspect
+                    .call_method1("signature", (&function,))?
+                    .str()?
+                    .to_str()?,
+                "(cmd: str = '')"
+            );
+            assert!(event_loop
+                .call_method1("run_until_complete", (function.call0()?,))?
+                .eq("无效命令")?);
+            if py
+                .import("importlib.util")?
+                .call_method1("find_spec", ("starlette",))?
+                .is_none()
+            {
+                continue;
+            }
+            let collect = item(&modules, "pagermaid.static")?
+                .getattr("_async")?
+                .getattr("collect")?;
+            let read = |text: &str| -> PyResult<Vec<String>> {
+                let kw = PyDict::new(py);
+                kw.set_item("cmd", text)?;
+                let pending = function.call((), Some(&kw))?;
+                let response = event_loop.call_method1("run_until_complete", (pending,))?;
+                assert!(response.is_instance(
+                    &py.import("starlette.responses")?
+                        .getattr("StreamingResponse")?
+                )?);
+                let body = collect.call1((response.getattr("body_iterator")?,))?;
+                event_loop
+                    .call_method1("run_until_complete", (body,))?
+                    .extract()
+            };
+            assert_eq!(read(command)?, chunks);
+            let refused = read(denied)?;
+            assert_eq!(refused.len(), 1);
+            assert!(refused[0].starts_with("PermissionError: ") && !refused[0].contains(denied));
         }
+        wire.call_method0("assert_not_called")?;
         let login = api.getattr("web_login")?;
         assert!(login.is(&item(&modules, "pagermaid.web.api.web_login")?));
         assert!(login

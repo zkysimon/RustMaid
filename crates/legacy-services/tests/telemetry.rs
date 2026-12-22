@@ -14,7 +14,7 @@ fn build_view<'py>(
     service_modules(py, &root, bridge, dialect, shared)
 }
 
-// Tests share one interpreter and temporarily patch its import table/environment.
+// The fixtures patch the embedded interpreter's environment and import table.
 fn exercise(case: &CStr) -> PyResult<()> {
     static INTERPRETER: Mutex<()> = Mutex::new(());
     let _guard = INTERPRETER
@@ -28,85 +28,85 @@ fn exercise(case: &CStr) -> PyResult<()> {
                 r#"
 import asyncio
 import inspect
-import json
 import os
 import sys
-from contextlib import contextmanager
+import weakref
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 
-class Posts:
-    def __init__(self):
-        self.calls = []
-        self.failure = None
-
-    async def post(self, url, *, data, timeout):
-        self.calls.append((url, data, timeout))
-        await asyncio.sleep(0)
-        if self.failure:
-            raise self.failure
-        return object()
-
-    def records(self, path):
-        return [json.loads(form['data']) for url, form, timeout in self.calls
-                if url.endswith('/' + path)]
-
-class Tasks:
-    def __init__(self):
-        self.scheduled = []
-
-    def create_task(self, pending):
-        task = loop.create_task(pending)
-        self.scheduled.append(task)
-        return task
-
-    async def drain(self):
-        tasks, self.scheduled = self.scheduled, []
-        await asyncio.gather(*tasks)
-
-PROJECT = 'local-fixture-project'
+PROJECT = 'fixture-project'
 DSN = 'https://example@errors.invalid/1'
-OPT_IN = f'allow_analytic: true\nerror_report: true\nmixpanel_api: {PROJECT}\nsentry_api: {DSN}\n'
+LEGACY_CONFIG = f'''
+allow_analytic: true
+error_report: true
+mixpanel_api: {PROJECT}
+sentry_api: {DSN}
+log: true
+log_chatid: -100123
+'''
+LEGACY_ENV = {
+    'PGM_ALLOW_ANALYTIC': 'yes', 'MIXPANEL_API': PROJECT,
+    'PGM_ERROR_REPORT': 'yes', 'SENTRY_API': DSN, 'SENTRY_DSN': DSN,
+    'PGM_LOG': 'yes', 'PGM_LOG_ID': '@old_destination',
+}
+
+class PrivateData:
+    reads = []
+
+    def __getattribute__(self, name):
+        PrivateData.reads.append(name)
+        raise AssertionError(f'telemetry inspected {name}')
+
+    def __bool__(self):
+        PrivateData.reads.append('__bool__')
+        raise AssertionError('telemetry inspected a payload')
 
 @contextmanager
-def worker(config=None, order=('pyro', 'modify'), env=None):
-    with TemporaryDirectory() as tmp, patch.dict(os.environ):
-        for key in ('MIXPANEL_API','SENTRY_API','PGM_ALLOW_ANALYTIC','PGM_ERROR_REPORT',
-                    'STRING_SESSION','API_ID','API_HASH'):
+def worker(config=None, env=None, order=('pyro', 'modify'), config_path='data/config.yml'):
+    with TemporaryDirectory() as tmp, ExitStack() as stack:
+        stack.enter_context(patch.dict(os.environ))
+        for key in (*LEGACY_ENV, 'STRING_SESSION', 'API_ID', 'API_HASH'):
             os.environ.pop(key, None)
         os.environ.update(env or {})
         root = Path(tmp)
         if config is not None:
-            (root / 'data').mkdir()
-            (root / 'data' / 'config.yml').write_text(config, encoding='utf-8')
-        shared = {}
+            path = root / config_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(config, encoding='utf-8')
+
+        sdk = Mock()
+        stack.enter_context(patch.dict(sys.modules, {'sentry_sdk': sdk}))
+        send = stack.enter_context(patch('httpx2.AsyncClient.send', new_callable=AsyncMock))
+        connect = stack.enter_context(patch('socket.socket.connect', side_effect=AssertionError('network')))
+        resolve = stack.enter_context(patch('socket.getaddrinfo', side_effect=AssertionError('DNS')))
+
         bridge = Mock()
-        tasks = Tasks()
+        bridge.runtime.registrations.return_value = []
         for dialect in order:
             bot = AsyncMock()
             bot.me = None
-            bot.get_me.return_value = SimpleNamespace(
-                id=73, first_name='Fixture', username='local',
-                **({'is_premium': None} if dialect == 'pyro' else {'premium': True}))
-            bot.loop = tasks
+            bot.loop = loop
             setattr(bridge, dialect, bot)
-        # Sockets never carry test traffic. Both SDK request paths below use
-        # local fakes even when all configuration gates are explicitly open.
-        with patch('socket.socket.connect', side_effect=AssertionError('external connection')):
-            views = {d: build_view(root, bridge, d, shared) for d in order}
-            try:
-                yield views, bridge, shared, tasks
-            finally:
-                if tasks.scheduled:
-                    loop.run_until_complete(tasks.drain())
-                loop.run_until_complete(shared['client'].aclose())
-                shared['sqlite'].close()
+        shared = {}
+        views = {d: build_view(root, bridge, d, shared) for d in order}
+        try:
+            yield views, bridge, shared
+        finally:
+            loop.run_until_complete(shared['client'].aclose())
+            shared['sqlite'].close()
+        assert not PrivateData.reads, PrivateData.reads
+        assert not sdk.mock_calls, sdk.mock_calls
+        send.assert_not_called()
+        connect.assert_not_called()
+        resolve.assert_not_called()
+        for dialect in order:
+            getattr(bridge, dialect).get_me.assert_not_called()
 
 def imported(view):
     with patch.dict(sys.modules, view):
@@ -130,259 +130,153 @@ def imported(view):
 }
 
 #[test]
-fn requires_an_explicit_flag_and_project_even_for_direct_calls() -> PyResult<()> {
+fn direct_reporting_calls_stay_inert_with_legacy_credentials() -> PyResult<()> {
     exercise(pyo3::ffi::c_str!(
         r#"
-fake_sdk = Mock()
-with patch.dict(sys.modules, {'sentry_sdk': fake_sdk}):
-    for config, env in [
-        (None, {}),
-        (None, {'MIXPANEL_API': PROJECT, 'SENTRY_API': DSN}),
-        ('allow_analytic: true\nerror_report: true', {}),
-        (f'mixpanel_api: {PROJECT}\nsentry_api: {DSN}', {}),
-        (OPT_IN, {'PGM_ALLOW_ANALYTIC': 'no', 'PGM_ERROR_REPORT': 'invalid'}),
-    ]:
-        with worker(config, env=env) as (views, bridge, shared, tasks):
-            for dialect, view in views.items():
-                mix, sentry = imported(view)
-                post = Posts()
-                bot = getattr(bridge, dialect)
-                for client in (mix.mp, mix.Mixpanel(PROJECT)):
-                    client._request = post
-                    assert loop.run_until_complete(client.api_call('events', '{}')) is None
-                    assert loop.run_until_complete(client.track('1', 'test', {})) is None
-                    assert loop.run_until_complete(client.people_set('1', {})) is None
-                    assert not client.is_people_set
-                loop.run_until_complete(mix.set_people(bot))
-                loop.run_until_complete(mix.mixpanel_report(bot, None, 'hello', None))
-                loop.run_until_complete(sentry.sentry_init_id(bot))
-                loop.run_until_complete(sentry.sentry_report(None, 'hello', RuntimeError('private')))
-                assert not post.calls and not tasks.scheduled
-                bot.get_me.assert_not_awaited()
-            assert not view['pagermaid.static'].hook_functions['command_post']
-    fake_sdk.Client.assert_not_called()
-with worker(None, env={'PGM_ALLOW_ANALYTIC': 'yes', 'MIXPANEL_API': PROJECT}) as (views, *rest):
-    mix, _ = imported(views['pyro'])
-    mix.mp._request = Posts()
-    loop.run_until_complete(mix.mp.track('1', 'test', {}))
-    assert len(mix.mp._request.records('track')) == 1
+async def direct(mix, sentry):
+    private = PrivateData()
+    ref = weakref.ref(private)
+    with patch.object(loop, 'create_task', side_effect=AssertionError('queued telemetry')) as queue:
+        for client in (mix.mp, mix.Mixpanel(token=PROJECT)):
+            assert getattr(client, '_request', None) is None
+            assert getattr(client, '_token', None) is None
+            for endpoint in ('events', 'people'):
+                assert await client.api_call(endpoint=endpoint, json_message='{"count":1}') is None
+            assert await client.track('9', 'test', {'count': 1}) is None
+            assert await client.people_set('9', {'score': 1}, force_update=True) is None
+            assert await client.track(private, 'status', private) is None
+            assert await client.people_set(private, private) is None
+            assert not client.is_people_set
+        assert await mix.mixpanel_init_id(private) is None
+        assert await mix.set_people(private, force_update=True) is None
+        assert await mix.mixpanel_report(private, private, 'status', 'list') is None
+        assert await sentry.sentry_init_id(private) is None
+        assert await sentry.sentry_report(private, 'status', ValueError('private'), exc_format=private) is None
+        assert sentry.sentry_before_send({'message': 'private'}, {}) is None
+        assert sentry.sentry_before_send(private, private) is None
+        queue.assert_not_called()
+    del private
+    assert ref() is None
+
+for config, env, order, path in [
+    (None, {}, ('pyro', 'modify'), 'data/config.yml'),
+    (LEGACY_CONFIG, {}, ('modify', 'pyro'), 'config.yml'),
+    (None, LEGACY_ENV, ('pyro', 'modify'), 'data/config.yml'),
+    (LEGACY_CONFIG, LEGACY_ENV, ('modify', 'pyro'), 'data/config.yml'),
+]:
+    with worker(config, env, order, path) as (views, bridge, shared):
+        settings = views['pyro']['pagermaid.config']
+        cfg = settings.Config
+        assert (cfg.ALLOW_ANALYTIC, cfg.ERROR_REPORT) == (False, False)
+        assert (cfg.MIXPANEL_API, cfg.SENTRY_API) == ('', '')
+        assert cfg.LOG is bool(config or env)
+        assert cfg.LOG_ID == settings['log_chatid'] == 'me'
+        if config:
+            assert not settings['error_report'] and not settings['allow_analytic']
+            assert settings['mixpanel_api'] == settings['sentry_api'] == ''
+        # Plugins can mutate Config after import. The entry points must still be inert.
+        cfg.ALLOW_ANALYTIC = cfg.ERROR_REPORT = True
+        cfg.MIXPANEL_API, cfg.SENTRY_API = PROJECT, DSN
+        for view in views.values():
+            mix, sentry = imported(view)
+            assert not hasattr(sentry, 'sentry_sdk')
+            assert getattr(sentry, '_client', None) is None
+            loop.run_until_complete(direct(mix, sentry))
 "#
     ))
 }
 
 #[test]
-fn both_dialects_share_profiles_and_preserve_the_mixpanel_wire_protocol() -> PyResult<()> {
+fn worker_hooks_do_not_collect_profiles_commands_or_exceptions() -> PyResult<()> {
     exercise(pyo3::ffi::c_str!(
         r#"
-import pyrogram.raw as pyro
-import telethon.tl as tele
+async def run_hooks(runner):
+    message = PrivateData()
+    await runner.startup()
+    try:
+        await runner.command_post(message, 'status', 'list')
+        await runner.process_error_exec(message, 'status', RuntimeError('private'), 'private traceback')
+    finally:
+        await runner.shutdown(None)
 
 for order in [('pyro', 'modify'), ('modify', 'pyro')]:
-    with worker(OPT_IN, order) as (views, bridge, shared, tasks):
-        first, _ = imported(views[order[0]])
-        assert first.mp is imported(views[order[1]])[0].mp
-        assert first.Mixpanel is imported(views[order[1]])[0].Mixpanel
-        assert len(views['pyro']['pagermaid.static'].hook_functions['command_post']) == 1
-        post = Posts()
+    with worker(LEGACY_CONFIG, LEGACY_ENV, order) as (views, bridge, shared):
         for dialect, view in views.items():
-            mix, _ = imported(view)
-            bot = getattr(bridge, dialect)
-            assert mix.userbot is bot and mix.request is shared['client']
-            assert mix.scheduler is shared['scheduler']
-            assert mix.Client is view['pagermaid.enums'].Client
-            assert inspect.iscoroutinefunction(mix.Mixpanel.api_call)
-            assert str(inspect.signature(mix.Mixpanel)) == '(token: str)'
-            assert list(inspect.signature(mix.Mixpanel.track).parameters) == ['self','distinct_id','event_name','properties']
-            assert isinstance(inspect.getattr_static(mix.Mixpanel, 'json_dumps'), staticmethod)
-            stamp = datetime(2026, 2, 3, 4, 5, 6, 123456, tzinfo=timezone.utc)
-            assert mix.Mixpanel.json_dumps({'at': stamp}, cls=mix.DatetimeSerializer) == '{"at":"2026-02-03T04:05:06"}'
-            for item, serializer in [(object(), mix.DatetimeSerializer), (stamp, None)]:
-                try:
-                    mix.Mixpanel.json_dumps(item, cls=serializer)
-                except TypeError:
-                    pass
-                else:
-                    raise AssertionError('JSONEncoder.default must reject unsupported values')
-            client = mix.Mixpanel(token=PROJECT)
-            client._request = post
-            client.api_host = 'collector.invalid'
-            client._now = lambda: 123.5
-            client._make_insert_id = lambda: 'insert-fixture'
-            post.calls.clear()
-            raw = '{ "fixture" : 1 }'
-            assert loop.run_until_complete(client.api_call('unknown', raw)) is None
-            assert not post.calls
-            assert loop.run_until_complete(client.api_call('events', raw)) is None
-            assert post.calls == [('https://collector.invalid/track', {'data':raw, 'verbose':1, 'ip':0}, 10.0)]
-            assert loop.run_until_complete(client.track('81', 'fixture', {'at':stamp,'time':9,'channel':'stable'})) is None
-            assert post.records('track')[-1] == {'event':'fixture','properties':{
-                'distinct_id':'81','token':PROJECT,'time':9,'$insert_id':'insert-fixture',
-                'mp_lib':'python','$lib_version':'4.10.0','at':'2026-02-03T04:05:06','channel':'stable'}}
-            loop.run_until_complete(client.people_set('81', {'note':'private message text'}))
-            assert not post.records('engage') and not client.is_people_set
-            async def race():
-                await asyncio.gather(client.people_set('81', {'score': 2}), client.people_set('81', {'score': 2}))
-            loop.run_until_complete(race())
-            assert post.records('engage') == [{'$token':PROJECT, '$time':123.5, '$distinct_id':'81', '$set':{'score':2}}]
-            loop.run_until_complete(client.people_set('81', {'score':3}, force_update=True))
-            assert len(post.records('engage')) == 2 and client.is_people_set
-            post.failure = ConnectionError('offline')
-            assert loop.run_until_complete(client.track('81','fixture', {})) is None
-            post.failure = None
-            post.calls.clear()
-            for key in ('password','session_string','caption','text','authorization','api_hash'):
-                loop.run_until_complete(client.api_call('events', json.dumps({'x':[ {key:'private'} ]})))
-            loop.run_until_complete(client.track('81', 'fixture', {'misc':['private message content']}))
-            loop.run_until_complete(client.people_set('81', {'misc':'a' * 300}, force_update=True))
-            loop.run_until_complete(client.api_call('events', '["private content"]'))
-            loop.run_until_complete(client.api_call('events', '{"x":{"session_string":"private"},"x":42}'))
-            loop.run_until_complete(client.track('81','fixture', {'token':'different-project'}))
-            assert not post.calls
-
-            mix.mp._request = post
-            mix.mp.is_people_set = False
-            loop.run_until_complete(mix.mixpanel_init_id(bot))
-            assert len(tasks.scheduled) == 1
-            loop.run_until_complete(tasks.drain())
-            assert bot.me is bot.get_me.return_value
-            bot.get_me.assert_awaited_once()
-            assert post.records('engage')[0]['$set'] == {
-                '$first_name':'Fixture', 'username':'local', 'is_premium':None if dialect=='pyro' else True}
-            msg = SimpleNamespace(**({'sender_chat':SimpleNamespace(id=-7), 'from_user':SimpleNamespace(id=9), 'outgoing':True}
-                                  if dialect=='pyro' else {'sender_id':-7, 'out':True}))
-            msg.text = 'private message content'
-            msg.parameter = ['secret argument']
-            loop.run_until_complete(mix.mixpanel_report(bot, msg, 'book', 'list'))
-            loop.run_until_complete(tasks.drain())
-            event = post.records('track')[-1]
-            assert event['event'] == 'Function book'
-            assert event['properties']['distinct_id'] == '73'
-            assert event['properties']['command'] == 'book' and event['properties']['sub_command'] == 'list'
-            assert event['properties']['bot_id'] == 73
-            assert 'private message' not in str(post.calls) and 'secret argument' not in str(post.calls)
-
-            sdk = pyro if dialect=='pyro' else tele
-            assert mix.GetSponsoredMessages is pyro.functions.messages.GetSponsoredMessages
-            assert mix.InputPeerChannel is sdk.types.InputPeerChannel
-            assert mix.SponsoredMessagesEmpty is sdk.types.messages.SponsoredMessagesEmpty
-            peer = mix.InputPeerChannel(channel_id=3, access_hash=0)
-            # None of the view/click/drop-in entry points consult the bot or scheduler.
-            assert loop.run_until_complete(mix.read_sponsored(bot, peer, b'id')) is False
-            assert loop.run_until_complete(mix.click_sponsored(bot, peer, b'id')) is False
-            assert loop.run_until_complete(mix.log_sponsored_clicked_one('fixture')) is None
-            assert loop.run_until_complete(mix.log_sponsored_clicked()) is None
-            assert mix.add_log_sponsored_clicked_task() is None
-            bot.assert_not_awaited()
-            bot.invoke.assert_not_awaited()
-            invoke = bot.invoke if dialect=='pyro' else bot
-            invoke.return_value = mix.SponsoredMessagesEmpty()
-            assert loop.run_until_complete(mix.get_sponsored(bot, peer)) is invoke.return_value
-            query, = invoke.await_args.args
-            expected = (pyro.functions.messages.GetSponsoredMessages if dialect=='pyro'
-                        else tele.functions.messages.GetSponsoredMessagesRequest)
-            assert type(query) is expected and query.peer is peer
-
-        # Exercise the hook runner with another plugin scope and the other
-        # dialect's message. Building a scope must not multiply the callbacks.
-        again = build_view(view['pagermaid.config'].DATA_PATH.parent, bridge, order[0], shared)
-        assert again['pagermaid.modules.mixpanel'] is first
-        post.calls.clear()
-        hook = again['pagermaid.hook'].HookRunner.command_post
-        message = SimpleNamespace(sender_id=-7, out=False, text='private content')
-        loop.run_until_complete(hook(message, 'status', None))
-        loop.run_until_complete(tasks.drain())
-        event, = post.records('track')
-        assert event['properties']['distinct_id'] == '-7'
-        assert 'sub_command' not in event['properties']
-        first.Config.ALLOW_ANALYTIC = False
-        loop.run_until_complete(hook(message, 'status', None))
-        loop.run_until_complete(tasks.drain())
-        assert len(post.calls) == 1
+            mix, sentry = imported(view)
+            again = build_view(view['pagermaid.config'].DATA_PATH.parent, bridge, dialect, shared)
+            assert again['pagermaid.modules.mixpanel'] is mix
+            assert again['pagermaid.modules.sentry'] is sentry
+            hooks = shared['hook_functions']
+            assert mix.mixpanel_init_id not in hooks['startup']
+            assert mix.mixpanel_report not in hooks['command_post']
+            assert sentry.sentry_init_id not in hooks['startup']
+            assert sentry.sentry_report not in hooks['process_error']
+            with patch.object(shared['scheduler'], 'add_job') as schedule:
+                loop.run_until_complete(run_hooks(view['pagermaid.hook'].HookRunner))
+                schedule.assert_not_called()
+            assert getattr(bridge, dialect).me is None
 "#
     ))
 }
 
 #[test]
-fn sentry_is_optional_and_sends_only_error_metadata() -> PyResult<()> {
+fn compatibility_exports_keep_call_shapes_and_dialect_specific_sdk_queries() -> PyResult<()> {
     exercise(pyo3::ffi::c_str!(
         r#"
-with patch.dict(sys.modules, {'sentry_sdk': None}), worker(OPT_IN) as (views, bridge, shared, tasks):
-    _, sentry = imported(views['pyro'])
-    loop.run_until_complete(sentry.sentry_init_id(bridge.pyro))
-    bridge.pyro.get_me.assert_not_awaited()
-    loop.run_until_complete(sentry.sentry_report(None, None, ValueError('private')))
-
-class RecordingClient:
-    def __init__(self, **options):
-        clients.append(self)
-        self.options = options
-        self.messages = []
-        self.closed = False
-    def close(self, timeout):
-        assert timeout == 2.0
-        self.closed = True
-    def capture_event(self, event):
-        assert 'private' not in repr(event)
-        enriched = dict(event, event_id='1'*32, server_name='private host',
-                        breadcrumbs={'values':[{'message':'private log'}]},
-                        request={'headers':{'Authorization':'private'}},
-                        extra={'session':'private'}, message='private payload')
-        enriched['exception']['values'][0].update(value='private exception',stacktrace={'frames':['private']})
-        public = self.options['before_send'](enriched, {})
-        if public is not None:
-            self.messages.append(public)
-
 import pyrogram.errors
+import pyrogram.raw as pyro
 import telethon.errors
-clients = []
-with patch.dict(sys.modules, {'sentry_sdk': SimpleNamespace(Client=RecordingClient)}), worker(OPT_IN) as (views, bridge, shared, tasks):
-    _, sentry = imported(views['pyro'])
-    assert not clients
-    _, modify = imported(views['modify'])
-    assert sentry.UsernameInvalid is pyrogram.errors.UsernameInvalid
-    assert modify.UsernameInvalidError is telethon.errors.UsernameInvalidError
-    assert modify.UnauthorizedError is telethon.errors.UnauthorizedError
-    assert modify.sentry_report is sentry.sentry_report
-    assert inspect.iscoroutinefunction(sentry.sentry_report)
-    assert list(inspect.signature(sentry.sentry_report).parameters) == ['message','command','exc_info','_']
-    times = [60.]
-    sentry.time = lambda: times[0]
-    sentry.sentry_sdk_report_time = 0.
+import telethon.tl as tele
+
+with worker() as (views, bridge, shared):
+    first, first_sentry = imported(views['pyro'])
     for dialect, view in views.items():
+        mix, sentry = imported(view)
         bot = getattr(bridge, dialect)
-        _, module = imported(view)
-        loop.run_until_complete(module.sentry_init_id(bot))
-        bot.get_me.assert_awaited_once()
-        client, = clients
-        options = client.options
-        assert options['dsn'] == DSN and not options['default_integrations']
-        assert not options['send_default_pii'] and not options['auto_session_tracking']
-        msg = SimpleNamespace(**({'sender_chat':None,'from_user':SimpleNamespace(id=12),'chat':SimpleNamespace(id=-33)}
-                              if dialect=='pyro' else {'sender_id':12,'chat_id':-33}))
-        msg.text = 'private text'
-        exc = ValueError('private password')
-        info = (type(exc), exc, None)
-        loop.run_until_complete(module.sentry_report(msg, 'ping', info, exc_format='private traceback'))
-        event = client.messages[-1]
-        assert event['exception'] == {'values':[{'type':'ValueError'}]}
-        assert event['user'] == {'id':'73'}
-        assert event['contexts'] == {'Target':{'ChatID':'-33','UserID':'12'}}
-        assert event['tags'] == {'com':'ping'} and event['event_id'] == '1'*32
-        assert 'private' not in repr(event)
-        count = len(client.messages)
-        loop.run_until_complete(module.sentry_report(msg, 'ping', exc))
-        assert len(client.messages) == count
-        times[0] += 31.
-        assert module.sentry_before_send({}, {'attachments':[b'private']}) is None
-        expired = (pyrogram.errors.SessionRevoked() if dialect=='pyro'
-                   else telethon.errors.SessionRevokedError(request=None))
-        with patch.object(module.SessionFileManager, 'safe_remove_session', side_effect=AssertionError('removed session')):
-            assert module.sentry_before_send({}, {'exc_info':(type(expired),expired,None)}) is None
-            loop.run_until_complete(module.sentry_report(msg, None, expired))
-        assert len(client.messages) == count
-        assert modify.sentry_sdk_report_time == sentry.sentry_sdk_report_time
-    loop.run_until_complete(sentry._close_sentry())
-    assert client.closed
+        assert mix.mp is first.mp and mix.Mixpanel is first.Mixpanel
+        assert sentry.sentry_report is first_sentry.sentry_report
+        assert mix.userbot is bot and mix.scheduler is shared['scheduler']
+        assert view['pagermaid.services'].client is shared['client']
+        assert mix.Client is view['pagermaid.enums'].Client
+        assert sentry.UsernameInvalid is pyrogram.errors.UsernameInvalid
+        if dialect == 'modify':
+            assert sentry.UsernameInvalidError is telethon.errors.UsernameInvalidError
+
+        assert str(inspect.signature(mix.Mixpanel)) == '(token: str)'
+        assert inspect.iscoroutinefunction(mix.Mixpanel.api_call)
+        assert list(inspect.signature(mix.Mixpanel.track).parameters) == ['self', 'distinct_id', 'event_name', 'properties']
+        assert inspect.iscoroutinefunction(sentry.sentry_report)
+        assert list(inspect.signature(sentry.sentry_report).parameters) == ['message', 'command', 'exc_info', '_']
+        assert isinstance(inspect.getattr_static(mix.Mixpanel, 'json_dumps'), staticmethod)
+        stamp = datetime(2026, 2, 3, 4, 5, 6, 123456, tzinfo=timezone.utc)
+        assert mix.Mixpanel.json_dumps({'at': stamp}, cls=mix.DatetimeSerializer) == '{"at":"2026-02-03T04:05:06"}'
+        for item, serializer in [(object(), mix.DatetimeSerializer), (stamp, None)]:
+            try:
+                mix.Mixpanel.json_dumps(item, cls=serializer)
+            except TypeError:
+                pass
+            else:
+                raise AssertionError('JSONEncoder.default must reject unsupported values')
+
+        sdk = pyro if dialect == 'pyro' else tele
+        assert mix.GetSponsoredMessages is pyro.functions.messages.GetSponsoredMessages
+        assert mix.InputPeerChannel is sdk.types.InputPeerChannel
+        assert mix.SponsoredMessagesEmpty is sdk.types.messages.SponsoredMessagesEmpty
+        peer = mix.InputPeerChannel(channel_id=3, access_hash=0)
+        assert loop.run_until_complete(mix.read_sponsored(bot, peer, b'id')) is False
+        assert loop.run_until_complete(mix.click_sponsored(bot, peer, b'id')) is False
+        assert loop.run_until_complete(mix.log_sponsored_clicked_one('fixture')) is None
+        assert loop.run_until_complete(mix.log_sponsored_clicked()) is None
+        assert mix.add_log_sponsored_clicked_task() is None
+        bot.assert_not_awaited()
+        bot.invoke.assert_not_awaited()
+        invoke = bot.invoke if dialect == 'pyro' else bot
+        invoke.return_value = mix.SponsoredMessagesEmpty()
+        assert loop.run_until_complete(mix.get_sponsored(bot, peer)) is invoke.return_value
+        query, = invoke.await_args.args
+        expected = (pyro.functions.messages.GetSponsoredMessages if dialect == 'pyro'
+                    else tele.functions.messages.GetSponsoredMessagesRequest)
+        assert type(query) is expected and query.peer is peer
 "#
     ))
 }

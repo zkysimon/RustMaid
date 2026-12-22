@@ -589,6 +589,106 @@ fn reviewed_plugins_make_native_sdk_requests() {
 
 #[test]
 #[ignore = "requires both pinned SDKs and the legacy service dependencies"]
+fn sdk_command_matches_use_literal_prefixes_and_preserve_plugin_captures() {
+    const COMMAND: &str = r"(pi)ng(?:\1)?";
+    const PLUGIN: &str = r#"from pagermaid.listener import listener
+from pagermaid.version import pgm_telethon
+
+async def capture(message):
+    match = message.pattern_match if pgm_telethon else message.matches[0]
+    message.captured = match.groups(), message.arguments
+
+listener(command=r"(pi)ng(?:\1)?", ignore_edited=True)(capture)
+listener(pattern=r"^,pyro:(\w+) (.+)$", ignore_edited=True)(capture)
+"#;
+    run(|py| {
+        for dialect in ["pyro", "modify"] {
+            let root = tempfile::tempdir()?;
+            fs::create_dir(root.path().join("plugins"))?;
+            fs::create_dir(root.path().join("data"))?;
+            fs::write(
+                root.path().join("data/plugin_dialects.json"),
+                serde_json::json!({"probe": dialect}).to_string(),
+            )?;
+            fs::write(root.path().join("plugins/probe.py"), PLUGIN)?;
+            let clients = clients(py)?;
+            let runtime = install(py, root.path(), &clients.bridge)?.into_bound(py);
+            runtime.getattr("shared")?.get_item("sqlite")?.set_item(
+                "pagermaid.command_prefixes",
+                [",", "-", "!", "!p", "!!", "Q."],
+            )?;
+            let event = |text: &str| {
+                if dialect == "pyro" {
+                    pyro_message(py, &clients, text)
+                } else {
+                    modify_event(py, &clients, text)
+                }
+            };
+            let command = row(&runtime, "probe", "message", Some(COMMAND))?;
+            // The packet snapshot can outlive a prefix edit. A direct SDK
+            // callback without this metadata consults the current settings.
+            for (prefix, routed) in [
+                (",", false),
+                ("-", false),
+                ("!!", false),
+                ("Q.", false),
+                ("👩‍💻!", true),
+                ("/", true),
+            ] {
+                let spelling = format!("PiNg{prefix}");
+                let message = event(&format!("{prefix}{spelling}  a\nb"))?;
+                if prefix == "/" {
+                    if dialect == "pyro" {
+                        message.setattr("outgoing", false)?;
+                    } else {
+                        message.getattr("message")?.setattr("out", false)?;
+                    }
+                }
+                if routed {
+                    message.setattr("_pagermaid_match", (prefix, &spelling))?;
+                }
+                dispatch(&runtime, &clients, &command, &message)?;
+                let (groups, args): (Vec<String>, String) =
+                    message.getattr("captured")?.extract()?;
+                assert_eq!(groups, [prefix, "Pi", " a\nb"]);
+                assert_eq!(args, " a\nb");
+            }
+            let message = event(",ping all first  second")?;
+            message.setattr("_pagermaid_match", (",", "ping all"))?;
+            dispatch(&runtime, &clients, &command, &message)?;
+            let (groups, args): (Vec<String>, String) = message.getattr("captured")?.extract()?;
+            assert_eq!(groups, [",", "first  second"]);
+            assert_eq!(args, "first  second");
+            // Neither the ordinary nor the sudo prefix consumes a dialect name.
+            for prefix in [",", "/"] {
+                for qualifier in ["pM:", "pYro:", "modİfy:"] {
+                    let message = event(&format!("{prefix}{qualifier}ping value"))?;
+                    for routed in [false, true] {
+                        if routed {
+                            message.setattr("_pagermaid_match", (prefix, "ping"))?;
+                        }
+                        assert!(dispatch(&runtime, &clients, &command, &message)?.eq("skipped")?);
+                    }
+                }
+            }
+            for text in ["!ping", "q.ping", "arbitraryping"] {
+                assert!(dispatch(&runtime, &clients, &command, &event(text)?)?.eq("skipped")?);
+            }
+            let raw = row(&runtime, "probe", "message", None)?;
+            let message = event(",pyro:ping value")?;
+            dispatch(&runtime, &clients, &raw, &message)?;
+            let (groups, args): (Vec<String>, String) = message.getattr("captured")?.extract()?;
+            assert_eq!(groups, ["ping", "value"]);
+            assert_eq!(args, "value");
+            clients.drive(runtime.call_method0("shutdown")?)?;
+            clients.event_loop.call_method0("close")?;
+        }
+        Ok(())
+    });
+}
+
+#[test]
+#[ignore = "requires both pinned SDKs and the legacy service dependencies"]
 fn subcommands_sudo_and_conversation_waits() {
     run(|py| {
         let root = tempfile::tempdir()?;
@@ -619,7 +719,7 @@ async def page(bot, message: Message, config):
             handler.get_item("permission")?.extract::<String>()?,
             "plugins_root.page"
         );
-        let message = pyro_message(py, &clients, "/pyro:alias page a  b")?;
+        let message = pyro_message(py, &clients, "/alias page a  b")?;
         message.setattr("outgoing", false)?;
         message.setattr("_pagermaid_match", ("/", "alias page"))?;
         let mock = py.import("unittest.mock")?.getattr("AsyncMock")?;
@@ -669,7 +769,7 @@ async def page(bot, message: Message, config):
         resolve.call_method1("assert_awaited_once_with", (202,))?;
         let (groups, args, params): ((String, String), String, Vec<String>) =
             message.getattr("capture")?.extract()?;
-        assert_eq!(groups, ("/pyro:".into(), "a  b".into()));
+        assert_eq!(groups, ("/".into(), "a  b".into()));
         assert_eq!(args, "page a  b");
         assert_eq!(params, ["page", "a", "", "b"]);
         assert_eq!(

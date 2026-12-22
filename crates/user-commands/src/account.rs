@@ -6,7 +6,7 @@ use pagermaid_model::Action;
 
 use crate::{
     invalid,
-    peer::{chat_matches, marked, Dialog},
+    peer::{chat_matches, Dialog},
     profile_error, Command,
 };
 
@@ -78,18 +78,13 @@ impl Command<'_> {
             matches!(result, e::User::User(u) if self.self_id().is_none_or(|owner| owner == u.id)),
             "Telegram omitted the updated profile"
         );
-        let (success, changed, cleared) = match field {
-            "username" => ("username_set", "username_whatset", "username_cancel"),
-            "name" => ("name_set", "name_whatset", "name_set"),
-            "bio" => ("bio_set", "bio_whatset", "bio_cancel"),
+        let success = match field {
+            "username" => "username_set",
+            "name" => "name_set",
+            "bio" => "bio_set",
             _ => unreachable!(),
         };
-        let log = if args.is_empty() {
-            self.lang.text(cleared, message).to_owned()
-        } else {
-            format!("{} {args}", self.lang.text(changed, message))
-        };
-        self.audit(&log).await;
+        tracing::info!(field, "Updated account profile");
         Ok(self.response(self.lang.text(success, message)))
     }
 
@@ -172,12 +167,7 @@ impl Command<'_> {
         Ok(self.removed_photos(removed))
     }
 
-    async fn account_target(
-        &self,
-        args: &str,
-        profile: bool,
-        private_default: bool,
-    ) -> Result<Dialog> {
+    async fn account_target(&self, args: &str, profile: bool) -> Result<Dialog> {
         let mut words = args.split_whitespace();
         let word = words.next();
         if words.next().is_some() {
@@ -189,20 +179,9 @@ impl Command<'_> {
         if let Some(id) = self.reply_id()? {
             let dialog = self.dialog(self.event.chat_id).await?;
             let reply = self.reply(&dialog, id).await?;
-            let sender = if profile && self.modify && reply.message.fwd_from.is_some() {
-                let Some(e::MessageFwdHeader::Header(header)) = &reply.message.fwd_from else {
-                    unreachable!()
-                };
-                header.from_id.as_ref().and_then(marked).ok_or_else(|| {
-                    profile_error(
-                        "profile_e_hidden",
-                        "The original sender hid their identity.",
-                    )
-                })?
-            } else {
-                self.author(&reply.message)
-                    .ok_or_else(|| profile_error("profile_e_no", "Unknown message sender."))?
-            };
+            let sender = self
+                .author(&reply.message)
+                .ok_or_else(|| profile_error("profile_e_no", "Unknown message sender."))?;
             self.reply_peer(&dialog, &reply, sender)
         } else if let Some(id) = self.mentioned_user()? {
             self.dialog(id).await
@@ -210,7 +189,7 @@ impl Command<'_> {
             self.target(word).await
         } else if profile {
             self.self_dialog().await
-        } else if private_default && self.event.chat_id > 0 {
+        } else if self.event.chat_id > 0 {
             self.dialog(self.event.chat_id).await
         } else {
             Err(profile_error(
@@ -221,9 +200,7 @@ impl Command<'_> {
     }
 
     pub(super) async fn block(&self, blocked: bool, args: &str) -> Result<Vec<Action>> {
-        let target = self
-            .account_target(args, false, blocked || !self.modify)
-            .await?;
+        let target = self.account_target(args, false).await?;
         if target.user().is_none()
             || target.input == e::InputPeer::PeerSelf
             || Some(target.id) == self.self_id()
@@ -257,14 +234,6 @@ impl Command<'_> {
                 )));
             }
             return Err(invalid("Telegram did not change the block setting."));
-        }
-        if self.modify && blocked && target.id == self.event.chat_id {
-            self.delete_ids(
-                &self.dialog(self.event.chat_id).await?,
-                &[self.command_id()?],
-            )
-            .await?;
-            return Ok(vec![]);
         }
         if self.lang.is_configured() {
             let key = if blocked {
@@ -463,7 +432,7 @@ impl Command<'_> {
     }
 
     pub(super) async fn profile(&self, args: &str) -> Result<Vec<Action>> {
-        let target = self.account_target(args, true, false).await?;
+        let target = self.account_target(args, true).await?;
         let (caption, photo) = match target.user() {
             Some(user) => self.user_profile(&target, user).await?,
             None => self.chat_profile(&target).await?,
@@ -476,9 +445,7 @@ impl Command<'_> {
                     .await
                     .is_ok()
             {
-                if !self.modify {
-                    self.delete_ids(&dest, &[self.command_id()?]).await?;
-                }
+                self.delete_ids(&dest, &[self.command_id()?]).await?;
                 return Ok(vec![]);
             }
         }

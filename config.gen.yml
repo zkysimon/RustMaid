@@ -15,7 +15,6 @@ web_login: "False"
 
 # Either debug logging is enabled or not
 debug: "False"
-error_report: "True"
 
 # Admin interface related
 web_interface:
@@ -31,9 +30,9 @@ application_region: "China"
 application_tts: "zh-CN"
 timezone: "Asia/Shanghai"
 
-# In-Chat logging settings, default settings logs directly into Kat, strongly advised to change
+# Enable log or PGM_LOG to send chat logs only to your own Telegram Saved Messages.
+# External destinations in log_chatid or PGM_LOG_ID are ignored.
 log: "False"
-# chat id of the log group, such as -1001234567890, also can use username, such as "telegram"
 log_chatid: "me"
 
 # Disabled Built-in Commands
@@ -68,19 +67,22 @@ git_source: "https://v2.xtaolabs.com/"
 # Override the runtime dialect of individual plugins by local filename (without .py).
 plugin_dialects: {}
 
+# Historical catalog profile. This setting does not select the application update source.
 git_ssh: "https://github.com/TeamPGM/PagerMaid-Pyro.git"
 
 # Update Notice
 update_check: "True"
 update_time: "86400"
-update_username: "PagerMaid_Modify_bot"
+# Retained for old configuration readers. Application updates use GitHub Releases.
+update_username: ""
 update_delete: "True"
 
 # ipv6
 ipv6: "False"
 
-# Analytics
-allow_analytic: "True"
+# These legacy settings are ignored. Built-in analytics and error reporting are disabled.
+allow_analytic: "False"
+error_report: "False"
 sentry_api: ""
 mixpanel_api: ""
 

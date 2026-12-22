@@ -1,11 +1,12 @@
 //! The owner's apt commands share the account's package lock and activation
 //! transaction. The worker supplies command arguments only, never a path to send,
 //! a destination, a catalog index, or code to run.
+pub(super) mod available;
 #[cfg(test)]
 mod tests;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use pagermaid_catalog::{Applied, Catalog, CatalogSource, Dialect, LocalPlugin, RemotePlugin};
+use pagermaid_catalog::{Applied, Catalog};
 use pagermaid_model::Event;
 use pagermaid_services::i18n::Catalog as Language;
 use serde_json::{json, Value};
@@ -14,12 +15,13 @@ use super::Runtime;
 use crate::{
     catalog_admin::Changes,
     contract::MANAGEMENT,
+    local_apt,
     packages::{self, Family},
 };
 
 const CHILDREN: &[&str] = &[
     "install", "remove", "status", "enable", "disable", "upload", "update", "search", "show",
-    "list", "export", "move",
+    "list", "export", "move", "setting",
 ];
 
 pub(super) fn registrations() -> Vec<Value> {
@@ -29,17 +31,22 @@ pub(super) fn registrations() -> Vec<Value> {
             "kind":"messages", "sudo":false, "builtin":true, "need_admin":true,
         })
     };
+    let child = |name: &str, handler: &str| {
+        let mut reg = row(name, handler);
+        reg["parent"] = "apt".into();
+        reg
+    };
     let mut rows: Vec<_> = CHILDREN
         .iter()
-        .map(|child| {
-            let mut reg = row(child, &format!("apt.{child}"));
-            reg["parent"] = "apt".into();
-            reg
-        })
+        .map(|name| child(name, &format!("apt.{name}")))
         .collect();
     // All owner management registrations run at priority zero. Put children
     // before the fallback so a valid subcommand produces a single response.
-    rows.extend([row("apt", "apt"), row("apt_source", "apt_source")]);
+    rows.extend([
+        child("source", "apt_source"),
+        child("reload", "reload"),
+        row("apt", "apt"),
+    ]);
     rows
 }
 
@@ -52,10 +59,28 @@ pub(super) fn handles(handler: &str) -> bool {
 
 pub(super) fn arguments<'a>(handler: &str, text: &'a str) -> Vec<&'a str> {
     if handler == "apt.move" && !text.trim().is_empty() {
-        vec![text.trim()]
-    } else {
-        text.split_whitespace().collect()
+        return vec![text.trim()];
     }
+    if !text.contains('"') {
+        return text.split_whitespace().collect();
+    }
+    // Double quotes cannot occur in a package filename, so names with spaces
+    // round-trip through export without interpreting escapes or shell syntax.
+    let mut args = Vec::new();
+    let mut rest = text.trim_start();
+    while !rest.is_empty() {
+        if let Some((name, tail)) = rest.strip_prefix('"').and_then(|s| s.split_once('"')) {
+            if tail.is_empty() || tail.starts_with(char::is_whitespace) {
+                args.push(name);
+                rest = tail.trim_start();
+                continue;
+            }
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        args.push(&rest[..end]);
+        rest = rest[end..].trim_start();
+    }
+    args
 }
 
 pub(super) fn sensitive(handler: &str, args: &[&str]) -> bool {
@@ -63,7 +88,8 @@ pub(super) fn sensitive(handler: &str, args: &[&str]) -> bool {
         "apt.install" => true,
         "apt.update" => args.len() <= 1,
         "apt.enable" | "apt.disable" | "apt.remove" | "apt.upload" | "apt.move" => args.len() == 1,
-        "apt_source" => matches!(args, ["add" | "del", _] | ["add", _, "pyro" | "modify"]),
+        "apt_source" => matches!(args.first(), Some(&"add" | &"del")),
+        "apt.setting" => true,
         _ => false,
     }
 }
@@ -80,7 +106,39 @@ pub(super) struct PacketState {
 
 enum Staged {
     Moved(String),
-    Removed(Applied),
+    Removed(Removal),
+}
+
+enum Removal {
+    Catalog(Applied),
+    Distribution(String, local_apt::LocalChange),
+}
+
+impl Removal {
+    fn accept(self) {
+        match self {
+            Self::Catalog(change) => {
+                change.accept();
+            }
+            Self::Distribution(_, change) => change.accept(),
+        }
+    }
+
+    fn into_changes(self) -> (String, Changes) {
+        match self {
+            Self::Catalog(change) => (change.plugin.name.clone(), Changes::from(change)),
+            Self::Distribution(name, change) => {
+                let mut changes = Changes::default();
+                changes.push_local(change);
+                (name, changes)
+            }
+        }
+    }
+}
+
+enum Reply {
+    Text(String),
+    Document(crate::package_exchange::Document),
 }
 
 impl PacketState {
@@ -113,7 +171,20 @@ impl Drop for PacketState {
     }
 }
 
-fn owner(event: &Event) -> Result<()> {
+fn failure_notice(handler: &str) -> &'static str {
+    match handler {
+        "apt.update" => "Could not update the selected plugins from their installed sources.",
+        "apt.install" | "apt.move" => "Could not install the selected plugin.",
+        "apt.upload" => "Could not share the selected plugin.",
+        "apt.enable" | "apt.disable" => "Could not change the plugin state.",
+        "apt.remove" => "Could not remove the selected plugin.",
+        "apt.setting" => "Could not access the requested plugin setting.",
+        "apt_source" => "Could not access the requested plugin source.",
+        _ => "Could not read the plugin list.",
+    }
+}
+
+pub(super) fn owner(event: &Event) -> Result<()> {
     let raw = event.raw.as_ref().unwrap_or(&Value::Null);
     ensure!(
         pagermaid_services::accepts_builtin_event(event)
@@ -164,6 +235,10 @@ impl Runtime {
         if let Some(result) = state.result.get() {
             return result.clone().map_err(|error| anyhow!(error));
         }
+        if state.started.load(std::sync::atomic::Ordering::Acquire) {
+            // The routed command owns this packet, even while its reply is in flight.
+            return Ok(());
+        }
         if state
             .file
             .lock()
@@ -172,35 +247,55 @@ impl Runtime {
         {
             return Ok(());
         }
-        let catalog = crate::catalog_admin::open(self.root()).await?;
-        let staged = match handler {
-            "apt.move" => Staged::Moved(
-                catalog
-                    .move_attachment(
-                        std::path::Path::new(selection),
-                        catalog.sources()[0].dialect,
-                    )
-                    .await?,
-            ),
-            "apt.remove" => {
-                let (lookup, legacy) = local_selector(selection);
-                let bare = legacy.split_once(':').map_or(legacy.as_str(), |(_, n)| n);
-                let dir = self.root().join("plugins");
-                if packages::discover(&dir)?.iter().any(|p| p.name == bare) {
-                    let p = packages::find(&dir, &lookup)?;
-                    ensure!(
-                        p.family == Family::Legacy && p.path.is_file(),
-                        "select a historical plugin file"
-                    );
+        let staged = async {
+            let catalog = crate::catalog_admin::open(self.root()).await?;
+            let staged = match handler {
+                "apt.move" => Staged::Moved(
+                    catalog
+                        .move_attachment(
+                            std::path::Path::new(selection),
+                            catalog.sources()[0].dialect,
+                        )
+                        .await?,
+                ),
+                "apt.remove" => {
+                    let (lookup, legacy) = local_selector(selection);
+                    let dir = self.root().join("plugins");
+                    match packages::find(&dir, &lookup) {
+                        Ok(package) => {
+                            ensure!(package.family == Family::Legacy, "select a plugin file");
+                            if local_apt::managed_names(self.root())?.contains(&package.name) {
+                                let change = remove_distribution(self.root(), &package, selection)?;
+                                return Ok(Some(Staged::Removed(change)));
+                            }
+                            ensure!(package.path.is_file(), "select a plugin file");
+                        }
+                        Err(error) if error.is::<packages::NotInstalled>() => {
+                            // Only an actually missing name can discard orphaned historical
+                            // metadata. An explicit selector for the wrong family cannot.
+                            let name = available::bare_name(selection);
+                            ensure!(
+                                !packages::discover(&dir)?.iter().any(|p| p.name == name),
+                                "a different installed package owns the selected name"
+                            );
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    let Some(change) = catalog.stage_removal(&legacy).await? else {
+                        return Ok(None);
+                    };
+                    Staged::Removed(Removal::Catalog(change))
                 }
-                let Some(change) = catalog.stage_removal(&legacy).await? else {
-                    return Ok(());
-                };
-                Staged::Removed(change)
-            }
-            _ => bail!("unknown plugin file helper"),
-        };
-        *state.file.lock().unwrap_or_else(|e| e.into_inner()) = Some(staged);
+                _ => bail!("unknown plugin file helper"),
+            };
+            Ok::<_, anyhow::Error>(Some(staged))
+        }
+        .await
+        .map_err(|error| {
+            self.record(format!("apt file helper {handler}: {error:#}"));
+            anyhow!(failure_notice(handler))
+        })?;
+        *state.file.lock().unwrap_or_else(|e| e.into_inner()) = staged;
         drop(lock);
         Ok(())
     }
@@ -225,8 +320,8 @@ impl Runtime {
         if let Some(state) = &state {
             state.check(handler, args)?;
         }
-        let execute = || async {
-            let lock = if sensitive {
+        let prepare = || async {
+            let _lock = if sensitive {
                 Some(self.reload_lock.lock().await)
             } else {
                 None
@@ -246,26 +341,17 @@ impl Runtime {
                 spelling,
             };
             if let ("apt.upload", [selector]) = (handler, args) {
-                let file = apt.catalog.installed_file(selector).await;
-                drop(lock);
-                match file {
-                    Ok((plugin, bytes)) => apt.upload(&plugin.name, &bytes).await?,
-                    Err(error) => {
-                        self.record(format!("apt upload: {selector}: {error:#}"));
-                        self.transport
-                            .invoke(event.response(apt.not_installed()))
-                            .await?;
-                    }
-                }
-                return Ok(());
+                let document =
+                    crate::package_exchange::export(self.root(), &apt.catalog, selector).await?;
+                return Ok((apt, Some(Reply::Document(document))));
             }
             let staged = state
                 .as_ref()
                 .and_then(|s| s.file.lock().unwrap_or_else(|e| e.into_inner()).take());
-            let reply = match staged {
+            let text = match staged {
                 Some(Staged::Removed(change)) => {
-                    let name = change.plugin.name.clone();
-                    self.activate_packages(Changes::from(change), true).await?;
+                    let (name, changes) = change.into_changes();
+                    self.activate_packages(changes, true).await?;
                     Some(format!(
                         "{} {name}",
                         apt.text("apt_remove_success", "Removed")
@@ -276,11 +362,41 @@ impl Runtime {
                 }
                 None => apt.command(handler, args, has_child).await?,
             };
-            drop(lock);
-            if let Some(text) = reply {
-                self.transport.invoke(event.response(text)).await?;
-            }
-            Ok::<(), anyhow::Error>(())
+            Ok::<_, anyhow::Error>((apt, text.map(Reply::Text)))
+        };
+        let deliver = || async {
+            // The mutation lock has been released before delivering either a
+            // bounded document snapshot or a reply to the pinned owner packet.
+            let text = match prepare().await {
+                Ok((_, None)) => return Ok(()),
+                Ok((_, Some(Reply::Text(text)))) => text,
+                Ok((apt, Some(Reply::Document(file)))) => {
+                    match apt.upload(&file.filename, &file.bytes).await {
+                        Ok(()) => return Ok(()),
+                        Err(error) => {
+                            self.record(format!("apt upload: {error:#}"));
+                            failure_notice(handler).to_owned()
+                        }
+                    }
+                }
+                Err(error) => {
+                    // Store diagnostic chains (potential paths or worker output)
+                    // only in the local journal.
+                    self.record(format!("{handler}: {error:#}"));
+                    match error.downcast_ref::<crate::package_exchange::PrivatePackageFile>() {
+                        Some(refusal) => refusal.to_string(),
+                        None => failure_notice(handler).to_owned(),
+                    }
+                }
+            };
+            self.transport
+                .invoke(event.response(text))
+                .await
+                .map(|_| ())
+                .map_err(|error| {
+                    self.record(format!("deliver {handler} result: {error:#}"));
+                    anyhow!("Could not deliver the plugin command result.")
+                })
         };
         if let Some(packet) = &state {
             let result = packet
@@ -294,12 +410,12 @@ impl Runtime {
                     {
                         return Err("the previous package command was interrupted".into());
                     }
-                    execute().await.map_err(|e| format!("{e:#}"))
+                    deliver().await.map_err(|e| e.to_string())
                 })
                 .await;
             result.clone().map_err(|msg| anyhow!(msg))
         } else {
-            execute().await
+            deliver().await
         }
     }
 }
@@ -349,6 +465,8 @@ impl Apt<'_> {
         has_child: bool,
     ) -> Result<Option<String>> {
         let result = match (handler, args) {
+            ("apt", [] | ["help"]) => format!("{}\n{} {}", self.title(), self.example(), self.text(
+                "apt_parameters", "{list|search|show|install|update|remove|enable|disable|status|export|upload|source|setting|reload}")),
             ("apt", _) => self.argument_error(),
             ("apt.status", []) if has_child => self.status().await?,
             ("apt.list", _) => self.list(args).await?,
@@ -377,13 +495,31 @@ impl Apt<'_> {
                 self.change_local(name, handler).await?
             }
             ("apt_source", _) => self.sources(args).await?,
+            ("apt.setting", [name, key, rest @ ..]) => self.setting(name, key, rest).await?,
             _ => self.argument_error(),
         };
         Ok(Some(result))
     }
 
+    async fn setting(&self, name: &str, key: &str, args: &[&str]) -> Result<String> {
+        let root = self.runtime.root().to_owned();
+        let name = name.to_owned();
+        let key = key.to_owned();
+        let unset = args == ["--unset"];
+        if !unset && args.contains(&"--unset") {
+            return Ok(self.argument_error());
+        }
+        let value = (!args.is_empty() && !unset).then(|| args.join(" "));
+        let result = tokio::task::spawn_blocking(move || {
+            crate::plugin_settings::execute(&root, &name, &key, value.as_deref(), unset)
+        })
+        .await??;
+        Ok(result.to_string())
+    }
+
     async fn status(&self) -> Result<String> {
-        let rows = self.runtime.local_plugins().await?;
+        let mut rows = self.runtime.local_plugins().await?;
+        rows.dedup_by(|a, b| a["name"] == b["name"]);
         let names = |state: &str, empty: &str| {
             let names: Vec<_> = rows
                 .iter()
@@ -409,7 +545,7 @@ impl Apt<'_> {
     }
 
     async fn list(&self, args: &[&str]) -> Result<String> {
-        let mut remote = self.catalog.list().await?;
+        let remote = available::list(self.runtime.root(), &self.catalog, None).await?;
         if remote.is_empty() {
             return Ok(self.not_found());
         }
@@ -419,40 +555,27 @@ impl Apt<'_> {
             Ok(Some(page)) if (1..=pages as i64).contains(&page) => page as usize,
             _ => 1,
         };
-        remote.sort_by(|a, b| {
-            a.qualified_name
-                .split_once(':')
-                .map(|(_, n)| n)
-                .cmp(&b.qualified_name.split_once(':').map(|(_, n)| n))
-        });
+
         let local = self.runtime.local_plugins().await?;
         let mut text = format!(
             "{} ({page}/{pages})\n",
             self.text("apt_plugin_list", "Plugin list")
         );
         for plugin in remote.iter().skip((page - 1) * 15).take(15) {
-            let name = plugin
-                .qualified_name
-                .split_once(':')
-                .expect("qualified catalog name")
-                .1;
-            let icon = if !plugin.installed {
-                "⚪"
-            } else if !plugin.status {
-                "🔘"
-            } else if local
-                .iter()
-                .any(|p| p["family"] == "legacy" && p["name"] == name && p["state"] == "failed")
-            {
-                "🔴"
-            } else {
-                "🟢"
+            let state = local.iter().find(|p| p["name"] == plugin.name());
+            let icon = match state.and_then(|p| p["state"].as_str()) {
+                Some("enabled") => "🟢",
+                Some("disabled") => "🔘",
+                Some("failed") => "🔴",
+                _ => "⚪",
             };
             text.push_str(&format!(
                 "\n{icon} {}\n  · {}\n",
-                plugin.catalog_name, plugin.des_short
+                plugin.name(),
+                plugin.description()
             ));
         }
+
         text.push_str(&format!(
             "\n🟢: {}, 🔘: {}, 🔴: {}, ⚪: {}.\n",
             self.text("apt_plugin_running", "running"),
@@ -473,13 +596,13 @@ impl Apt<'_> {
     }
 
     async fn search(&self, pattern: &str) -> Result<String> {
-        let rows = self.catalog.search(pattern).await?;
+        let rows = available::list(self.runtime.root(), &self.catalog, Some(pattern)).await?;
         if rows.is_empty() {
             return Ok(self.not_found());
         }
         let matches: Vec<_> = rows
             .iter()
-            .map(|r| format!("{} / {}\n  {}", r.catalog_name, version(r), r.des_short))
+            .map(|r| format!("{} / {}\n  {}", r.name(), r.version(), r.description()))
             .collect();
         Ok(format!(
             "{}:\n\n{}",
@@ -489,86 +612,136 @@ impl Apt<'_> {
     }
 
     async fn show(&self, name: &str) -> Result<String> {
-        let Some(p) = self.catalog.lookup(name).await? else {
+        let Some(p) = available::lookup(self.runtime.root(), &self.catalog, name).await? else {
             return Ok(self.not_found());
         };
-        let support = if p.supported {
-            self.text("apt_search_supporting", "supported")
-        } else {
-            self.text("apt_search_not_supporting", "unsupported")
-        };
-        Ok(format!(
-            "{}: {}\n{}: Ver {}\n{}: [{}] {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}",
+        let mut text = format!(
+            "{}: {}\n{}: Ver {}\n{}: {}",
             self.text("apt_plugin_name", "Plugin name"),
-            p.catalog_name,
+            p.name(),
             self.text("apt_plugin_ver", "Version"),
-            version(&p),
+            p.version(),
             self.text("apt_plugin_source", "Source"),
-            p.dialect.as_str(),
-            p.remote_source,
-            self.text("apt_plugin_section", "Section"),
-            p.section,
-            self.text("apt_plugin_maintainer", "Maintainer"),
-            p.maintainer,
-            self.text("apt_plugin_size", "Size"),
-            p.size,
-            self.text("apt_plugin_support", "Support"),
-            support,
+            p.source(&self.catalog),
+        );
+        if let available::Offer::Python(legacy) = &p {
+            let support = if legacy.supported {
+                self.text("apt_search_supporting", "supported")
+            } else {
+                self.text("apt_search_not_supporting", "unsupported")
+            };
+            text.push_str(&format!(
+                "\n{}: {}\n{}: {}\n{}: {}\n{}: {}",
+                self.text("apt_plugin_section", "Section"),
+                legacy.section,
+                self.text("apt_plugin_maintainer", "Maintainer"),
+                legacy.maintainer,
+                self.text("apt_plugin_size", "Size"),
+                legacy.size,
+                self.text("apt_plugin_support", "Support"),
+                support,
+            ));
+        }
+        text.push_str(&format!(
+            "\n{}: {}",
             self.text("apt_plugin_des_short", "Description"),
-            p.des_short
-        ))
-    }
-
-    fn qualified(&self, p: &LocalPlugin) -> String {
-        let dialect = p
-            .origin
-            .as_ref()
-            .map(|o| o.dialect)
-            .or(p.dialect)
-            .unwrap_or(self.catalog.sources()[0].dialect);
-        format!("{}:{}", dialect.as_str(), p.name)
+            p.description()
+        ));
+        Ok(text)
     }
 
     async fn export(&self) -> Result<String> {
-        let names: Vec<_> = self
-            .catalog
-            .discover()
-            .await?
-            .iter()
-            .filter(|p| p.version.is_some_and(|v| v != 0.0))
-            .map(|p| self.qualified(p))
-            .collect();
+        let names = available::installed_names(self.runtime.root(), &self.catalog).await?;
         Ok(if names.is_empty() {
             self.no_versions()
         } else {
+            let names: Vec<_> = names
+                .into_iter()
+                .map(|name| {
+                    if name.contains(char::is_whitespace) {
+                        format!(r#""{name}""#)
+                    } else {
+                        name
+                    }
+                })
+                .collect();
             format!("{} install {}", self.example(), names.join(" "))
         })
     }
 
     async fn install_document(&self) -> Result<String> {
         let host = crate::user_commands::Managed(self.runtime.transport.as_ref());
-        let Some((name, document)) =
-            pagermaid_user_commands::read_plugin_document(self.event, &host).await?
+        let Some((filename, bytes)) =
+            pagermaid_user_commands::read_package_document(self.event, &host).await?
         else {
             return Ok(self
-                .text("apt_no_py", "Select a .py plugin attachment.")
+                .text("apt_no_py", "Select a plugin attachment.")
                 .to_owned());
         };
-        let dialect = if self.prefix == "-" { "modify" } else { "pyro" };
-        let preferred = format!("{dialect}:{name}");
-        let selector = if self.catalog.lookup(&preferred).await?.is_some() {
-            preferred
+        self.install_snapshot(&filename, bytes).await
+    }
+
+    async fn install_snapshot(&self, filename: &str, bytes: Vec<u8>) -> Result<String> {
+        use crate::package_exchange::{self, ArchiveOffer};
+
+        let root = self.runtime.root();
+        let mut changes = Changes::default();
+        let name = if let Some(name) = filename.strip_suffix(".py") {
+            let directory = root.to_owned();
+            let file = filename.to_owned();
+            let (distribution, bytes) = tokio::task::spawn_blocking(move || {
+                let offer = package_exchange::match_local_document(&directory, &file, &bytes);
+                (offer, bytes)
+            })
+            .await?;
+            let tracked = pagermaid_catalog::local_versions(root)?.contains_key(name);
+            let managed = local_apt::managed_names(root)?.contains(name);
+            ensure!(!(tracked && managed), "conflicting installed sources");
+            // A recorded catalog installation can only be replaced by a document
+            // from that origin, even if a new local source now has the same name.
+            let distribution = if tracked { None } else { distribution? };
+            ensure!(
+                !managed || distribution.is_some(),
+                "installed source unavailable"
+            );
+            if let Some(offer) = distribution {
+                let offer = available::Offer::Distribution(offer);
+                let name = offer.name().to_owned();
+                offer
+                    .stage(root, &self.catalog, false, &mut changes)
+                    .await?;
+                name
+            } else {
+                let applied = package_exchange::install_catalog_document(
+                    root,
+                    &self.catalog,
+                    filename,
+                    &bytes,
+                )
+                .await?;
+                let name = applied.plugin.name.clone();
+                changes.push(applied);
+                name
+            }
         } else {
+            let offer = match package_exchange::match_archive_document(
+                root,
+                &self.catalog,
+                filename,
+                &bytes,
+            )
+            .await?
+            {
+                ArchiveOffer::Native(p) => available::Offer::Native(p),
+                ArchiveOffer::Python(p) => available::Offer::Distribution(p),
+            };
+            let name = offer.name().to_owned();
+            offer
+                .stage(root, &self.catalog, false, &mut changes)
+                .await?;
             name
         };
-        let applied = self
-            .catalog
-            .install_matching_document(&selector, &document)
-            .await?;
-        let name = applied.qualified_name.clone();
-        self.runtime
-            .activate_packages(Changes::from(applied), false)
-            .await?;
+        self.runtime.activate_packages(changes, false).await?;
         Ok(format!(
             "{}\n\n{} {name} {}",
             self.title(),
@@ -578,14 +751,8 @@ impl Apt<'_> {
     }
 
     async fn update_all(&self) -> Result<String> {
-        let names: Vec<_> = self
-            .catalog
-            .discover()
-            .await?
-            .into_iter()
-            .filter(|p| p.installed && p.version.is_some_and(|v| v != 0.0))
-            .map(|p| p.name)
-            .collect();
+        let names = available::update_candidates(self.runtime.root(), &self.catalog).await?;
+
         if names.is_empty() {
             return Ok(self.no_versions());
         }
@@ -598,41 +765,52 @@ impl Apt<'_> {
         let mut installed = Vec::new();
         let mut failed = Vec::new();
         let mut current = Vec::new();
-        for &name in names {
-            let next = async {
-                let remote = self
-                    .catalog
-                    .lookup(name)
-                    .await?
-                    .context("plugin unavailable")?;
-                if remote.installed && !remote.update_available {
-                    return Ok(None);
-                }
-                let applied = if update || remote.installed {
-                    self.catalog
-                        .update_reversible(&remote.qualified_name)
-                        .await?
-                } else {
-                    self.catalog
-                        .install_reversible(&remote.qualified_name)
-                        .await?
-                };
-                Ok::<_, anyhow::Error>(Some(applied))
-            }
-            .await;
-            match next {
-                Ok(Some(change)) if change.changed() => {
-                    changes.push(change);
-                    installed.push(name);
-                }
-                Ok(_) => current.push(name),
+        for &selector in names {
+            let name = available::bare_name(selector);
+            let name = if packages::valid_name(name).is_ok() {
+                name
+            } else {
+                "?"
+            };
+            match available::stage(
+                self.runtime.root(),
+                &self.catalog,
+                selector,
+                update,
+                &mut changes,
+            )
+            .await
+            {
+                Ok(true) => installed.push(name),
+                Ok(false) => current.push(name),
                 Err(error) => {
-                    self.runtime.record(format!("apt: {name}: {error:#}"));
+                    self.runtime.record(format!("apt: {selector}: {error:#}"));
+                    let name = if !update {
+                        name.to_owned()
+                    } else if error.is::<packages::NotInstalled>() {
+                        format!("{name} ({})", self.text("apt_not_exist", "not installed"))
+                    } else if let Some(reason) = error.downcast_ref::<available::StageFailure>() {
+                        format!("{name} ({reason})")
+                    } else {
+                        name.to_owned()
+                    };
                     failed.push(name);
                 }
             }
         }
+        // Historical batch installs keep independent successes. An update batch
+        // publishes one coherent generation or restores all its previous versions.
+        if update && !failed.is_empty() {
+            drop(changes);
+            return Ok(format!(
+                "{}\n{}: {}",
+                self.title(),
+                self.text("apt_update_failed", "Update failed"),
+                failed.join(", "),
+            ));
+        }
         self.runtime.activate_packages(changes, false).await?;
+
         let mut lines = vec![self.title().to_owned()];
         if !installed.is_empty() {
             let label = if update {
@@ -679,66 +857,72 @@ impl Apt<'_> {
                 return Ok(self.not_installed());
             }
         };
-        let historical = package.family == Family::Legacy && package.path.is_file();
-        if !historical && (selector.starts_with("pyro:") || selector.starts_with("modify:")) {
+        let name = &package.name;
+        let managed = package.family == Family::Legacy
+            && local_apt::managed_names(self.runtime.root())?.contains(name);
+        ensure!(
+            !managed || !pagermaid_catalog::local_versions(self.runtime.root())?.contains_key(name),
+            "conflicting installed sources"
+        );
+        let historical = package.family == Family::Legacy && package.path.is_file() && !managed;
+        if !historical && historical_selector(selector) {
             return Ok(self.not_installed());
         }
-        if !historical {
-            // Native components and Python directory packages retain the app's original replies.
-            if handler == "apt.remove" {
+        if handler == "apt.remove" {
+            let removal = if managed {
+                Some(remove_distribution(
+                    self.runtime.root(),
+                    &package,
+                    selector,
+                )?)
+            } else if historical {
+                Some(Removal::Catalog(
+                    self.catalog
+                        .remove_local_reversible(&legacy_selector)
+                        .await?,
+                ))
+            } else {
+                None
+            };
+            if let Some(removal) = removal {
+                self.runtime
+                    .activate_packages(removal.into_changes().1, true)
+                    .await?;
+            } else {
                 self.runtime.remove_locked(&lookup).await?;
-                return Ok(format!("Removed {selector}"));
             }
-            let enable = handler == "apt.enable";
-            self.runtime.toggle_locked(&lookup, enable).await?;
             return Ok(format!(
-                "{selector}: {}",
-                if enable { "enable" } else { "disable" }
+                "{} {name}",
+                self.text("apt_remove_success", "Removed")
             ));
         }
-        if handler == "apt.remove" {
-            let change = self
-                .catalog
-                .remove_local_reversible(&legacy_selector)
-                .await?;
-            self.runtime
-                .activate_packages(Changes::from(change), true)
-                .await?;
-            Ok(format!(
-                "{} {selector}",
-                self.text("apt_remove_success", "Removed")
-            ))
-        } else {
-            let enable = handler == "apt.enable";
+        let enable = handler == "apt.enable";
+        if historical {
             let change = self
                 .catalog
                 .set_enabled_reversible(&legacy_selector, enable)
                 .await?;
-            if !change.changed() {
-                return Ok(self.not_installed());
-            }
             self.runtime
                 .activate_packages(Changes::from(change), !enable)
                 .await?;
-            let label = if enable {
-                self.text("apt_enable", "enabled")
-            } else {
-                self.text("apt_disable", "disabled")
-            };
-            Ok(format!(
-                "{} {selector} {label}",
-                self.text("apt_plugin", "Plugin")
-            ))
+        } else {
+            self.runtime.toggle_locked(&lookup, enable).await?;
         }
+        let label = if enable {
+            self.text("apt_enable", "enabled")
+        } else {
+            self.text("apt_disable", "disabled")
+        };
+        Ok(format!(
+            "{} {name} {label}",
+            self.text("apt_plugin", "Plugin")
+        ))
     }
 
-    async fn upload(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        let label = if self.prefix == "-" {
-            "PagerMaid-Modify"
-        } else {
-            "PagerMaid-Pyro"
-        };
-        let caption = format!("{}\n\n{label} {name} plugin.", self.title());
+    async fn upload(&self, filename: &str, bytes: &[u8]) -> Result<()> {
+        let name = pagermaid_user_commands::package_document_stem(filename)
+            .context("invalid package document name")?;
+        let caption = format!("{}\n\n{name}", self.title());
         self.runtime
             .transport
             .invoke(
@@ -746,10 +930,10 @@ impl Apt<'_> {
                     .response(self.text("apt_uploading", "Uploading plugin…")),
             )
             .await?;
-        pagermaid_user_commands::send_plugin_document(
+        pagermaid_user_commands::send_package_document(
             self.event,
             &crate::user_commands::Managed(self.runtime.transport.as_ref()),
-            name,
+            filename,
             bytes,
             &caption,
         )
@@ -757,58 +941,34 @@ impl Apt<'_> {
     }
 
     async fn sources(&self, args: &[&str]) -> Result<String> {
-        if args.is_empty() {
-            let lines: Vec<_> = self
-                .catalog
-                .sources()
-                .iter()
-                .map(|s| format!("[{}] {}", s.dialect.as_str(), s.url()))
-                .collect();
+        let urls = available::source_urls(&self.catalog);
+        if args.is_empty() || args == ["list"] {
             return Ok(format!(
                 "{}\n\n{}",
                 self.text("apt_source_header", "Plugin sources"),
-                lines.join("\n")
+                urls.join("\n")
             ));
         }
-        let (add, url, dialect) = match args {
-            ["add", url] => (true, *url, self.catalog.source_dialect(url)),
-            ["add", url, "pyro"] => (true, *url, Dialect::Pyro),
-            ["add", url, "modify"] => (true, *url, Dialect::Modify),
-            ["del", url] => (false, *url, Dialect::Pyro),
+        let (add, url, requested) = match args {
+            ["add", url] => (true, *url, None),
+            ["add", url, kind @ ("pyro" | "modify" | "native")] => (true, *url, Some(*kind)),
+            ["del", url] => (false, *url, None),
             _ => return Ok(self.argument_error()),
         };
-        let Ok(source) = CatalogSource::new(dialect, url) else {
-            return Ok(self
-                .text("apt_source_add_invalid", "Invalid catalog URL.")
-                .to_owned());
+        let changed = if add {
+            available::add_source(self.runtime.root(), &self.catalog, url, requested).await
+        } else {
+            available::remove_source(self.runtime.root(), &self.catalog, url).await
         };
-        if add {
-            if self
-                .catalog
-                .sources()
-                .iter()
-                .any(|s| s.url() == source.url())
-            {
-                return Ok(self
-                    .text("apt_source_add_failed", "Source already exists.")
-                    .to_owned());
-            }
-            let root = self.runtime.root().to_owned();
-            let feed = source.clone();
-            let candidate =
-                tokio::task::spawn_blocking(move || Catalog::with_sources(root, vec![feed]))
-                    .await??;
-            if !candidate.list().await.is_ok_and(|rows| !rows.is_empty()) {
+        let changed = match changed {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.runtime.record(format!("apt source: {error:#}"));
                 return Ok(self
                     .text("apt_source_add_invalid", "Invalid or empty catalog.")
                     .to_owned());
             }
-        }
-        let services = self.runtime.builtins.services().clone();
-        let changed = tokio::task::spawn_blocking(move || {
-            services.change_plugin_source(source.url(), add.then_some(dialect.as_str()))
-        })
-        .await??;
+        };
         Ok(match (add, changed) {
             (true, true) => self.text("apt_source_add_success", "Added source."),
             (true, false) => self.text("apt_source_add_failed", "Source already exists."),
@@ -819,15 +979,30 @@ impl Apt<'_> {
     }
 }
 
+fn historical_selector(selector: &str) -> bool {
+    selector.starts_with("pyro:") || selector.starts_with("modify:")
+}
+
+fn remove_distribution(
+    root: &std::path::Path,
+    package: &packages::Package,
+    selector: &str,
+) -> Result<Removal> {
+    ensure!(
+        !historical_selector(selector)
+            && !pagermaid_catalog::local_versions(root)?.contains_key(&package.name),
+        "installed package belongs to a different or conflicting source"
+    );
+    let change =
+        local_apt::stage_remove(root, &package.name)?.context("package ownership changed")?;
+    Ok(Removal::Distribution(package.name.clone(), change))
+}
+
 fn local_selector(selector: &str) -> (String, String) {
     match selector.split_once(':') {
         Some(("pyro" | "modify", name)) => (format!("legacy:{name}"), selector.to_owned()),
         Some(("legacy", name)) => (selector.to_owned(), name.to_owned()),
+        Some(("native", name)) => (format!("pm:{name}"), selector.to_owned()),
         _ => (selector.to_owned(), selector.to_owned()),
     }
-}
-
-fn version(p: &RemotePlugin) -> String {
-    p.version
-        .map_or_else(|| "None".to_owned(), |v| format!("{v:?}"))
 }

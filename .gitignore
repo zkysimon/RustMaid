@@ -1,4 +1,7 @@
 /build/
+/instance/
+.rustmaid-updates/
+/snapshots/
 __pycache__/
 *.py[cod]
 .venv/

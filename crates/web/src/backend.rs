@@ -113,5 +113,33 @@ pub enum LoginState {
 pub trait Management: Send + Sync + 'static {
     async fn query(&self, query: Query) -> WebResult<Value>;
     async fn apply(&self, change: Change) -> WebResult<()>;
+
+    /// Rows for the historical worker model with numeric catalog versions.
+    async fn legacy_remote_plugins(&self) -> WebResult<Value> {
+        self.query(Query::RemotePlugins).await
+    }
+
+    async fn search_plugins(&self, _query: &str) -> WebResult<Value> {
+        Err(ManagementError::Unsupported)
+    }
+
+    async fn show_plugin(&self, _plugin: &str) -> WebResult<Value> {
+        Err(ManagementError::Unsupported)
+    }
+
+    async fn update_plugin(&self, _plugin: &str) -> WebResult<()> {
+        Err(ManagementError::Unsupported)
+    }
+
+    async fn plugin_setting(
+        &self,
+        _plugin: &str,
+        _key: &str,
+        _value: Option<&str>,
+        _unset: bool,
+    ) -> WebResult<Value> {
+        Err(ManagementError::Unsupported)
+    }
+
     async fn login(&self, step: LoginStep) -> WebResult<LoginState>;
 }

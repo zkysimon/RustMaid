@@ -1,7 +1,11 @@
+mod admin_http_catalog;
 mod apt;
+mod apt_cli;
 pub(crate) mod backup;
 mod framework;
 mod system;
+mod update;
+mod web_lifecycle;
 mod web_replies;
 
 use std::{
@@ -19,7 +23,7 @@ use tokio::sync::{watch, Mutex, Notify, RwLock};
 
 use crate::{
     builtins::{self, Builtins, Commands},
-    cli::{Command, PluginCommand},
+    cli::{AptCommand, Command},
     contract::{CallbackResult, Invoke, BUILTINS, MANAGEMENT},
     extensions::Extensions,
     health::Health,
@@ -33,6 +37,11 @@ use crate::{
 
 #[async_trait]
 pub trait Login: Send + Sync {
+    /// Local account state used to reject callbacks retained across a session change.
+    fn active_owner(&self) -> Result<i64> {
+        bail!("no active account for Web lifecycle control")
+    }
+
     async fn login(&self, operation: &str, params: Value) -> Result<Value>;
 }
 
@@ -55,9 +64,12 @@ struct Generation {
 
 pub struct Runtime {
     identity: Weak<Self>,
-    pub(super) web_console: std::sync::OnceLock<Weak<pagermaid_web::LegacyConsole>>,
+    pub(super) web_console: web_lifecycle::WebConsole,
     deliveries: framework::Deliveries,
     backup: Mutex<backup::State>,
+    update: Mutex<update::State>,
+    update_request: Arc<Notify>,
+    web_ready: watch::Sender<bool>,
     web_replies: Arc<web_replies::Replies>,
     instance: Arc<Instance>,
     journal: Option<Arc<Journal>>,
@@ -96,6 +108,9 @@ impl Runtime {
             web_console: Default::default(),
             deliveries: framework::Deliveries::default(),
             backup: Mutex::default(),
+            update: Mutex::default(),
+            update_request: Arc::new(Notify::new()),
+            web_ready: watch::channel(false).0,
             web_replies: Default::default(),
             instance,
             journal,
@@ -141,6 +156,9 @@ impl Runtime {
     }
 
     pub async fn stopping(&self) {
+        // Both the bound HTTP server and the disabled listener first wait here
+        // after Web startup succeeds. Include this milestone in release health.
+        self.web_ready.send_replace(true);
         let mut stop = self.stop_web.subscribe();
         let _ = stop.wait_for(|stopped| *stopped).await;
     }
@@ -282,10 +300,8 @@ impl Runtime {
         );
         registrations.extend(apt::registrations());
         registrations.extend(backup::registrations());
+        registrations.push(update::registration());
         registrations.extend(system::registrations(self.builtins.services().clone()).await?);
-        for name in ["plugins", "reload"] {
-            registrations.push(json!({"plugin":MANAGEMENT,"handler":name,"dialect":"pm","command":name,"kind":"messages","sudo":false,"builtin":true,"need_admin":true}));
-        }
         for registration in extensions.registrations() {
             let name = registration["plugin"]
                 .as_str()
@@ -457,46 +473,111 @@ impl Runtime {
     }
 
     async fn local_plugins(&self) -> Result<Vec<Value>> {
-        let registered = self.registered().await;
-        let issues = self.issues().await;
-        let packages = packages::discover(&self.root().join("plugins"))?;
-        Ok(packages.into_iter().map(|p| {
-            let dialect = if p.family == Family::Native { Some("pm") } else {
-                registered.iter().find(|v| v["plugin"] == p.name.as_str() && v["dialect"] != "pm")
-                    .and_then(|v| v["dialect"].as_str())
-            };
-            let family = if p.family == Family::Native { "native" } else { "legacy" };
-            let error = issues.iter().find(|i| i["family"] == family && (i["plugin"].is_null() || i["plugin"] == p.name.as_str()));
-            let state = if !p.enabled { "disabled" } else if error.is_some() { "failed" } else { "enabled" };
-            json!({"name":p.name,"status":p.enabled,"enabled":p.enabled,"state":state,"family":p.family,"dialect":dialect,
-                "error":error.filter(|_|p.enabled).map(|i|&i["error"])})
-        }).collect())
+        let (registered, issues) = self
+            .current
+            .read()
+            .await
+            .as_ref()
+            .map(|g| (g.registrations.clone(), g.issues.clone()))
+            .unwrap_or_default();
+        let directory = self.root().join("plugins");
+        tokio::task::spawn_blocking(move || {
+            let mut packages = packages::discover(&directory)?;
+            // Discovery sorts the bare-name winner first, as in packages::find.
+            packages.dedup_by(|a, b| a.name == b.name);
+            let mut rows = Vec::with_capacity(packages.len());
+            for p in packages {
+                let family = json!(p.family);
+                let dialect = match p.family {
+                    Family::Native => Some("pm"),
+                    Family::Legacy => registered
+                        .iter()
+                        .find(|r| r["plugin"] == p.name && r["dialect"] != "pm")
+                        .and_then(|r| r["dialect"].as_str()),
+                };
+                let issue = issues.iter().find(|i| {
+                    i["family"] == family && (i["plugin"].is_null() || i["plugin"] == p.name)
+                });
+                let state = if !p.enabled {
+                    "disabled"
+                } else if issue.is_some() {
+                    "failed"
+                } else {
+                    "enabled"
+                };
+                let mut row = json!({
+                    "name":p.name, "selector":p.name, "status":p.enabled, "enabled":p.enabled,
+                    "state":state, "family":family, "dialect":dialect,
+                    "error":issue.filter(|_| p.enabled).map(|i| &i["error"])
+                });
+                if p.family == Family::Native {
+                    let metadata = pagermaid_wasm::Metadata::load(&p.path)
+                        .ok()
+                        .filter(|m| m.id == p.name);
+                    row["version"] = json!(metadata.map(|m| m.version));
+                    row["installed"] = true.into();
+                }
+                rows.push(row);
+            }
+            Ok(rows)
+        })
+        .await?
     }
 
-    async fn plugin_index(&self) -> Result<Value> {
+    async fn plugin_index(&self) -> Result<Vec<Value>> {
         let mut rows = self.local_plugins().await?;
-        if rows.iter().any(|r| r["family"] == "legacy") {
-            let root = self.root().to_owned();
-            let versions =
-                tokio::task::spawn_blocking(move || pagermaid_catalog::local_versions(&root))
-                    .await??;
-            for row in rows.iter_mut().filter(|r| r["family"] == "legacy") {
-                let version = row["name"].as_str().and_then(|name| versions.get(name));
-                row["installed"] = version.is_some().into();
-                row["version"] = json!(version.copied().flatten());
-            }
+        if !rows.iter().any(|row| row["family"] == "legacy") {
+            return Ok(rows);
         }
-        Ok(Value::Array(rows))
+        let root = self.root().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let versions = pagermaid_catalog::local_versions(&root)?;
+            for row in rows.iter_mut().filter(|row| row["family"] == "legacy") {
+                let name = row["name"]
+                    .as_str()
+                    .context("missing installed package name")?;
+                let historical = versions.get(name);
+                let distribution = crate::local_apt::installed_version(&root, name)?;
+                ensure!(
+                    historical.is_none() || distribution.is_none(),
+                    "conflicting Python installation records"
+                );
+                row["installed"] = (historical.is_some() || distribution.is_some()).into();
+                row["version"] = match distribution {
+                    Some(version) => version.into(),
+                    None => json!(historical.copied().flatten()),
+                };
+            }
+            Ok(rows)
+        })
+        .await?
+    }
+
+    async fn reload_after_change(&self, repair: bool) -> Result<()> {
+        if self.current.read().await.is_none() {
+            Ok(())
+        } else if repair {
+            self.reload_available_locked().await
+        } else {
+            self.load_locked().await
+        }
     }
 
     async fn toggle(&self, name: &str, enabled: bool) -> Result<()> {
         let _guard = self.reload_lock.lock().await;
-        let package = packages::find(&self.root().join("plugins"), name)?;
+        let package = self.catalog_package(name)?;
+        if self.local_receipt_version(&package, name)?.is_some() {
+            return self.toggle_locked(name, enabled).await;
+        }
         if package.family == Family::Legacy && package.path.is_file() {
-            crate::catalog_admin::open(self.root())
+            let checked = name.strip_prefix("legacy:").unwrap_or(name);
+            let change = crate::catalog_admin::open(self.root())
                 .await?
-                .installed_file(&package.name)
+                .set_enabled_reversible(checked, enabled)
                 .await?;
+            return crate::catalog_admin::Changes::from(change)
+                .activate(|| self.reload_after_change(!enabled))
+                .await;
         }
         self.toggle_locked(name, enabled).await
     }
@@ -504,13 +585,7 @@ impl Runtime {
     async fn toggle_locked(&self, name: &str, enabled: bool) -> Result<()> {
         let directory = self.root().join("plugins");
         if let Some(change) = packages::StateChange::stage(&directory, name, enabled)? {
-            if self.current.read().await.is_some() {
-                if enabled {
-                    self.load_locked().await?;
-                } else {
-                    self.reload_available_locked().await?;
-                }
-            }
+            self.reload_after_change(!enabled).await?;
             change.commit();
         }
         Ok(())
@@ -518,34 +593,30 @@ impl Runtime {
 
     async fn remove(&self, name: &str) -> Result<()> {
         let _guard = self.reload_lock.lock().await;
-        let package = packages::find(&self.root().join("plugins"), name)?;
+        let package = self.catalog_package(name)?;
+        if self.local_receipt_version(&package, name)?.is_some() {
+            return self.remove_local_distribution(&package.name).await;
+        }
         if package.family == Family::Legacy && package.path.is_file() {
-            crate::catalog_admin::request_checked(
-                self.root(),
-                "catalog.remove_local",
-                json!({"name": package.name}),
-                || async {
-                    if self.current.read().await.is_some() {
-                        self.reload_available_locked().await?;
-                    }
-                    Ok(())
-                },
-            )
-            .await?;
-            return Ok(());
+            let checked = name.strip_prefix("legacy:").unwrap_or(name);
+            let change = crate::catalog_admin::open(self.root())
+                .await?
+                .remove_local_reversible(checked)
+                .await?;
+            return crate::catalog_admin::Changes::from(change)
+                .activate(|| self.reload_after_change(true))
+                .await;
         }
         self.remove_locked(name).await
     }
 
     async fn remove_locked(&self, name: &str) -> Result<()> {
         let removed = packages::Removal::stage(&self.root().join("plugins"), name)?;
-        if self.current.read().await.is_some() {
-            if let Err(e) = self.reload_available_locked().await {
-                removed
-                    .rollback()
-                    .with_context(|| format!("rollback after removal failed: {e:#}"))?;
-                return Err(e);
-            }
+        if let Err(e) = self.reload_after_change(true).await {
+            removed
+                .rollback()
+                .with_context(|| format!("rollback after removal failed: {e:#}"))?;
+            return Err(e);
         }
         removed.commit()
     }
@@ -561,6 +632,7 @@ impl Runtime {
                 .await?;
                 Ok(json!(lines.lines().collect::<Vec<_>>()))
             }
+            "update" => self.admin_update(params).await,
             "restart" => {
                 ensure!(
                     self.journal.is_some(),
@@ -580,7 +652,7 @@ impl Runtime {
                     .filter(|r| r["command"].is_string())
                     .collect(),
             )),
-            "plugins" => self.plugin_index().await,
+            "plugins" => self.plugin_index().await.map(Value::Array),
             "plugin.set" => {
                 let name = params["name"].as_str().context("missing plugin name")?;
                 let enabled = params["enabled"]
@@ -594,22 +666,12 @@ impl Runtime {
                 self.remove(name).await?;
                 Ok(json!({"name":name}))
             }
-            "catalog.list" | "catalog.search" => {
-                crate::catalog_admin::request(self.root(), operation, params).await
+            "catalog.list" | "catalog.search" | "catalog.show" => {
+                self.catalog_read(operation, &params).await
             }
             "catalog.install" | "catalog.update" | "catalog.remove" => {
-                let _guard = self.reload_lock.lock().await;
-                crate::catalog_admin::request_checked(self.root(), operation, params, || async {
-                    if self.current.read().await.is_some() {
-                        if operation == "catalog.remove" {
-                            self.reload_available_locked().await?;
-                        } else {
-                            self.load_locked().await?;
-                        }
-                    }
-                    Ok(())
-                })
-                .await
+                let name = params["name"].as_str().context("missing plugin name")?;
+                self.catalog_change(operation, name).await
             }
             "reload" => {
                 self.reload().await?;
@@ -619,52 +681,12 @@ impl Runtime {
         }
     }
 
-    async fn manage(&self, handler: &str, event: &Event, args: &str) -> Result<CallbackResult> {
-        ensure!(
-            event.outgoing,
-            "only the account owner can manage the instance"
-        );
-        let message = match handler {
-            "reload" => {
-                self.reload().await?;
-                format!("Reloaded {} handlers.", self.registered().await.len())
-            }
-            "plugins" => {
-                let mut words = args.split_whitespace();
-                match words.next().unwrap_or("list") {
-                    "list" | "status" => {
-                        let rows = self.local_plugins().await?;
-                        if rows.is_empty() { "No external plugins installed.".to_owned() } else {
-                            rows.iter().map(|row| format!("{}  {}  {}",
-                                row["name"].as_str().unwrap_or_default(),
-                                row["dialect"].as_str().unwrap_or("legacy"),
-                                row["state"].as_str().unwrap_or("unknown")))
-                                .collect::<Vec<_>>().join("\n")
-                        }
-                    }
-                    command @ ("enable" | "disable") => {
-                        let name = words.next().context("missing plugin name")?;
-                        ensure!(words.next().is_none(), "expected one plugin name");
-                        self.toggle(name, command == "enable").await?;
-                        format!("{name}: {command}")
-                    }
-                    "remove" => {
-                        let name = words.next().context("missing plugin name")?;
-                        self.remove(name).await?;
-                        format!("Removed {name}")
-                    }
-                    op @ ("search" | "install" | "update") => {
-                        let arg = words.collect::<Vec<_>>().join(" ");
-                        ensure!(!arg.is_empty(), "missing plugin name or search query");
-                        let params = if op == "search" { json!({"query":arg}) } else { json!({"name":arg}) };
-                        self.admin(&format!("catalog.{op}"),params).await?.to_string()
-                    }
-                    _ => "Usage: apt list | search QUERY | install NAME | update NAME | enable NAME | disable NAME | remove NAME".to_owned(),
-                }
-            }
-            _ => bail!("unknown management handler"),
-        };
-        Ok(CallbackResult::handled(vec![event.response(message)]))
+    async fn manage(&self, handler: &str, event: &Event) -> Result<CallbackResult> {
+        ensure!(handler == "reload", "unknown management handler");
+        apt::owner(event)?;
+        self.reload().await?;
+        let reply = format!("Reloaded {} handlers.", self.registered().await.len());
+        Ok(CallbackResult::handled(vec![event.response(reply)]))
     }
 }
 
@@ -688,6 +710,10 @@ impl Invoke for ActiveCallbacks<'_> {
         let handler = registration["handler"]
             .as_str()
             .context("missing handler")?;
+        if plugin == MANAGEMENT && handler == "update" {
+            self.runtime.run_update(self.packet_id, None).await?;
+            return Ok(CallbackResult::handled(vec![]));
+        }
         if plugin == MANAGEMENT && backup::handles(handler) {
             self.runtime
                 .run_backup(self.packet_id, handler, None)
@@ -720,9 +746,16 @@ impl Invoke for ActiveCallbacks<'_> {
                 .await?;
             return Ok(CallbackResult::handled(vec![]));
         }
+        // Saved Messages refers to the session executing the RPC. Keep every log
+        // operation bound to the account that issued the command across a session change.
+        let log_owner = (plugin == crate::contract::ACCOUNT_COMMANDS
+            && matches!(handler, "log" | "uslog"))
+        .then(|| system::owner(event))
+        .transpose()?;
         let management_transport = crate::user_commands::CommandTransport::new(
             self.runtime.transport.as_ref(),
             self.runtime.builtins.services(),
+            log_owner,
         );
         let transport: &dyn Transport = if plugin == crate::contract::ACCOUNT_COMMANDS {
             &management_transport
@@ -732,13 +765,7 @@ impl Invoke for ActiveCallbacks<'_> {
         let mut result = match plugin {
             MANAGEMENT => {
                 self.runtime
-                    .manage(
-                        registration["handler"]
-                            .as_str()
-                            .context("missing handler")?,
-                        event,
-                        arguments,
-                    )
+                    .manage(handler, event)
                     .await?
             }
             BUILTINS if registration["command"] == "status" && arguments.trim() == "health" => {
@@ -849,7 +876,7 @@ fn inherit_topic(action: &mut Action, event: &Event) {
 
 pub async fn execute(instance: Instance, worker: Option<&Path>, command: Command) -> Result<()> {
     match command {
-        Command::Run | Command::CommandSnapshot => {
+        Command::Run | Command::CommandSnapshot | Command::Update { .. } => {
             unreachable!("handled by the synchronous supervisor")
         }
         Command::Replay { events, responses } => {
@@ -871,111 +898,9 @@ pub async fn execute(instance: Instance, worker: Option<&Path>, command: Command
             let closed = runtime.close_plugins().await;
             result.and(closed)
         }
+        Command::Apt { operation } => apt_cli::execute(instance, worker, operation).await,
         Command::Plugins => {
-            let runtime = Runtime::open(instance, worker, Arc::new(Replay::new(None)?))?;
-            runtime.start_plugins().await?;
-            let issues = runtime.issues().await;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "plugins":runtime.local_plugins().await?, "registrations":runtime.registered().await,"load_errors":&issues
-                }))?
-            );
-            runtime.close_plugins().await?;
-            ensure!(
-                issues.is_empty(),
-                "one or more installed plugins failed to load"
-            );
-            Ok(())
-        }
-        Command::Plugin { operation } => {
-            let directory = instance.root.join("plugins");
-            match operation {
-                PluginCommand::Setting {
-                    plugin,
-                    key,
-                    value,
-                    unset,
-                } => {
-                    let root = instance.root.clone();
-                    let result = tokio::task::spawn_blocking(move || {
-                        crate::plugin_settings::execute(
-                            &root,
-                            &plugin,
-                            &key,
-                            value.as_deref(),
-                            unset,
-                        )
-                    })
-                    .await??;
-                    println!("{result}");
-                }
-                PluginCommand::Install { source } => {
-                    let name = tokio::task::spawn_blocking(move || -> Result<String> {
-                        if source.is_dir() && source.join("plugin.toml").is_file() {
-                            let (name, component) = crate::extensions::native_info(&source)?;
-                            packages::install_native(
-                                &directory,
-                                &source,
-                                &name,
-                                &component,
-                                |staged| {
-                                    let (id, _) = crate::extensions::native_info(staged)?;
-                                    ensure!(
-                                        id == name,
-                                        "plugin identity changed during installation"
-                                    );
-                                    Ok(())
-                                },
-                            )?;
-                            Ok(name)
-                        } else if source.is_dir() {
-                            packages::install_python_package(&directory, &source)
-                        } else {
-                            packages::install_python(&directory, &source)
-                        }
-                    })
-                    .await??;
-                    println!("Installed {name}");
-                }
-                PluginCommand::Enable { name } => {
-                    packages::set_enabled(&directory, &name, true)?;
-                }
-                PluginCommand::Disable { name } => {
-                    packages::set_enabled(&directory, &name, false)?;
-                }
-                PluginCommand::Remove { name } => {
-                    packages::Removal::stage(&directory, &name)?.commit()?;
-                }
-                PluginCommand::Search { query } => println!(
-                    "{}",
-                    crate::catalog_admin::request(
-                        &instance.root,
-                        "catalog.search",
-                        json!({"query":query})
-                    )
-                    .await?
-                ),
-                PluginCommand::Fetch { name } => println!(
-                    "{}",
-                    crate::catalog_admin::request(
-                        &instance.root,
-                        "catalog.install",
-                        json!({"name":name})
-                    )
-                    .await?
-                ),
-                PluginCommand::Update { name } => println!(
-                    "{}",
-                    crate::catalog_admin::request(
-                        &instance.root,
-                        "catalog.update",
-                        json!({"name":name})
-                    )
-                    .await?
-                ),
-            }
-            Ok(())
+            apt_cli::execute(instance, worker, AptCommand::Status { json: true }).await
         }
         Command::Backup { archive } => {
             pagermaid_backup::create(&instance.root, &archive).context("back up instance")?;
@@ -1012,7 +937,7 @@ mod tests {
         runtime.reload().await?;
         let old = runtime.generation().await?;
         let event: Event =
-            serde_json::from_value(json!({"id":1,"chat_id":42,"outgoing":true,"text":",pm:ping"}))?;
+            serde_json::from_value(json!({"id":1,"chat_id":42,"outgoing":true,"text":",ping"}))?;
         let pinned = runtime
             .deliveries
             .pin(Arc::new(event.clone()), old.clone())?;

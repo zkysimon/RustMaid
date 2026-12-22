@@ -103,16 +103,27 @@ if [[ $flavor == core ]]; then
         "$(artifact "$work/ping.jsonl" pagermaid_example_ping)" "$stage/examples/ping/plugin.wasm"
     cp -- INSTALL.md "$stage/"
     cp -- utils/{configure,install,install-common}.sh utils/docker.md "$stage/utils/"
-    # The release example must be discoverable in a fresh, offline instance.
+    # Exercise the same command before and after installing the release example.
+    check_ping() {
+        printf '%s\n' '{"id":7,"chat_id":23,"sender_id":1,"outgoing":true,"text":",ping"}' |
+            "$stage/bin/$program$suffix" --root "$work/check" replay - >"$work/actions"
+        jq -es --arg op "$1" --arg text "$2" '
+            map([.type, .action.op, .action.text, .action.chat_id, .action.message_id])
+            == [["action", $op, $text, 23, 7]]' "$work/actions" >/dev/null || {
+            echo "Expected ,ping to produce one $1 with text '$2'." >&2
+            cat "$work/actions" >&2
+            exit 1
+        }
+    }
     "$stage/bin/$program$suffix" --root "$work/check" init
-    "$stage/bin/$program$suffix" --root "$work/check" plugin install "$stage/examples/ping"
-    "$stage/bin/$program$suffix" --root "$work/check" plugins >"$work/registrations"
+    check_ping edit 'Pong!'
+    "$stage/bin/$program$suffix" --root "$work/check" apt install ping
+    cmp -- "$stage/examples/ping/plugin.toml" "$work/check/plugins/ping/plugin.toml"
+    cmp -- "$stage/examples/ping/plugin.wasm" "$work/check/plugins/ping/plugin.wasm"
+    "$stage/bin/$program$suffix" --root "$work/check" apt status --json >"$work/registrations"
     jq -e 'any(.registrations[]; .dialect == "pm" and .plugin == "ping" and .command == "ping")' \
         "$work/registrations" >/dev/null || { echo 'Packaged ping did not register.' >&2; exit 1; }
-    printf '%s\n' '{"id":7,"chat_id":23,"sender_id":1,"outgoing":true,"text":",pm:ping"}' |
-        "$stage/bin/$program$suffix" --root "$work/check" replay - >"$work/actions"
-    jq -es 'any(.[]; .type == "action" and .action.op == "reply" and .action.text == "pong")' \
-        "$work/actions" >/dev/null || { echo 'Packaged ping did not reply in replay.' >&2; exit 1; }
+    check_ping reply pong
     docs=$stage
 else
     python_path=${PYO3_PYTHON:-python3}
@@ -154,11 +165,17 @@ print(sys.implementation.cache_tag, sysconfig.get_platform())' >"$docs/PYTHON-AB
     "$check_python" -I -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
         --require-hashes --find-links "$wheels" -r "$docs/requirements.txt"
     "$check_python" -I -m pip check
+    "$check_python" -I -B -c 'import amis, fastapi, starlette'
     mkdir -p "$work/check/data" "$work/check/plugins"
-    # Test registration only: no network calls, subprocesses or callbacks run.
+    # Check the scoped compatibility modules and register both handlers at startup.
     cat >"$work/check/plugins/probe_pyro.py" <<'PYRO'
 from pagermaid import bot
 from pyrogram import filters
+from pagermaid.web.api.login import login
+import pagermaid.utils.bot_utils as bot_utils
+
+if hasattr(bot_utils, "attach_report"):
+    raise RuntimeError("Pyro bot_utils still exposes attach_report")
 
 @bot.on_message(filters.command("packprobe"))
 async def observe(client, message):
@@ -167,6 +184,10 @@ PYRO
     cat >"$work/check/plugins/probe_modify.py" <<'MODIFY'
 from pagermaid import bot
 from telethon import events
+import pagermaid.utils.bot_utils as bot_utils
+
+if hasattr(bot_utils, "attach_report"):
+    raise RuntimeError("Modify bot_utils still exposes attach_report")
 
 @bot.on(events.NewMessage(pattern="^packprobe$"))
 async def observe(event):
@@ -182,8 +203,18 @@ MODIFY
     }
 fi
 
+version_line=$("$stage/bin/$program$suffix" --version | tr -d '\r')
+[[ $version_line == "$program "* ]]
+package_version=${version_line#"$program "}
+revision=
+if command -v git >/dev/null && git rev-parse --is-inside-work-tree >/dev/null 2>&1 && git diff --quiet HEAD --; then
+    revision=$(git rev-parse --verify HEAD)
+fi
+jq -n --arg repo 'zkysimon/RustMaid' --arg commit "$revision" --arg target "$host" \
+    --arg version "$package_version" --arg flavor "$flavor" \
+    '{schema:1,repository:$repo,commit:$commit,target:$target,version:$version,flavor:$flavor}' >"$docs/RELEASE-INFO.json"
 {
-    "$stage/bin/$program$suffix" --version
+    printf '%s\n' "$version_line"
     printf 'Target %s\n' "$host"
     rustc --version
     if [[ -n $prebuilt ]]; then printf 'Native executable supplied from a verified build\n'; fi

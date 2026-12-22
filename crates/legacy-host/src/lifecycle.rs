@@ -53,18 +53,6 @@ impl Account {
         self.connected && self.authorized && self.initialized
     }
 
-    fn is_connected(&self) -> bool {
-        self.connected
-    }
-
-    #[getter]
-    fn disconnected(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(py
-            .import("asyncio")?
-            .call_method1("shield", (&self.disconnected,))?
-            .unbind())
-    }
-
     fn borrow(slf: &Bound<'_, Self>, client: Py<PyAny>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
         let owner_loop = {
@@ -81,29 +69,42 @@ impl Account {
                     "use async with to start a paused account on its owner loop",
                 ));
             }
-            let coro = client.call_method0(py, "start")?;
-            return Ok(aio
-                .call_method1("run_coroutine_threadsafe", (coro, owner_loop))?
-                .call_method0("result")?
-                .unbind());
         }
-        client.call_method0(py, "start")
+        // __aenter__ always returns a coroutine, including on a foreign live
+        // loop where a public hybrid start() instead returns a Future.
+        let enter = client.call_method0(py, "__aenter__")?;
+        Ok(aio
+            .call_method1("run_coroutine_threadsafe", (enter, owner_loop))?
+            .call_method0("result")?
+            .unbind())
     }
 }
 
 impl Account {
-    fn connectivity(&mut self, py: Python<'_>, connected: bool, initialized: bool) -> PyResult<()> {
-        if connected && !self.connected {
-            self.disconnected = self.owner_loop.call_method0(py, "create_future")?;
-        } else if !connected
-            && !self
-                .disconnected
-                .bind(py)
-                .call_method0("done")?
-                .is_truthy()?
-        {
-            self.disconnected
-                .call_method1(py, "set_result", (py.None(),))?;
+    fn connectivity(
+        &mut self,
+        py: Python<'_>,
+        connected: bool,
+        initialized: bool,
+        reset: bool,
+    ) -> PyResult<()> {
+        if reset || connected != self.connected {
+            // One owner-loop future is the lifetime of all borrowed endpoints,
+            // even if plugin code replaces the public SDK session attribute.
+            let previous = self.disconnected.bind(py);
+            if !previous.call_method0("done")?.is_truthy()? {
+                previous.call_method1("set_result", (py.None(),))?;
+            }
+            if connected {
+                self.disconnected = self.owner_loop.call_method0(py, "create_future")?;
+            }
+            crate::sdk::session::replace(
+                self.pyro.bind(py),
+                self.modify.bind(py),
+                self.wire.bind(py),
+                self.disconnected.bind(py),
+                connected,
+            )?;
         }
         self.connected = connected;
         self.initialized = connected && initialized;
@@ -113,7 +114,7 @@ impl Account {
     }
 
     pub fn close_view(&mut self, py: Python<'_>) -> PyResult<()> {
-        self.connectivity(py, false, false)
+        self.connectivity(py, false, false, false)
     }
 
     fn client(&self, py: Python<'_>, dialect: Dialect) -> Py<PyAny> {
@@ -141,56 +142,89 @@ impl Method {
 
     /// Pyrogram's sync wrappers and Telethon's public start/disconnect block
     /// callers outside asyncio, while handing an awaitable to a running loop.
-    #[pyo3(signature=(call, *args, **kwargs))]
     fn hybrid(
-        &self,
-        py: Python<'_>,
-        call: &Bound<'_, PyAny>,
-        args: &Bound<'_, PyTuple>,
-        kwargs: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<Py<PyAny>> {
-        let aio = py.import("asyncio")?;
-        self.signature.bind(py).call_method("bind", args, kwargs)?;
-        let coro = call.call(args, kwargs)?;
-        match aio.call_method0("get_running_loop") {
-            Ok(caller) if self.dialect == Dialect::Modify && self.op == Operation::Disconnect => {
-                Ok(aio
-                    .call_method1("shield", (caller.call_method1("create_task", (coro,))?,))?
-                    .unbind())
-            }
-            Ok(_) => Ok(coro.unbind()),
-            Err(_) => {
-                let owner = self.control.borrow(py).owner_loop.clone_ref(py);
-                Ok(aio
-                    .call_method1("run_coroutine_threadsafe", (coro, owner))?
-                    .call_method0("result")?
-                    .unbind())
-            }
-        }
-    }
-
-    fn begin(
         slf: &Bound<'_, Self>,
         args: &Bound<'_, PyTuple>,
         kwargs: &Bound<'_, PyDict>,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
         let method = slf.borrow();
+        let account = method.control.borrow(py);
+        let owner = account.owner_loop.bind(py);
+        let aio = py.import("asyncio")?;
+        let caller = aio.call_method0("get_running_loop").ok();
+        let local = caller
+            .as_ref()
+            .is_some_and(|event_loop| event_loop.is(owner));
+        let invoke = py
+            .import("_pagermaid_legacy_sdk")?
+            .getattr("account_call")?;
         let bound = method
             .signature
             .bind(py)
             .call_method("bind", args, Some(kwargs))?;
-        let unblocked = method.op == Operation::Stop
-            && !bound
-                .getattr("arguments")?
-                .call_method1("get", ("block", true))?
-                .is_truthy()?;
+        let coro = if method.dialect == Dialect::Modify && method.op == Operation::Start {
+            // Keep the SDK's actual defaults and value checks. Its public
+            // start consults the calling thread's event loop, so enter it on
+            // the owner when a synchronous executor or foreign loop calls us.
+            let start = py
+                .import("telethon")?
+                .getattr("TelegramClient")?
+                .getattr("start")?
+                .call_method1("__get__", (&account.modify,))?;
+            if local {
+                start.call(args, Some(kwargs))?
+            } else {
+                invoke.call1((start, args, kwargs))?
+            }
+        } else {
+            let options = bound.getattr("arguments")?;
+            let block = options.call_method1("get", ("block", true))?.is_truthy()?;
+            let clear_handlers = method.op == Operation::Stop
+                && options
+                    .call_method1("get", ("clear_handlers", true))?
+                    .is_truthy()?;
+            invoke.call1((
+                slf.getattr("begin")?,
+                (block, clear_handlers),
+                PyDict::new(py),
+            ))?
+        };
+        let eager = method.dialect == Dialect::Modify && method.op == Operation::Disconnect;
+        match caller {
+            Some(caller) if local && eager => Ok(aio
+                .call_method1("shield", (caller.call_method1("create_task", (coro,))?,))?
+                .unbind()),
+            Some(_) if local => Ok(coro.unbind()),
+            caller => {
+                // Do not hold a PyCell borrow while blocking a synchronous SDK
+                // thread: applying the owner's receipt mutates this account.
+                let owner = owner.clone();
+                drop(account);
+                let concurrent = aio.call_method1("run_coroutine_threadsafe", (coro, owner))?;
+                if caller.is_none() {
+                    return Ok(concurrent.call_method0("result")?.unbind());
+                }
+                let future = aio.call_method1("wrap_future", (concurrent,))?;
+                if eager {
+                    Ok(aio.call_method1("shield", (future,))?.unbind())
+                } else {
+                    Ok(future.unbind())
+                }
+            }
+        }
+    }
+
+    #[pyo3(signature=(block=true, clear_handlers=false))]
+    fn begin(slf: &Bound<'_, Self>, block: bool, clear_handlers: bool) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
+        let method = slf.borrow();
         let account = method.control.borrow(py);
         let aio = py.import("asyncio")?;
         let caller = aio.call_method0("get_running_loop")?;
         let operation = py
             .import("_pagermaid_legacy_sdk")?
-            .call_method1("account_operation", (slf,))?;
+            .call_method1("account_operation", (slf, clear_handlers))?;
         let task = if caller.is(account.owner_loop.bind(py)) {
             caller.call_method1("create_task", (operation,))?
         } else {
@@ -198,7 +232,7 @@ impl Method {
                 aio.call_method1("run_coroutine_threadsafe", (operation, &account.owner_loop))?;
             aio.call_method1("wrap_future", (concurrent,))?
         };
-        if unblocked {
+        if !block {
             task.call_method1("add_done_callback", (slf.getattr("report_error")?,))?;
             let done = caller.call_method0("create_future")?;
             done.call_method1("set_result", (&account.pyro,))?;
@@ -324,7 +358,7 @@ impl Method {
         });
         let reset = (!authorized && (account.authorized || self.op == Operation::Initialize))
             || (previous_id.is_some() && id.is_some() && previous_id != id);
-        account.connectivity(py, connected, initialized)?;
+        account.connectivity(py, connected, initialized, reset)?;
         account.authorized = authorized;
         account.self_id = if authorized { id.or(previous_id) } else { None };
         if reset || !connected {
@@ -340,6 +374,9 @@ impl Method {
                 py.import("telethon.sessions")?
                     .call_method0("MemorySession")?,
             )?;
+            tele.setattr("_authorized", py.None())?;
+            tele.setattr("_phone", py.None())?;
+            tele.getattr("_phone_code_hash")?.call_method0("clear")?;
             let cache_type = tele.getattr("_mb_entity_cache")?.get_type();
             tele.setattr("_mb_entity_cache", cache_type.call0()?)?;
             for (name, capacity) in [
@@ -371,7 +408,12 @@ impl Method {
         Ok(write)
     }
 
-    fn result(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    fn result(
+        &self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        clear_handlers: bool,
+    ) -> PyResult<Py<PyAny>> {
         if self.op == Operation::Logout
             && self.dialect == Dialect::Modify
             && value.is_instance_of::<PyBool>()
@@ -405,7 +447,25 @@ impl Method {
                 }
                 false.into_pyobject(py)?.to_owned().into_any().unbind()
             }
-            Operation::Start | Operation::Stop => account.client(py, self.dialect),
+            Operation::Stop => {
+                if clear_handlers {
+                    let dispatcher = account.pyro.bind(py).getattr("dispatcher")?;
+                    if let Some(clear) = dispatcher.getattr_opt("remove_all_handlers")? {
+                        clear.call0()?;
+                    } else {
+                        // A Modify-only generation can also use the primary.
+                        // With no Pyro facade installed, this is the actual
+                        // SDK group table and its native registration lock.
+                        let lock = dispatcher.getattr("_groups_lock")?;
+                        lock.call_method0("acquire")?;
+                        let cleared = dispatcher.setattr("groups", PyDict::new(py));
+                        lock.call_method0("release")?;
+                        cleared?;
+                    }
+                }
+                account.client(py, self.dialect)
+            }
+            Operation::Start => account.client(py, self.dialect),
             Operation::Connect if self.dialect == Dialect::Pyro => {
                 authorized.into_pyobject(py)?.to_owned().into_any().unbind()
             }
@@ -424,6 +484,42 @@ impl Method {
     }
 }
 
+/// Telethon.start keeps an already-authorized account and warns if supplied
+/// credentials identify a different one. Use only identity confirmed by the
+/// parent; never evaluate a login callback or transmit its arguments over IPC.
+#[pyfunction]
+fn _started<'py>(
+    client: &Bound<'py, PyAny>,
+    phone: &Bound<'py, PyAny>,
+    bot_token: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = client.py();
+    let mismatch = if bot_token.is_truthy()? {
+        let id = client.getattr("_mb_entity_cache")?.getattr("self_id")?;
+        if id.is_none() {
+            false
+        } else {
+            let prefix = bot_token.call_method1("partition", (":",))?.get_item(0)?;
+            !prefix.eq(id.str()?)?
+        }
+    } else if phone.is_truthy()? && !phone.is_callable() {
+        let me = client.getattr("me")?;
+        !me.is_none()
+            && !py
+                .import("telethon.utils")?
+                .call_method1("parse_phone", (phone,))?
+                .eq(me.getattr("phone")?)?
+    } else {
+        false
+    };
+    if mismatch {
+        py.import("warnings")?.call_method1("warn", (
+            "the session already had an authorized user; the supplied login did not change the account",
+        ))?;
+    }
+    Ok(client.clone())
+}
+
 pub fn install(
     py: Python<'_>,
     wire: Py<Wire>,
@@ -431,6 +527,8 @@ pub fn install(
     modify: &Bound<'_, PyAny>,
     owner_loop: &Bound<'_, PyAny>,
 ) -> PyResult<()> {
+    let disconnected = owner_loop.call_method0("create_future")?;
+    crate::sdk::session::replace(pyro, modify, wire.bind(py), &disconnected, true)?;
     let account = Bound::new(
         py,
         Account {
@@ -439,21 +537,30 @@ pub fn install(
             modify: modify.clone().unbind(),
             owner_loop: owner_loop.clone().unbind(),
             lock: py.import("asyncio")?.call_method0("Lock")?.unbind(),
-            disconnected: owner_loop.call_method0("create_future")?.unbind(),
+            disconnected: disconnected.unbind(),
             connected: true,
             initialized: true,
             authorized: true,
             self_id: None,
         },
     )?;
-    modify.setattr("is_connected", account.getattr("is_connected")?)?;
+    let sdk = py.import("_pagermaid_legacy_sdk")?;
+    sdk.add_function(wrap_pyfunction!(_started, &sdk)?)?;
+    // Enter borrows the singleton. Use the standard non-owning context's
+    // real exit methods, including its exception propagation and async shape.
+    let managed = sdk.getattr("Managed")?;
+    let borrowed = py.import("contextlib")?.getattr("nullcontext")?;
+    for exit in ["__exit__", "__aexit__"] {
+        managed.setattr(exit, borrowed.getattr(exit)?)?;
+    }
     let inspect = py.import("inspect")?;
-    let functools = py.import("functools")?;
-    let call = py
-        .import("_pagermaid_legacy_sdk")?
-        .getattr("account_call")?;
+    let bind = sdk.getattr("account_method")?;
     for (dialect, client) in [(Dialect::Pyro, pyro), (Dialect::Modify, modify)] {
         client.setattr("_pagermaid_account", &account)?;
+        let base = match dialect {
+            Dialect::Pyro => py.import("pyrogram")?.getattr("Client")?,
+            Dialect::Modify => py.import("telethon")?.getattr("TelegramClient")?,
+        };
         for (name, op) in [
             ("start", Operation::Start),
             ("connect", Operation::Connect),
@@ -473,15 +580,9 @@ pub fn install(
             {
                 continue;
             }
-            // MethodType supplies the client to initialize(), so validate and wrap
-            // the unbound SDK signature, including its receiver.
-            let bind_receiver = op == Operation::Initialize;
-            let native = if bind_receiver {
-                client.get_type().getattr(name)?
-            } else {
-                client.getattr(name)?
-            };
-            let signature = inspect.call_method1("signature", (&native,))?;
+            let native = base.getattr(name)?;
+            let signature =
+                inspect.call_method1("signature", (native.call_method1("__get__", (client,))?,))?;
             let method = Bound::new(
                 py,
                 Method {
@@ -491,23 +592,13 @@ pub fn install(
                     signature: signature.unbind(),
                 },
             )?;
-            let asynchronous = functools.call_method1("partial", (&call, &method))?;
-            let public = if inspect
-                .call_method1("iscoroutinefunction", (&native,))?
-                .is_truthy()?
-            {
-                asynchronous
-            } else {
-                functools.call_method1("partial", (method.getattr("hybrid")?, asynchronous))?
-            };
-            functools.call_method1("update_wrapper", (&public, native))?;
-            let public = if bind_receiver {
-                py.import("types")?
-                    .call_method1("MethodType", (public, client))?
-            } else {
-                public
-            };
-            client.setattr(name, public)?;
+            let slot = format!("_pagermaid_{name}");
+            client.setattr(slot.as_str(), method)?;
+            // The descriptor finds the control on its receiver. Unbound calls
+            // through type(bot) therefore use the very same managed transport.
+            client
+                .get_type()
+                .setattr(name, bind.call1((native, slot))?)?;
         }
     }
     Ok(())

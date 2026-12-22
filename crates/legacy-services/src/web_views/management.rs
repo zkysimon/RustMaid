@@ -14,6 +14,7 @@ struct RequestScope {
     token: Option<Py<PyAny>>,
     wire: Py<PyAny>,
     receipts: Vec<u64>,
+    request: Py<PyAny>,
     method: String,
     path: String,
     canonical_path: bool,
@@ -73,11 +74,52 @@ impl RequestScope {
     }
 }
 
+/// A single submission from a matched ASGI route to this worker's native
+/// transport. Python has no constructor and cannot supply its body or headers.
+#[pyclass]
+pub struct WebChange {
+    name: String,
+    data: Option<Py<PyAny>>,
+    scope: Py<RequestScope>,
+    routed: Py<PyAny>,
+}
+
+impl WebChange {
+    pub fn requires_route(name: &str) -> bool {
+        super::routes::sensitive(name)
+    }
+
+    pub fn take<'py>(
+        &mut self,
+        wire: &Bound<'py, PyAny>,
+    ) -> PyResult<(String, Bound<'py, PyAny>, Bound<'py, PyDict>)> {
+        let py = wire.py();
+        let denied = || PyPermissionError::new_err("Inactive Web management request");
+        let scope = self.scope.borrow(py);
+        let original = super::routes::current_request(self.routed.bind(py), &self.name)?;
+        if !scope.wire.bind(py).is(wire)
+            || !scope.request.bind(py).call0()?.is(&original)
+            || !scope
+                .context
+                .bind(py)
+                .call_method1("get", (py.None(),))?
+                .is(self.scope.bind(py))
+        {
+            return Err(denied());
+        }
+        let headers = scope.headers.as_ref().ok_or_else(denied)?.bind(py).clone();
+        super::routes::claim_change(self.routed.bind(py), &self.name)?;
+        let data = self.data.take().ok_or_else(denied)?.into_bound(py);
+        Ok((self.name.clone(), data, headers))
+    }
+}
+
 #[pyclass(frozen)]
 pub(super) struct Management {
     context: Py<PyAny>,
     bridge: Py<PyAny>,
     glue: Py<PyAny>,
+    routed: Py<PyAny>,
 }
 
 impl Management {
@@ -118,14 +160,88 @@ impl Management {
             if !headers.contains("token")? && !headers.contains("token_ck")? {
                 return Err(denied());
             }
-            bound
-                .wire
-                .call_method1(py, "web_view", (view, body()?, headers))?
+            let data = body()?;
+            if super::routes::sensitive(view) {
+                let request = super::routes::current_request(self.routed.bind(py), view)?;
+                if !bound.request.bind(py).call0()?.is(&request) {
+                    return Err(denied());
+                }
+                let change = Bound::new(
+                    py,
+                    WebChange {
+                        name: view.to_owned(),
+                        data: Some(data.unbind()),
+                        scope: scoped.clone().unbind(),
+                        routed: self.routed.clone_ref(py),
+                    },
+                )?;
+                bound.wire.call_method1(py, "web_change", (change,))?
+            } else {
+                bound
+                    .wire
+                    .call_method1(py, "web_view", (view, data, headers))?
+            }
         };
         self.glue
             .bind(py)
             .call_method1("then", (pending, scoped.getattr("received")?))
     }
+}
+
+// FastAPI owns the request. Match the operation arguments against its body
+// before sending any privileged change over the worker wire.
+fn change<'py>(
+    views: &Bound<'py, Management>,
+    name: &str,
+    data: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = views.py();
+    let management = views.get();
+    let request = super::routes::current_request(management.routed.bind(py), name)?;
+    let submit = py.import("functools")?.call_method1(
+        "partial",
+        (wrap_pyfunction!(submit_change, py)?, views, name, data),
+    )?;
+    let body = request.call_method0("body")?;
+    management
+        .glue
+        .bind(py)
+        .call_method1("then", (body, submit))
+}
+
+#[pyfunction]
+fn submit_change<'py>(
+    views: &Management,
+    name: &str,
+    data: &Bound<'py, PyDict>,
+    body: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let denied = || PyPermissionError::new_err("Arguments must match the console request");
+    let original = match name {
+        "set_remote_plugin_status" => {
+            // FastAPI's cached JSON object is mutable from a dependency. Read
+            // the submitted bytes when checking the plugin and desired state.
+            let submitted = body.py().import("json")?.call_method1("loads", (body,))?;
+            fields(submitted.downcast::<PyDict>()?, &["plugin", "status"])?
+        }
+        "bot_restart" | "bot_update" => {
+            let bytes: &[u8] = body.extract()?;
+            if !bytes.is_empty()
+                && !serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|value| {
+                    value.is_null() || value.as_object().is_some_and(|form| form.is_empty())
+                })
+            {
+                return Err(denied());
+            }
+            PyDict::new(data.py())
+        }
+        _ => return Err(denied()),
+    };
+    if !original.eq(data)? {
+        return Err(denied());
+    }
+    // Submit the fields read from HTTP, even for Python values that compare equal.
+    views.send(data.py(), name, "POST", name, &original)
 }
 
 struct LogCount(i64);
@@ -226,6 +342,10 @@ impl Management {
             token: None,
             wire: self.bridge.bind(py).getattr("wire")?.unbind(),
             receipts: vec![],
+            request: py
+                .import("weakref")?
+                .call_method1("ref", (request,))?
+                .unbind(),
             method: scope.get_item("method")?.extract()?,
             path,
             canonical_path,
@@ -297,6 +417,25 @@ impl Management {
         )
     }
 
+    fn bot_restart<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        change(slf, "bot_restart", &PyDict::new(slf.py()))
+    }
+
+    fn bot_update<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        change(slf, "bot_update", &PyDict::new(slf.py()))
+    }
+
+    fn set_remote_plugin_status<'py>(
+        slf: &Bound<'py, Self>,
+        data: &Bound<'py, PyDict>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        change(
+            slf,
+            "set_remote_plugin_status",
+            &fields(data, &["plugin", "status"])?,
+        )
+    }
+
     fn get_remote_plugins<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.send(
             py,
@@ -344,15 +483,21 @@ pub(super) fn install<'py>(
         py,
         Management {
             context: context.unbind(),
+            routed: super::routes::request_context(shared)?.unbind(),
             bridge: bridge.clone().unbind(),
             glue: glue.clone().unbind(),
         },
     )?;
     api.setattr("_management_request", views.getattr("bind")?)?;
+    let bot_info = crate::new_module(py, "pagermaid.web.api.bot_info")?;
+    crate::insert_module(modules, &bot_info)?;
     for (leaf, name, form) in [
         ("command_alias", "add_command_alias", true),
         ("ignore_groups", "set_ignore_group_status", true),
         ("ignore_groups", "clear_ignore_group", false),
+        ("bot_info", "bot_restart", false),
+        ("bot_info", "bot_update", false),
+        ("plugin", "set_remote_plugin_status", true),
         ("plugin", "set_local_plugin_status", true),
         ("plugin", "remove_local_plugin", true),
         ("plugin", "get_remote_plugins", false),

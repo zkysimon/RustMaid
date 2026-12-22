@@ -1,5 +1,8 @@
 //! The only server is a loopback fixture. All fetched plugin bodies are inert bytes.
 
+#[path = "catalog/native.rs"]
+mod native;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -21,7 +24,8 @@ use tokio::{
 struct Reply {
     status: u16,
     body: Vec<u8>,
-    declared: usize,
+    declared: Option<usize>,
+    location: Option<String>,
     gate: Option<Arc<Gate>>,
 }
 
@@ -77,7 +81,8 @@ impl Fixture {
                         .unwrap_or(Reply {
                             status: 404,
                             body: Vec::new(),
-                            declared: 0,
+                            declared: Some(0),
+                            location: None,
                             gate: None,
                         });
                     if let Some(gate) = reply.gate {
@@ -85,9 +90,17 @@ impl Fixture {
                         gate.resume.notified().await;
                     }
                     let mut socket = input.into_inner();
+                    let location = reply
+                        .location
+                        .map(|url| format!("Location: {url}\r\n"))
+                        .unwrap_or_default();
+                    let length = reply
+                        .declared
+                        .map(|n| format!("Content-Length: {n}\r\n"))
+                        .unwrap_or_default();
                     let header = format!(
-                        "HTTP/1.1 {} fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        reply.status, reply.declared
+                        "HTTP/1.1 {} fixture\r\n{length}{location}Connection: close\r\n\r\n",
+                        reply.status
                     );
                     socket.write_all(header.as_bytes()).await.unwrap();
                     socket.write_all(&reply.body).await.unwrap();
@@ -108,10 +121,20 @@ impl Fixture {
             Reply {
                 status,
                 body: body.to_vec(),
-                declared: body.len(),
+                declared: Some(body.len()),
+                location: None,
                 gate: None,
             },
         );
+    }
+
+    fn content_length(&self, path: &str, length: Option<usize>) {
+        self.routes.lock().unwrap().get_mut(path).unwrap().declared = length;
+    }
+
+    fn redirect(&self, path: &str, url: String) {
+        self.put(path, 302, b"");
+        self.routes.lock().unwrap().get_mut(path).unwrap().location = Some(url);
     }
 
     fn feed(&self, dialect: &str, rows: Vec<Value>) {
@@ -307,13 +330,7 @@ async fn flat_layout_uses_encoded_segment_only_after_404_and_failed_fetch_change
     assert_eq!(server.count(nested), 2);
     assert_eq!(tree(root), before);
     server.put(nested, 200, b"# incomplete");
-    server
-        .routes
-        .lock()
-        .unwrap()
-        .get_mut(nested)
-        .unwrap()
-        .declared += 40;
+    server.content_length(nested, Some(b"# incomplete".len() + 40));
     assert!(manager.install("modify:old flat#1").await.is_err());
     assert_eq!(tree(root), before);
 }

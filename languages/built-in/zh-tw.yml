@@ -287,11 +287,11 @@ id_hint: 以下：
 id_is_bot_yes: "是"
 id_da: 死號
 ## uslog
-uslog_des: 傳傳一條訊息到日誌。
+uslog_des: 將訊息存入自己的「已儲存訊息」。
 uslog_success: 紀錄了。
 uslog_log_disable: Error！日誌紀錄被禁用。
 ## log
-log_des: 安靜的傳傳一條訊息到日誌。
+log_des: 將訊息存入自己的「已儲存訊息」並移除指令。
 ## re
 re_des: 在目前聊天室復讀回覆的訊息。
 re_parameters: <次數>
@@ -328,7 +328,7 @@ hitokoto_type_meme: 迷因
 #plugin
 ## apt
 apt_des: 用於管理插件。
-apt_parameters: "{list|update|search|show|status|install|remove|enable|disable|upload|export} <插件名稱/文件>"
+apt_parameters: "{list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting} <插件名稱/文件>"
 apt_name: "RustMaid 插件管理器"
 apt_processing: 安裝插件中…
 apt_no_py: Error！無法獲取插件文件。
@@ -373,7 +373,7 @@ apt_plugin_size: 容量
 apt_plugin_support: 支援週期
 apt_plugin_des_short: 說明
 apt_source_des: "新增/刪除/檢視 自訂插件來源"
-apt_source_parameters: "add <來源位址> [pyro|modify] / del <來源位址>"
+apt_source_parameters: "add <來源位址> / del <來源位址>"
 apt_source_not_found: 目前沒有自訂插件來源
 apt_source_header: "當前自訂插件來源:"
 apt_source_add_success: 添加成功
@@ -526,13 +526,13 @@ sticker_search_no: 沒有找到任何 Sticker 包。
 sticker_search_result: '以下是查找到的 Sticker 包：'
 #system
 ## sh
-sh_des: 執行 Shell 指令
-sh_parameters: <指令>
+sh_des: 在「已儲存訊息」中查看版本或顯示指定文字。僅支援唯讀診斷。
+sh_parameters: version | echo <文字>
 sh_channel: Error！不能在頻道執行指令。
 sh_success: 執行Shell指令
 ## eval
-eval_des: 執行 Python 指令
-eval_parameters: <指令>
+eval_des: 在「已儲存訊息」中顯示字面值或計算有範圍限制的四則運算式。
+eval_parameters: <運算式>
 eval_channel: Error！不能在頻道執行指令。
 eval_success: 執行 Python 指令
 eval_need_dev: '**請注意：此命令可以直接操作您的賬戶** 此命令僅適用於開發者，如果您知道您在做什麼的話，請手動在 Redis 數據庫配置 dev 項為任意值或者在 data 文件夾下創建 dev 文件。'
@@ -541,7 +541,7 @@ eval_code: '💻 代碼：'
 eval_result: '✨ 運行結果：'
 eval_time: '耗時 {} 秒'
 ## send_log
-send_log_des: 將日誌文件發送到指定的用戶
+send_log_des: 在自己的「已儲存訊息」中接收篩選後的執行記錄。
 send_log_not_found: 日誌文件不存在
 send_log_caption: RustMaid 日誌文件
 ## restart

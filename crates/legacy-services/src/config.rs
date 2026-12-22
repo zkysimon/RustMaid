@@ -154,17 +154,10 @@ fn settings<'py>(
     )?;
     for (attr, key, var, fallback) in [
         ("DEBUG", "debug", "PGM_DEBUG", false),
-        ("ERROR_REPORT", "error_report", "PGM_ERROR_REPORT", true),
         ("QRCODE_LOGIN", "qrcode_login", "QRCODE_LOGIN", false),
         ("WEB_LOGIN", "web_login", "WEB_LOGIN", false),
         ("LOG", "log", "PGM_LOG", false),
         ("IPV6", "ipv6", "PGM_IPV6", false),
-        (
-            "ALLOW_ANALYTIC",
-            "allow_analytic",
-            "PGM_ALLOW_ANALYTIC",
-            true,
-        ),
         ("SILENT", "silent", "PGM_PGM_SILENT", true),
         ("USE_PB", "use_pb", "PGM_USE_PB", true),
     ] {
@@ -175,7 +168,6 @@ fn settings<'py>(
         ("REGION", "application_region", "PGM_REGION"),
         ("TIME_ZONE", "timezone", "PGM_TIME_ZONE"),
         ("TTS", "application_tts", "PGM_TTS"),
-        ("LOG_ID", "log_chatid", "PGM_LOG_ID"),
         ("TIME_FORM", "time_form", "PGM_TIME_FORM"),
         ("DATE_FORM", "date_form", "PGM_DATE_FORM"),
         ("START_FORM", "start_form", "PGM_START_FORM"),
@@ -184,20 +176,14 @@ fn settings<'py>(
         ("PROXY_HTTP_ADDRESS", "http_addr", "PGM_PROXY_HTTP_ADDRESS"),
         ("PROXY_HTTP_PORT", "http_port", "PGM_PROXY_HTTP_PORT"),
         ("GIT_SOURCE", "git_source", "PGM_GIT_SOURCE"),
-        ("SENTRY_API", "sentry_api", "SENTRY_API"),
-        ("MIXPANEL_API", "mixpanel_api", "MIXPANEL_API"),
     ] {
         values.set_item(attr, option(var, key)?)?;
     }
-    if !item(&values, "SENTRY_API")?.is_truthy()? {
-        values.set_item(
-            "SENTRY_API",
-            "https://79584904859c93d48dbc71d73e76a51a@o416616.ingest.sentry.io/4506478732443653",
-        )?;
-    }
-    if !item(&values, "MIXPANEL_API")?.is_truthy()? {
-        values.set_item("MIXPANEL_API", "c79162511383b0fa1e9c062a2a86c855")?;
-    }
+    values.set_item("LOG_ID", "me")?;
+    values.set_item("ALLOW_ANALYTIC", false)?;
+    values.set_item("ERROR_REPORT", false)?;
+    values.set_item("MIXPANEL_API", "")?;
+    values.set_item("SENTRY_API", "")?;
     values.set_item("PROXY", py.None())?;
     for (scheme, host_key, port_key) in [
         ("socks5", "PROXY_ADDRESS", "PROXY_PORT"),
@@ -360,6 +346,18 @@ pub(crate) fn build<'py>(py: Python<'py>, root: &Path) -> PyResult<Bound<'py, Py
         None => defaults.copy()?,
     };
     let attrs = settings(py, root, &raw, &defaults)?;
+    // Older plugins also read these settings through the mapping API.
+    for (key, attr) in [
+        ("log_chatid", "LOG_ID"),
+        ("allow_analytic", "ALLOW_ANALYTIC"),
+        ("error_report", "ERROR_REPORT"),
+        ("mixpanel_api", "MIXPANEL_API"),
+        ("sentry_api", "SENTRY_API"),
+    ] {
+        if raw.contains(key)? {
+            raw.set_item(key, item(&attrs, attr)?)?;
+        }
+    }
     attrs.set_item("__module__", "pagermaid.config")?;
     let config = class(
         py,

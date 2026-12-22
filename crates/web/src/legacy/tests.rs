@@ -4,7 +4,7 @@ use crate::{
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use tokio::sync::watch;
 
@@ -12,7 +12,7 @@ const PRIVATE: &str = "first-offline-native-console-test-key-32";
 const ROTATED: &str = "second-offline-native-console-test-key-32";
 
 #[derive(Default)]
-struct Account(AtomicUsize);
+struct Account(AtomicUsize, Mutex<Vec<Value>>);
 
 #[async_trait::async_trait]
 impl Management for Account {
@@ -21,8 +21,20 @@ impl Management for Account {
         Err(ManagementError::Unavailable)
     }
 
-    async fn apply(&self, _: Change) -> WebResult<()> {
+    async fn apply(&self, change: Change) -> WebResult<()> {
         self.0.fetch_add(1, Ordering::Relaxed);
+        let operation = match change {
+            Change::Restart => json!(["restart"]),
+            Change::Update => json!(["update"]),
+            Change::SetRemotePlugin { plugin, installed } => {
+                if plugin == "missing" {
+                    return Err(ManagementError::Rejected("Plugin not found"));
+                }
+                json!(["remote", plugin, installed])
+            }
+            _ => return Err(ManagementError::Unsupported),
+        };
+        self.1.lock().unwrap().push(operation);
         Ok(())
     }
 
@@ -143,6 +155,12 @@ async fn only_the_active_native_console_session_can_forward_login() {
     assert_eq!(calls(), steps.len());
 
     let management_steps = [
+        ("bot_restart", json!({})),
+        ("bot_update", json!({})),
+        (
+            "set_remote_plugin_status",
+            json!({"plugin":"fixture","status":true}),
+        ),
         ("add_command_alias", json!({"items":[]})),
         ("set_ignore_group_status", json!({"id":-42,"status":true})),
         ("clear_ignore_group", json!({})),
@@ -190,4 +208,96 @@ async fn only_the_active_native_console_session_can_forward_login() {
         StatusCode::OK
     );
     assert_eq!(calls(), steps.len() + 1);
+}
+
+#[tokio::test]
+async fn guarded_changes_apply_only_the_requested_operation_on_the_current_console() {
+    let (keys, rx) = watch::channel(PRIVATE.to_owned());
+    let backend = Arc::new(Account::default());
+    let router = crate::build(
+        "127.0.0.1:1234".parse().unwrap(),
+        backend.clone(),
+        WebConfig::from_watch(rx, 1514),
+    )
+    .unwrap();
+    let forward = LegacyConsole::new(router);
+    let headers = json!({"host":"localhost", "token":PRIVATE, "origin":"http://localhost"});
+    let remote = json!({"plugin":"modify:fixture","status":1});
+    for (view, data) in [
+        ("bot_update", json!({})),
+        ("bot_restart", json!({})),
+        ("set_remote_plugin_status", remote.clone()),
+    ] {
+        for denied in [
+            json!({"host":"localhost"}),
+            json!({"host":"localhost","token":ROTATED}),
+            json!({"host":"localhost","token_ck":PRIVATE,"origin":"https://other.invalid"}),
+            json!({"host":"localhost","token_ck":PRIVATE,"sec_fetch_site":"cross-site"}),
+        ] {
+            assert!(forward
+                .forward(packet(view, data.clone(), denied))
+                .await
+                .is_err());
+        }
+        let mut changed = packet(view, data.clone(), headers.clone());
+        changed["path"] = "/pagermaid/api/bot_restart".into();
+        assert!(forward.forward(changed).await.is_err());
+        let mut changed = data;
+        changed["url"] = "unused".into();
+        assert!(forward
+            .forward(packet(view, changed, headers.clone()))
+            .await
+            .is_err());
+    }
+    assert_eq!(backend.0.load(Ordering::Relaxed), 0);
+    for (view, data, expected) in [
+        (
+            "bot_update",
+            json!({}),
+            json!({"status":0,"msg":"更新成功，请重启 PagerMaid 以应用更新。"}),
+        ),
+        ("bot_restart", json!({}), json!({})),
+        (
+            "set_remote_plugin_status",
+            remote.clone(),
+            json!({"status":0,"msg":"成功安装 modify:fixture"}),
+        ),
+        (
+            "set_remote_plugin_status",
+            json!({"plugin":"modify:fixture","status":false}),
+            json!({"status":0,"msg":"成功卸载 modify:fixture"}),
+        ),
+    ] {
+        assert_eq!(
+            forward
+                .forward(packet(view, data, headers.clone()))
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    assert_eq!(
+        *backend.1.lock().unwrap(),
+        [
+            json!(["update"]),
+            json!(["restart"]),
+            json!(["remote", "modify:fixture", true]),
+            json!(["remote", "modify:fixture", false]),
+        ]
+    );
+    let rejected = forward
+        .forward(packet(
+            "set_remote_plugin_status",
+            json!({"plugin":"missing","status":true}),
+            headers.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rejected["status"], 1);
+    keys.send_replace(ROTATED.into());
+    assert!(forward
+        .forward(packet("bot_update", json!({}), headers))
+        .await
+        .is_err());
+    assert_eq!(backend.0.load(Ordering::Relaxed), 5);
 }

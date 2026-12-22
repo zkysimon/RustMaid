@@ -9,6 +9,7 @@
 mod clock;
 mod commands;
 mod config;
+pub mod diagnostics;
 mod files;
 pub mod i18n;
 mod legacy;
@@ -28,7 +29,9 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{Connection, TransactionBehavior};
 
-pub use commands::{builtin_registrations, localized_builtin_registrations};
+pub use commands::{
+    builtin_registrations, command_example_prefix, localized_builtin_registrations,
+};
 pub use pagermaid_router::Registration;
 pub use permissions::{
     eligible_message as accepts_builtin_event, permission_for, CommandRules, RuleQuery,

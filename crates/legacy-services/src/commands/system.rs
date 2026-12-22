@@ -1,4 +1,4 @@
-//! Legacy SDK message receipts. The parent owns restart authorization and log delivery.
+//! Legacy diagnostic functions, parent-owned system commands and SDK restart receipts.
 use super::{completed, view, Arguments::Fixed, Export, Message};
 use crate::{
     annotate, export,
@@ -9,11 +9,15 @@ use crate::{
     new_module,
 };
 use pagermaid_services::{
+    diagnostics::{self, Error as DiagnosticError, Evaluation, Value},
     restart::{Receipt, Target},
     Services,
 };
 use pyo3::{
-    exceptions::{PyBaseException, PyException, PyValueError},
+    exceptions::{
+        PyBaseException, PyException, PyPermissionError, PyTypeError, PyValueError,
+        PyZeroDivisionError,
+    },
     prelude::*,
     types::{PyBool, PyDict, PyInt, PyModule, PyString, PyTuple},
 };
@@ -22,9 +26,94 @@ use pyo3::{
 mod tests;
 
 pub(super) const EXPORTS: &[Export] = &[
+    // The parent must authenticate and read the original packet. Never forward SDK input.
+    Export::command("sh", "sh", Message, Message).args(Fixed("")),
+    Export::command("sh_eval", "eval", Message, Message).args(Fixed("")),
     Export::command("restart", "restart", Message, Message).args(Fixed("")),
     Export::command("send_log", "send_log", Message, Message).args(Fixed("")),
 ];
+
+/// Check the native Unicode length before requesting its UTF-8 representation.
+/// No conversions, descriptors or methods of a plugin-supplied object are called.
+pub(crate) struct DiagnosticInput(pub(crate) Result<String, DiagnosticError>);
+
+impl Default for DiagnosticInput {
+    fn default() -> Self {
+        Self(Ok(String::new()))
+    }
+}
+
+impl<'py> FromPyObject<'py> for DiagnosticInput {
+    fn extract_bound(value: &Bound<'py, PyAny>) -> PyResult<Self> {
+        let text = value
+            .downcast::<PyString>()
+            .map_err(|_| PyTypeError::new_err("diagnostic input must be a string"))?;
+        // SDK message text can be a str subclass. The built-in descriptor reads its
+        // Unicode length directly even when the subclass overrides __len__.
+        let length: usize = value
+            .py()
+            .get_type::<PyString>()
+            .call_method1("__len__", (text,))?
+            .extract()?;
+        if length > diagnostics::MAX_BYTES {
+            return Ok(Self(Err(DiagnosticError::Limit)));
+        }
+        let text = text
+            .to_str()
+            .map_err(|_| PyValueError::new_err("invalid Unicode diagnostic input"))?;
+        Ok(Self(if text.len() <= diagnostics::MAX_BYTES {
+            Ok(text.to_owned())
+        } else {
+            Err(DiagnosticError::Limit)
+        }))
+    }
+}
+
+#[pyfunction(signature=(cmd, message=None))]
+fn run_eval(cmd: DiagnosticInput, message: Option<&Bound<'_, PyAny>>) -> String {
+    let _ = message;
+    cmd.0
+        .and_then(|s| diagnostics::capture(&s))
+        .unwrap_or_else(DiagnosticError::report)
+}
+
+fn diagnostic_error(error: DiagnosticError) -> PyErr {
+    match error {
+        DiagnosticError::Expression | DiagnosticError::Command => {
+            PyPermissionError::new_err(error.to_string())
+        }
+        DiagnosticError::Limit => PyValueError::new_err(error.to_string()),
+        DiagnosticError::DivisionByZero => PyZeroDivisionError::new_err(error.to_string()),
+    }
+}
+
+#[pyfunction]
+fn aexec<'py>(
+    py: Python<'py>,
+    code: DiagnosticInput,
+    event: &Bound<'py, PyAny>,
+    client: &Bound<'py, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let _ = (event, client);
+    let result = code
+        .0
+        .and_then(|code| diagnostics::evaluate(&code))
+        .map_err(diagnostic_error)?;
+    match result {
+        Evaluation::Return(value) => Ok(match value {
+            Value::Integer(n) => n.into_pyobject(py)?.into_any().unbind(),
+            Value::Float(n) => n.into_pyobject(py)?.into_any().unbind(),
+            Value::Boolean(b) => b.into_pyobject(py)?.to_owned().into_any().unbind(),
+            Value::Text(text) => PyString::new(py, &text).into_any().unbind(),
+            Value::None => py.None(),
+        }),
+        Evaluation::Expression(_) => Ok(py.None()),
+        // sys.stdout is process-wide and can belong to another plugin or the protocol.
+        Evaluation::Print(_) => Err(PyPermissionError::new_err(
+            "direct print has no private output destination; use run_eval to capture it",
+        )),
+    }
+}
 
 #[pyclass]
 struct MessageReceipt {
@@ -411,6 +500,16 @@ pub(super) fn install(
         &item(modules, "pagermaid.utils")?,
         &["lang", "from_self"],
     )?;
+    common.add_function(wrap_pyfunction!(run_eval, &common)?)?;
+    common.add_function(wrap_pyfunction!(aexec, &common)?)?;
+    asynchronous(&common, "run_eval")?;
+    asynchronous(&common, "aexec")?;
+    let string = py.get_type::<PyString>();
+    annotate(
+        &common.getattr("run_eval")?,
+        Some(("cmd", string.as_any())),
+        Some(string.as_any()),
+    )?;
     common.add_function(wrap_pyfunction!(process_exit, &common)?)?;
     asynchronous(&common, "process_exit")?;
     annotate(
@@ -422,7 +521,11 @@ pub(super) fn install(
 
     let system = view(py, modules, "system")?;
     system.setattr("_async", glue)?;
-    export(&system, common.as_any(), &["lang", "process_exit"])?;
+    export(
+        &system,
+        common.as_any(),
+        &["lang", "process_exit", "run_eval"],
+    )?;
     if !system.hasattr("paste_pb")? {
         if let Some(paste) = optional(common.as_any(), "paste_pb")? {
             system.setattr("paste_pb", paste)?;

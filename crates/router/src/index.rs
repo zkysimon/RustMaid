@@ -40,28 +40,10 @@ fn fold(ch: char) -> [char; 3] {
     key
 }
 
-fn qualifier(body: &str) -> (Option<Dialect>, &str) {
-    for (token, dialect) in [
-        ("pyro:", Dialect::Pyro),
-        ("modify:", Dialect::Modify),
-        ("pm:", Dialect::Pm),
-    ] {
-        let mut chars = body.chars();
-        if token
-            .chars()
-            .all(|expected| chars.next().map(fold) == Some(fold(expected)))
-        {
-            return (Some(dialect), chars.as_str());
-        }
-    }
-    (None, body)
-}
-
 struct CommandText<'a> {
     original: &'a str,
     body: &'a str,
     prefix: &'a str,
-    dialect: Option<Dialect>,
     sudo: bool,
 }
 
@@ -85,12 +67,10 @@ impl<'a> CommandText<'a> {
                 .max_by_key(|prefix| prefix.len())?;
             (prefix.as_str(), &event.text[prefix.len()..], false)
         };
-        let (dialect, body) = qualifier(body);
         Some(Self {
             original: &event.text,
             body,
             prefix,
-            dialect,
             sudo,
         })
     }
@@ -111,57 +91,11 @@ pub(crate) fn permitted(row: &Registration, grants: &BTreeSet<String>) -> bool {
             || grants.contains(&format!("{root}.*")))
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Owner {
-    Builtin,
-    Plugin(Dialect),
-}
-
-impl Owner {
-    fn of(row: &Registration) -> Self {
-        if row.builtin {
-            Self::Builtin
-        } else {
-            Self::Plugin(row.dialect)
-        }
-    }
-
-    // Arbitrate *before* filtering by permission, direction and update kind.
-    // An inaccessible owner cannot donate its unqualified name to another SDK.
-    fn choose(
-        rows: &[usize],
-        registrations: &[Arc<Registration>],
-        text: &CommandText<'_>,
-    ) -> Option<Self> {
-        let has = |owner| rows.iter().any(|&id| Self::of(&registrations[id]) == owner);
-        let pyro = Self::Plugin(Dialect::Pyro);
-        let modify = Self::Plugin(Dialect::Modify);
-        let pm = Self::Plugin(Dialect::Pm);
-        match text.dialect {
-            Some(Dialect::Pm) if !has(pm) && has(Self::Builtin) => Some(Self::Builtin),
-            Some(dialect) => Some(Self::Plugin(dialect)),
-            None if has(Self::Builtin) => Some(Self::Builtin),
-            None => match (has(pyro), has(modify)) {
-                (true, true) => match text.prefix {
-                    "-" => Some(modify),
-                    "," | "，" => Some(pyro),
-                    _ => None,
-                },
-                (true, false) => Some(pyro),
-                (false, true) => Some(modify),
-                (false, false) => Some(pm),
-            },
-        }
-    }
-}
-
 #[derive(Default)]
 struct Node {
     edges: HashMap<[char; 3], usize>,
     rows: Vec<usize>,
 }
-
-const QUALIFIERS: &str = "(?:pyro:|mod[iİı]fy:|pm:)";
 
 struct PatternRoute {
     owner: Regex,
@@ -197,8 +131,8 @@ impl CommandIndex {
                 })
             };
             self.patterns.push(PatternRoute {
-                owner: compile(&format!("((?>(?-i:{prefixes})))(?>{QUALIFIERS}?)"))?,
-                sudo: compile(&format!("(/(?>{QUALIFIERS}?))"))?,
+                owner: compile(&format!("((?>(?-i:{prefixes})))"))?,
+                sudo: compile("(/)")?,
                 row,
             });
             return Ok(());
@@ -235,12 +169,11 @@ impl CommandIndex {
                 matches.entry(end).or_default().extend(rows);
             }
         }
-        let start = text.original.len() - body.len();
         for route in &self.patterns {
             let pattern = if text.sudo { &route.sudo } else { &route.owner };
             if let Ok(Some(found)) = pattern.find(text.original) {
                 matches
-                    .entry(found.end() - start)
+                    .entry(found.end() - text.prefix.len())
                     .or_default()
                     .push(route.row);
             }
@@ -353,11 +286,7 @@ impl Index {
         let event_kind = kind(&event.kind);
         let mut chosen = Vec::new();
         self.add_listeners(event_kind, enabled, &mut chosen);
-        let command = CommandText::parse(config, event);
-        let explicit_pm = command
-            .as_ref()
-            .is_some_and(|text| text.dialect == Some(Dialect::Pm));
-        if let Some(command) = command {
+        if let Some(command) = CommandText::parse(config, event) {
             self.add_commands(&command, event_kind, enabled, allow_sudo, &mut chosen);
         }
         // Pyro's first=True inserts at the head, including legacy subcommands.
@@ -377,13 +306,9 @@ impl Index {
             } else {
                 (call.slot, true, 0)
             };
-            // A qualified native request must be able to produce its response
-            // while the legacy process is frozen, even with a negative SDK group.
-            (
-                explicit_pm && row.command.is_none(),
-                call.priority,
-                within_group,
-            )
+            // A selected native command can reply even if the legacy worker is frozen.
+            let native_command = row.dialect == Dialect::Pm && row.command.is_some();
+            (!native_command, call.priority, within_group)
         });
         Dispatch::new(chosen)
     }
@@ -435,14 +360,20 @@ impl Index {
         // Deliver one invocation, using its longest complete matching spelling.
         for (end, mut ids) in matches.into_iter().rev() {
             ids.retain(|id| enabled(&self.registrations[*id]));
-            let Some(owner) = Owner::choose(&ids, &self.registrations, text) else {
+            // Choose the source before checking a handler's kind or permission.
+            // Keep every row from that source available to its normal dispatcher.
+            let Some(precedence) = ids
+                .iter()
+                .map(|&id| self.registrations[id].command_precedence())
+                .min()
+            else {
                 continue;
             };
             let tail = &text.body[end..];
             let raw = tail.strip_prefix(' ').unwrap_or(tail);
             for id in ids {
                 let row = &self.registrations[id];
-                if Owner::of(row) != owner
+                if row.command_precedence() != precedence
                     || !matches_kind(&row.kind, event_kind)
                     || (text.sudo && (!row.sudo || !allow_sudo(row)))
                     || !seen.insert(id)
