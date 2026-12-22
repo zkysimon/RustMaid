@@ -16,7 +16,7 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use archive::Inventory;
-pub use fs::check_trusted_path;
+pub use fs::{check_trusted_path, install_from_state, prepare_state_root, update_state_root};
 pub use overlay::legacy_site_packages;
 use probe::Info;
 use release::{Github, Target};
@@ -119,7 +119,7 @@ async fn prepare_from(
     with_legacy: bool,
     force: bool,
 ) -> Result<Prepared> {
-    let versions = base.join(".rustmaid-updates/versions");
+    let versions = update_state_root(base)?.join(".rustmaid-updates/versions");
     let running = running_info(
         current,
         current.parent() == Some(versions.as_path()),

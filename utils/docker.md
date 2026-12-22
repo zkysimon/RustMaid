@@ -34,9 +34,17 @@ docker compose logs -f rustmaid
 
 需要 Web 管理时，在 `.env` 中启用 `WEB_ENABLE`、设置私有 `WEB_SECRET_KEY`，并在 Compose 文件中启用回环端口映射。通过网页授权还需启用 `WEB_LOGIN`。新容器默认名为 `rustmaid`，服务键为 `rustmaid`。同机多实例应分别设置 `COMPOSE_PROJECT_NAME`、`RUSTMAID_CONTAINER` 和 `RUSTMAID_INSTANCE_DIR`。
 
+## 在容器内更新应用
+
+使用官方 `latest`（Core）或 `legacy` 镜像，账号本人在 Telegram 发送 `-update`（若改过前缀则替换它）。RustMaid 从本仓库最新已发布的 Release（包括成功的 `build-…` 预发布）获取当前 Linux 架构的 Core；Legacy 还会验证同一提交的 worker 和配套 Python 依赖。更新器在下载、校验和试启动成功后才切换，运行中的账号就绪才确认；切换失败时保留或恢复之前的版本。不需要 root、Docker socket 或宿主机 Docker 权限。
+
+它更新**应用**，不是更新镜像或系统库。镜像里的 `/opt/rustmaid` 保持只读，已验证的版本放在实例的 `.rustmaid-releases/` 下，与数据和插件分开。实例挂载必须允许容器账号写入并执行程序，不能使用 `noexec`；不要放宽为所有人可写。保留完整实例挂载，以同一架构、同一个基础镜像和同一版本类型重建后继续使用已选版本；换成其他镜像提交或切换 Core / Legacy，则从该镜像自带的程序开始。旧镜像没有此功能：保持原服务名、环境变量和挂载，先在原 Compose 项目执行一次 `docker compose pull && docker compose up -d --no-build` 换到含此功能的镜像（固定标签需要先换到新版）。仅挂载 `data/` 和 `plugins/` 的旧部署应持久化整个实例目录，否则重建会丢失应用更新缓存。
+
+CLI 等价命令是 `docker compose exec rustmaid rustmaid update`，回退应用用 `docker compose exec rustmaid rustmaid update --rollback`。只更新插件用 `-apt update`。需更新 Python 解释器、系统库、镜像本身，或者使用 Alpine / 自行构建镜像时，仍在宿主机更新镜像。
+
 ## 切换兼容版与回退
 
-镜像部署由宿主机更新。下列命令适用于官方镜像模板。已有存储或自定义覆盖文件的项目须先选好原来的文件组合。记下当前固定标签，并在停机时备份整个实例。下面的命令从项目当前的官方容器读取发行标签，已停止的容器也可以读取。若当前使用兼容版，在输出后加上 `-legacy` 即为该版的固定镜像标签。
+切换镜像版本或类型由宿主机完成。下列命令适用于官方镜像模板。已有存储或自定义覆盖文件的项目须先选好原来的文件组合。记下当前固定标签，并在停机时备份整个实例。下面的命令从项目当前的官方容器读取发行标签，已停止的容器也可以读取。若当前使用兼容版，在输出后加上 `-legacy` 即为该版的固定镜像标签。
 
 ```sh
 docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$(docker compose ps -aq rustmaid)" | tr '+' '_'

@@ -24,4 +24,6 @@ git clone --depth 1 https://github.com/zkysimon/RustMaid.git rustmaid && cd rust
 
 选择 `1` 初始化。在 `instance/data/config.yml` 中填入从 [Telegram](https://my.telegram.org/apps) 获取的 `api_id` 和 `api_hash`，再运行菜单、选择 `1` 并按提示登录。需要 Legacy 时，按 [Docker 指南](utils/docker.md#切换兼容版与回退) 将项目 `.env` 的 `RUSTMAID_IMAGE_TAG` 设为 `legacy`。
 
+官方镜像首次换到支持容器内更新的版本后，账号本人发送 `-update` 即可从 GitHub Releases 更新应用。Core 仍是 Core，Legacy 会同时更新对应的 Python 工作进程；不会重新拉镜像或覆盖插件和会话。[更新与回退](utils/docker.md#在容器内更新应用)
+
 [Linux x64 / ARM64 安装包](https://github.com/zkysimon/RustMaid/releases) · [二进制安装与源码编译](INSTALL.md) · [Docker 完整指南](utils/docker.md) · [Wasm 插件示例](examples/ping/)

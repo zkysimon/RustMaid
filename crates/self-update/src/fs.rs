@@ -143,8 +143,84 @@ pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+// Only official GHCR images install this root-owned marker. The OS-reported
+// executable and a fixed, private instance mount determine the store; do not
+// accept a path from the environment, command line, selection file or marker.
+#[cfg(target_os = "linux")]
+const IMAGE: &str = "/opt/rustmaid";
+#[cfg(target_os = "linux")]
+const IMAGE_STATES: &str = "/rustmaid/workdir/.rustmaid-releases";
+
+#[cfg(target_os = "linux")]
+fn image_scope(bytes: &[u8], target: Target) -> Result<&str> {
+    let value = std::str::from_utf8(bytes)?
+        .strip_suffix('\n')
+        .context("invalid image scope")?;
+    let (commit, build) = value.split_once('-').context("invalid image scope")?;
+    let (variant, platform) = build.split_once('-').context("invalid image scope")?;
+    ensure!(
+        hex(commit, 40) && matches!(variant, "core" | "legacy") && platform == target.0,
+        "invalid image scope"
+    );
+    Ok(value)
+}
+
+/// Parent of this installation's .rustmaid-updates. Official images leave the
+/// embedded binaries read-only. Bound the selection by the exact bundled image
+/// revision/flavor so recreating with a different (even older) image honors it.
+pub fn update_state_root(base: &Path) -> Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if base == Path::new(IMAGE) {
+        let marker = base.join(".image-release-updates");
+        if metadata(&marker)?.is_some() {
+            use std::os::unix::fs::MetadataExt;
+            check_trusted_path(&marker)?;
+            ensure!(
+                fs::symlink_metadata(&marker)?.uid() == 0,
+                "image update marker must be owned by root"
+            );
+            let bytes = read_small(&marker, 128)?;
+            return Ok(Path::new(IMAGE_STATES).join(image_scope(&bytes, Target::host()?)?));
+        }
+    }
+    Ok(base.to_owned())
+}
+
+/// Return the read-only base image only for its own complete, fixed store
+/// path. Managed versions belonging to a different image cannot adopt it.
+pub fn install_from_state(state: &Path) -> Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if state.parent() == Some(Path::new(IMAGE_STATES)) {
+        let image = Path::new(IMAGE);
+        ensure!(
+            update_state_root(image)? == state,
+            "release belongs to a different base image"
+        );
+        return Ok(image.to_owned());
+    }
+    Ok(state.to_owned())
+}
+
+pub fn prepare_state_root(base: &Path) -> Result<PathBuf> {
+    let state = update_state_root(base)?;
+    if state != base {
+        let scopes = state.parent().context("missing image scopes")?;
+        check_trusted_path(scopes.parent().context("missing image workdir")?)?;
+        for dir in [scopes, state.as_path()] {
+            match private_dir(dir) {
+                Ok(()) => File::open(dir.parent().context("missing state parent")?)?.sync_all()?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e).context("create private image update directory"),
+            }
+            check_trusted_path(dir)?;
+            check_node(dir, true)?;
+        }
+    }
+    Ok(state)
+}
+
 pub(crate) fn store(base: &Path, kind: &str) -> Result<PathBuf> {
-    let mut path = base.to_owned();
+    let mut path = prepare_state_root(base)?;
     for name in [".rustmaid-updates", kind] {
         path.push(name);
         match private_dir(&path) {
@@ -238,13 +314,14 @@ pub(crate) fn roots_from_exe(exe: &Path, target: Target) -> Result<(PathBuf, Pat
     } else {
         current
     };
-    check_trusted_path(base)?;
+    let base = install_from_state(base)?;
+    check_trusted_path(&base)?;
     check_trusted_path(current)?;
     if base != current {
         check_trusted_path(&base.join(target.binary(false)))
             .context("managed release lacks a trusted base executable")?;
     }
-    Ok((base.to_owned(), current.to_owned()))
+    Ok((base, current.to_owned()))
 }
 
 pub(crate) fn check_worker_override(
@@ -272,4 +349,40 @@ pub(crate) fn check_worker_override(
 
 pub(crate) fn write_new(path: &Path) -> Result<File> {
     Ok(OpenOptions::new().create_new(true).write(true).open(path)?)
+}
+
+#[cfg(all(target_os = "linux", test))]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn image_namespaces_bind_commit_flavor_and_target_not_paths() {
+        let sha = "0".repeat(40);
+        let target = Target("x86_64-unknown-linux-gnu");
+        for flavor in ["core", "legacy"] {
+            let name = format!("{sha}-{flavor}-{}", target.0);
+            assert_eq!(
+                image_scope(format!("{name}\n").as_bytes(), target).unwrap(),
+                name
+            );
+        }
+        for bad in [
+            format!("{sha}-core-aarch64-unknown-linux-gnu\n"),
+            format!("{sha}-anything-{}\n", target.0),
+            format!("{sha}-../core-{}\n", target.0),
+            format!("{sha}-core-{}\nextra", target.0),
+            "HEAD-core\n".into(),
+        ] {
+            assert!(image_scope(bad.as_bytes(), target).is_err());
+        }
+    }
+
+    #[test]
+    fn the_verifiers_private_staging_base_is_not_a_published_image_slot() -> Result<()> {
+        let inside =
+            Path::new(IMAGE_STATES).join("image/.rustmaid-updates/versions/.preparing-x/private");
+        assert_eq!(install_from_state(&inside)?, inside);
+        assert!(install_from_state(&Path::new(IMAGE_STATES).join("other-image")).is_err());
+        Ok(())
+    }
 }

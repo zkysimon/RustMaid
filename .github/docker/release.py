@@ -85,6 +85,9 @@ def prepare(tag, commit, target, context):
             if (info["schema"], info["repository"].lower(), info["commit"], info["target"], info["flavor"]) != (
                     1, REPO.lower(), commit, target, flavor):
                 raise SystemExit(f"Release metadata mismatch for {name}")
+            # A fixed commit/flavor scope for in-container self-update; never use
+            # a repository- or environment-supplied filesystem path at runtime.
+            (context / (flavor + "-scope")).write_text(f"{commit}-{flavor}-{target}\n", encoding="ascii")
     shutil.copyfile("utils/docker-config.sh", context / "docker-config.sh")
 
 

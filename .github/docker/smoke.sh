@@ -34,6 +34,33 @@ test -s /etc/ssl/certs/ca-certificates.crt
 test -s /usr/share/zoneinfo/Asia/Shanghai
 SH
 
+# Test the same staging function called by the owner's -update. No credentials
+# or live Telegram. A fresh rollback never needs the network.
+app update --rollback | grep -F 'is already selected.'
+in_image <<'SH'
+scope=$(cat /opt/rustmaid/.image-release-updates)
+test ! -w /opt/rustmaid
+test -d ".rustmaid-releases/$scope/.rustmaid-updates/versions"
+test ! -e ".rustmaid-releases/$scope/.rustmaid-updates/selection.json"
+test ! -e /opt/rustmaid/.rustmaid-updates
+SH
+if output=$(app update 2>&1); then
+    echo 'Unexpected network access during the offline image test' >&2; exit 1
+fi
+grep -F 'contact GitHub Releases' <<< "$output" >/dev/null
+# A failed download before activation must leave the same image and account usable.
+in_image <<'SH'
+scope=$(cat /opt/rustmaid/.image-release-updates)
+test ! -e ".rustmaid-releases/$scope/.rustmaid-updates/selection.json"
+SH
+# Exercise a complete supervisor round trip as Compose's arbitrary instance
+# owner, with the image root read-only and the entire instance disposable.
+other=$(mktemp -d)
+docker run --rm -i --read-only --tmpfs /tmp:rw,exec,mode=1777 --network none --pull=never \
+    --user "$(id -u):$(id -g)" --mount "type=bind,src=$other,dst=$root" \
+    --entrypoint /bin/sh "$image" -eu < .github/docker/update-smoke.sh
+rm -r -- "$other"
+
 app init
 in_image <<'SH'
 test -d plugins

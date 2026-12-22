@@ -14,6 +14,7 @@ RUN apt-get update \
     && ln -s /opt/rustmaid /opt/pagermaid
 
 COPY core/ /opt/rustmaid/
+COPY --chmod=0444 core-scope /opt/rustmaid/.image-release-updates
 COPY --chmod=0755 docker-config.sh /usr/local/bin/rustmaid-entrypoint
 ENV PATH="/opt/rustmaid/bin:$PATH"
 WORKDIR /rustmaid/workdir
@@ -28,6 +29,7 @@ RUN apt-get update \
        libpython3.10 python3.10-venv \
     && rm -rf /var/lib/apt/lists/*
 COPY legacy/ /opt/rustmaid/
+COPY --chmod=0444 legacy-scope /opt/rustmaid/.image-release-updates
 ENV VIRTUAL_ENV=/opt/rustmaid/venv
 RUN --network=none /usr/bin/python3.10 -m venv "$VIRTUAL_ENV" \
     && "$VIRTUAL_ENV/bin/python" -I -m pip install --disable-pip-version-check --no-cache-dir \

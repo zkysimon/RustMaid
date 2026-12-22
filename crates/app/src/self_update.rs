@@ -19,7 +19,7 @@ use std::{
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::Parser;
 use fs2::FileExt;
-use rustmaid_self_update::Prepared;
+use rustmaid_self_update::{install_from_state, prepare_state_root, update_state_root, Prepared};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{Cli, Command as Operation};
@@ -27,6 +27,7 @@ use crate::cli::{Cli, Command as Operation};
 const STORE: &str = ".rustmaid-updates";
 const INDEX: &str = "selection.json";
 const CHILD: &str = "--rustmaid-release-child-v1";
+const IMAGE_PROBE: &str = "--rustmaid-image-update-probe-v1";
 pub(crate) const RELAUNCH: i32 = 75;
 const REPO: &str = "zkysimon/RustMaid";
 static LIVE: OnceLock<Installation> = OnceLock::new();
@@ -54,7 +55,7 @@ const UNTRUSTED: &str =
 const EXTERNAL: &str = "Install the matching legacy package beside RustMaid and remove the external legacy-host override before updating.";
 const LEGACY_ENV: &str = "The selected release's legacy Python dependencies could not be verified.";
 #[cfg(target_os = "linux")]
-const CONTAINER: &str = "This RustMaid container is image-managed. Rebuild or pull the image and recreate the container with its existing instance volume.";
+const CONTAINER: &str = "This image does not opt in to release updates. Use the official RustMaid image with the existing instance volume, or update your custom image on its host.";
 const BUSY: &str = "Another RustMaid update is in progress.";
 const OFFLINE: &str =
     "RustMaid updates require the running account service or the local update command.";
@@ -104,7 +105,10 @@ impl Slot {
             Self::Bundled => Ok(base.to_owned()),
             Self::Version(commit) => {
                 ensure!(valid_commit(commit), "invalid RustMaid version slot");
-                Ok(base.join(STORE).join("versions").join(commit))
+                Ok(update_state_root(base)?
+                    .join(STORE)
+                    .join("versions")
+                    .join(commit))
             }
         }
     }
@@ -243,9 +247,7 @@ impl Installation {
                 .context("invalid version directory")?;
             ensure!(valid_commit(commit), "invalid version directory");
             return Ok(Some(Self {
-                base: store
-                    .parent()
-                    .context("missing base release")?
+                base: install_from_state(store.parent().context("missing base release")?)?
                     .canonicalize()?,
                 running: Slot::Version(commit.into()),
             }));
@@ -279,7 +281,7 @@ impl Installation {
         let Slot::Version(commit) = slot else {
             return Ok((directory, base));
         };
-        let store = self.base.join(STORE);
+        let store = update_state_root(&self.base)?.join(STORE);
         trusted(&store, true)?;
         trusted(&store.join("versions"), true)?;
         let release = manifest(&directory, "core")?;
@@ -348,7 +350,7 @@ impl Installation {
     }
 
     fn selection(&self) -> Result<Selection> {
-        let store = self.base.join(STORE);
+        let store = update_state_root(&self.base)?.join(STORE);
         if metadata(&store)?.is_none() {
             return Ok(Selection::default());
         }
@@ -373,7 +375,7 @@ impl Installation {
 
     fn install_lock(&self, wait: bool) -> Result<File> {
         self.check_base()?;
-        let store = self.base.join(STORE);
+        let store = prepare_state_root(&self.base)?.join(STORE);
         for dir in [&store, &store.join("versions")] {
             if metadata(dir)?.is_none() {
                 #[cfg(unix)]
@@ -430,7 +432,7 @@ impl Installation {
     }
 
     fn write(&self, state: &Selection) -> Result<()> {
-        let store = self.base.join(STORE);
+        let store = update_state_root(&self.base)?.join(STORE);
         let mut tmp = tempfile::NamedTempFile::new_in(&store).context(Deployment(PERMISSION))?;
         serde_json::to_writer(&mut tmp, state)?;
         tmp.write_all(b"\n")?;
@@ -439,8 +441,8 @@ impl Installation {
             .context(Deployment(PERMISSION))?;
         #[cfg(unix)]
         {
-            File::open(store)?.sync_all()?;
-            File::open(&self.base)?.sync_all()?;
+            File::open(&store)?.sync_all()?;
+            File::open(store.parent().context("missing state directory")?)?.sync_all()?;
         }
         Ok(())
     }
@@ -542,7 +544,7 @@ impl Switch {
     }
 }
 
-fn probe(directory: &Path, version: &str) -> Result<()> {
+fn probe(directory: &Path, version: &str, image: bool) -> Result<()> {
     use tokio::io::AsyncReadExt;
 
     let bin = directory.join("bin");
@@ -551,7 +553,11 @@ fn probe(directory: &Path, version: &str) -> Result<()> {
     command
         .env_clear()
         .current_dir(bin)
-        .args([CHILD, "--version"])
+        .args(if image {
+            &[IMAGE_PROBE][..]
+        } else {
+            &[CHILD, "--version"][..]
+        })
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -607,13 +613,14 @@ fn stage(
 ) -> Result<Update> {
     #[cfg(target_os = "linux")]
     if install.base == Path::new("/opt/rustmaid")
+        && update_state_root(&install.base)? == install.base
         && (Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists())
     {
         return Err(Deployment(CONTAINER).into());
     }
     install.check_base()?;
     install.check_worker(worker)?;
-    require_writable(&install.base)?;
+    require_writable(&prepare_state_root(&install.base)?)?;
     let update = stage_with(install, rollback, |base, current, legacy| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -633,7 +640,7 @@ where
     let lock = install.lock()?;
     let mut next = install.selection()?;
     let current = next.selected().clone();
-    let store = install.base.join(STORE);
+    let store = update_state_root(&install.base)?.join(STORE);
     require_writable(&store)?;
     if !rollback {
         require_writable(&store.join("versions"))?;
@@ -715,7 +722,11 @@ where
     }
     // The core preparer checks the public executable and optional worker. Also
     // require the new binary to understand this launcher's handoff protocol.
-    probe(&candidate, &release.version)?;
+    probe(
+        &candidate,
+        &release.version,
+        update_state_root(&install.base)? != install.base,
+    )?;
     next.pending = (slot != next.stable).then_some(slot);
     Ok(Update::Ready(Plan {
         install,
@@ -821,6 +832,18 @@ fn is_service(cli: &Cli) -> bool {
 
 pub(crate) fn entry() -> Result<Cli> {
     let mut args: Vec<OsString> = env::args_os().collect();
+    if args.len() == 2 && args[1] == IMAGE_PROBE {
+        // A pre-container updater understands CHILD --version but cannot recover
+        // its immutable base from an external slot. Reject it before activation.
+        let install = Installation::current()?;
+        ensure!(
+            update_state_root(&install.base)? != install.base,
+            "not a managed image release"
+        );
+        install.release(&install.running)?;
+        println!("rustmaid {}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
     if args.get(1).is_some_and(|a| a == CHILD) {
         args.remove(1);
         let mut cli = Cli::parse_from(args);
