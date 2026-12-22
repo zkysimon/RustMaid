@@ -6,10 +6,20 @@ if ((Split-Path $root -Parent) -ne "$($env:SystemDrive)\" -or
     (Split-Path $root -Leaf) -notmatch '^rm-qa-[0-9a-f]{8}$') {
     throw 'Expected the private release-test directory created by this job'
 }
-$test = Join-Path $root 'acceptance.exe'
-if (-not (Test-Path -LiteralPath $test -PathType Leaf)) { throw 'Missing compiled update test' }
+$tests = @(
+    @{
+        Name = 'app-update-tests'
+        Arguments = @('application::update::tests', '--nocapture')
+        Expected = '^test result: ok\. 4 passed; 0 failed; 0 ignored;'
+    },
+    @{
+        Name = 'acceptance'
+        Arguments = @('tests::real_packaged_legacy_release', '--exact', '--ignored', '--nocapture')
+        Expected = '^test result: ok\. 1 passed; 0 failed; 0 ignored;'
+    }
+)
 
-# Give the Cargo test copy an explicit execution level before the ordinary user starts it.
+# Give the Cargo test copies an explicit execution level before the ordinary user starts them.
 $manifest = Join-Path $root 'acceptance.manifest'
 @'
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -23,30 +33,28 @@ $manifest = Join-Path $root 'acceptance.manifest'
   </trustInfo>
 </assembly>
 '@ | Set-Content -LiteralPath $manifest -Encoding ascii
-& mt.exe -nologo -manifest $manifest "-outputresource:$test;#1"
-if ($LASTEXITCODE -ne 0) { throw "Embedding the acceptance test manifest failed (exit $LASTEXITCODE)" }
+foreach ($suite in $tests) {
+    $test = Join-Path $root "$($suite.Name).exe"
+    if (-not (Test-Path -LiteralPath $test -PathType Leaf)) { throw "Missing test executable: $test" }
+    & mt.exe -nologo -manifest $manifest "-outputresource:$test;#1"
+    if ($LASTEXITCODE -ne 0) { throw "Embedding the test manifest failed for $test (exit $LASTEXITCODE)" }
+}
 
 $runtime = @{
     PYTHONHOME = (Join-Path $root 'py')
     VIRTUAL_ENV = (Join-Path $root 'venv')
     TEMP = (Join-Path $root 'tmp')
     TMP = (Join-Path $root 'tmp')
+    RUSTMAID_TEST_UPDATE_FIXTURE_BIN = (Join-Path $root 'update-fixture.exe')
     RUSTMAID_TEST_RELEASE_BIN = (Join-Path $root 'release/bin')
     RUSTMAID_TEST_RELEASE_WHEELS = (Join-Path $root 'release/legacy/wheels')
     PATH = "$(Join-Path $root 'py');$env:SystemRoot\System32;$env:SystemRoot"
     PYTHONDONTWRITEBYTECODE = '1'
     PYTHONNOUSERSITE = '1'
 }
-$argsForTest = @('tests::real_packaged_legacy_release', '--exact', '--ignored', '--nocapture')
-$stdout = Join-Path $root 'update-test.stdout'
-$stderr = Join-Path $root 'update-test.stderr'
 $launch = @{
-    FilePath = $test
-    ArgumentList = $argsForTest
     WorkingDirectory = $root
     Environment = $runtime
-    RedirectStandardOutput = $stdout
-    RedirectStandardError = $stderr
     Wait = $true
     PassThru = $true
 }
@@ -71,11 +79,19 @@ try {
         $launch.Credential = [PSCredential]::new("$env:COMPUTERNAME\$name", $secret)
         $launch.LoadUserProfile = $true
     }
-    $run = Start-Process @launch
-    Get-Content -LiteralPath $stdout
-    Get-Content -LiteralPath $stderr
-    if ($run.ExitCode -ne 0 -or -not (Select-String -LiteralPath $stdout -Pattern '^test result: ok\. 1 passed; 0 failed; 0 ignored;' -Quiet)) {
-        throw "Packaged upgrade test failed (exit $($run.ExitCode))"
+    foreach ($suite in $tests) {
+        $stdout = Join-Path $root "$($suite.Name).stdout"
+        $stderr = Join-Path $root "$($suite.Name).stderr"
+        $launch.FilePath = Join-Path $root "$($suite.Name).exe"
+        $launch.ArgumentList = $suite.Arguments
+        $launch.RedirectStandardOutput = $stdout
+        $launch.RedirectStandardError = $stderr
+        $run = Start-Process @launch
+        Get-Content -LiteralPath $stdout
+        Get-Content -LiteralPath $stderr
+        if ($run.ExitCode -ne 0 -or -not (Select-String -LiteralPath $stdout -Pattern $suite.Expected -Quiet)) {
+            throw "$($suite.Name) failed (exit $($run.ExitCode))"
+        }
     }
 } finally {
     if ($user) { Remove-LocalUser -SID $user.SID }

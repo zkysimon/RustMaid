@@ -167,10 +167,14 @@ jobs:
           cargo test --locked --release -p pagermaid-model --features telegram-entities --lib
           cargo test --locked --release -p pagermaid-services --lib --test native_commands --test localization --test services
           cargo test --locked --release -p pagermaid-user-commands --test offline
-          cargo test --locked --release -p rustmaid --bin rustmaid -- \
-            application::apt::tests application::backup::tests application::status_tests \
-            application::sudo::tests application::system::tests application::update::tests \
-            builtins::tests user_commands::tests
+          app_tests=(
+            application::apt::tests application::backup::tests application::status_tests
+            application::sudo::tests application::system::tests builtins::tests user_commands::tests
+          )
+          if [[ $RUNNER_OS != Windows ]]; then
+            app_tests+=(application::update::tests)
+          fi
+          cargo test --locked --release -p rustmaid --bin rustmaid -- "${app_tests[@]}"
 
       - name: Test update verification and plugin catalogs
         run: cargo test --locked --release -p rustmaid-self-update -p pagermaid-catalog
@@ -340,6 +344,18 @@ jobs:
               | if length == 1 then first else error("missing update test executable") end
             ' "$scratch/test-build.jsonl" | tr -d '\r')
             cp -- "$(cygpath -u "$test_bin")" "$scratch/acceptance.exe"
+            cargo test --locked --release -p rustmaid --bin rustmaid --no-run --message-format=json \
+              > "$scratch/app-test-build.jsonl"
+            app_test_bin=$(jq -esr '
+              [ .[] | select(.reason == "compiler-artifact" and .profile.test
+                              and .target.name == "rustmaid" and .target.kind == ["bin"])
+                | .executable | strings ]
+              | if length == 1 then first else error("missing RustMaid app test executable") end
+            ' "$scratch/app-test-build.jsonl" | tr -d '\r')
+            cp -- "$(cygpath -u "$app_test_bin")" "$scratch/app-update-tests.exe"
+            # Compile the test-only child before switching away from the runner's toolchain.
+            rustc --edition=2021 -C debuginfo=0 rust-tests/self-update-fixture.rs \
+              -o "$scratch/update-fixture.exe"
           else
             cargo test --locked --release -p rustmaid-self-update --lib tests::real_packaged_legacy_release \
               -- --exact --ignored
