@@ -48,8 +48,8 @@ done
 public_tags=("$version" "$version-legacy")
 if [[ $TAG == build-* ]]; then
     # Replaying an older release can restore its pinned tags without moving the channels backwards.
-    newest=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-        --jq '[.[][] | select(.draft == false and (.tag_name | test("^build-[0-9a-f]{12}$")))]
+    newest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+        jq -rs '[.[][] | select(.draft == false and (.tag_name | test("^build-[0-9a-f]{12}$")))]
               | max_by(.published_at) | .tag_name')
     [[ $newest =~ ^build-[0-9a-f]{12}$ ]] || { echo 'Cannot identify the published main build' >&2; exit 1; }
     if [[ $TAG == "$newest" ]]; then

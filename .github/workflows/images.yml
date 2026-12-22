@@ -28,6 +28,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       commit: ${{ steps.release.outputs.commit }}
       image: ${{ steps.release.outputs.image }}
+      pinned: ${{ steps.pinned.outputs.present }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,6 +38,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/docker/release.py resolve
+      - name: Look up the two immutable image tags
+        id: pinned
+        env:
+          IMAGE: ${{ steps.release.outputs.image }}
+          TAG: ${{ steps.release.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=${TAG//+/_}
+          present=true
+          for tag in "$version" "$version-legacy"; do
+            if ! docker buildx imagetools inspect --raw "$IMAGE:$tag" >/dev/null 2>&1; then present=false; break; fi
+          done
+          printf 'present=%s\n' "$present" >> "$GITHUB_OUTPUT"
       - name: Check the RustMaid Compose service and persistent mount
         shell: bash
         run: |
@@ -53,6 +68,7 @@ jobs:
   images:
     name: Build and test Linux ${{ matrix.arch }}
     needs: release
+    if: needs.release.outputs.pinned != 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     permissions:
@@ -104,7 +120,11 @@ jobs:
           mkdir digests
           for flavor in core legacy; do
             image="$IMAGE:ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH-$flavor"
-            docker push "$image"
+            if ! docker push "$image" 2>&1 | tee "$RUNNER_TEMP/image-push.log"; then
+              grep -Fiq 'unknown blob' "$RUNNER_TEMP/image-push.log" || exit 1
+              sleep 5
+              docker push "$image"
+            fi
             ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
             digest=${ref#*@}
             [[ "$ref" == "$IMAGE@$digest" && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -127,6 +147,9 @@ jobs:
   publish:
     name: Publish and verify multi-architecture tags
     needs: [release, images]
+    if: >-
+      always() && !cancelled() && needs.release.result == 'success' &&
+      (needs.images.result == 'success' || (needs.release.outputs.pinned == 'true' && needs.images.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -144,6 +167,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.images.result == 'success'
         with:
           pattern: container-digests-*
           path: digests
