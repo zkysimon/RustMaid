@@ -7,7 +7,7 @@ mod tests;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use pagermaid_catalog::{Applied, Catalog};
-use pagermaid_model::Event;
+use pagermaid_model::{Event, FormattedText, TextStyle};
 use pagermaid_services::i18n::Catalog as Language;
 use serde_json::{json, Value};
 
@@ -137,7 +137,7 @@ impl Removal {
 }
 
 enum Reply {
-    Text(String),
+    Text(FormattedText),
     Document(crate::package_exchange::Document),
 }
 
@@ -352,13 +352,10 @@ impl Runtime {
                 Some(Staged::Removed(change)) => {
                     let (name, changes) = change.into_changes();
                     self.activate_packages(changes, true).await?;
-                    Some(format!(
-                        "{} {name}",
-                        apt.text("apt_remove_success", "Removed")
-                    ))
+                    Some(format!("{} {name}", apt.text("apt_remove_success", "Removed")).into())
                 }
                 Some(Staged::Moved(name)) => {
-                    Some(format!("{} {name}", apt.text("apt_installed", "Installed")))
+                    Some(format!("{} {name}", apt.text("apt_installed", "Installed")).into())
                 }
                 None => apt.command(handler, args, has_child).await?,
             };
@@ -375,7 +372,7 @@ impl Runtime {
                         Ok(()) => return Ok(()),
                         Err(error) => {
                             self.record(format!("apt upload: {error:#}"));
-                            failure_notice(handler).to_owned()
+                            failure_notice(handler).into()
                         }
                     }
                 }
@@ -384,13 +381,19 @@ impl Runtime {
                     // only in the local journal.
                     self.record(format!("{handler}: {error:#}"));
                     match error.downcast_ref::<crate::package_exchange::PrivatePackageFile>() {
-                        Some(refusal) => refusal.to_string(),
-                        None => failure_notice(handler).to_owned(),
+                        Some(refusal) => refusal.to_string().into(),
+                        None => failure_notice(handler).into(),
                     }
                 }
             };
+            let action = event.formatted_response(text);
+            let action = if handler == "apt_source" && matches!(args, [] | ["list"]) {
+                action.no_link_preview()
+            } else {
+                action
+            };
             self.transport
-                .invoke(event.response(text))
+                .invoke(action)
                 .await
                 .map(|_| ())
                 .map_err(|error| {
@@ -454,6 +457,11 @@ impl Apt<'_> {
     fn title(&self) -> &str {
         self.text("apt_name", "RustMaid Plugins Manager")
     }
+    fn heading(&self) -> FormattedText {
+        let mut text = FormattedText::new();
+        text.styled(TextStyle::Bold, self.title());
+        text
+    }
     fn example(&self) -> String {
         format!("{}{}", self.prefix, self.spelling)
     }
@@ -463,20 +471,28 @@ impl Apt<'_> {
         handler: &str,
         args: &[&str],
         has_child: bool,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<FormattedText>> {
         let result = match (handler, args) {
-            ("apt", [] | ["help"]) => format!("{}\n{} {}", self.title(), self.example(), self.text(
-                "apt_parameters", "{list|search|show|install|update|remove|enable|disable|status|export|upload|source|setting|reload}")),
-            ("apt", _) => self.argument_error(),
+            ("apt", [] | ["help"]) => {
+                let parameters = self.text(
+                    "apt_parameters",
+                    "{list|search|show|install|update|remove|enable|disable|status|export|upload|source|setting|reload}",
+                );
+                let mut text = self.heading();
+                text.push("\n");
+                text.styled(TextStyle::Code, &format!("{} {parameters}", self.example()));
+                text
+            }
+            ("apt", _) => self.argument_error().into(),
             ("apt.status", []) if has_child => self.status().await?,
             ("apt.list", _) => self.list(args).await?,
             ("apt.search" | "apt.show", []) if has_child => self
                 .text("apt_search_no_name", "Enter a plugin name.")
-                .to_owned(),
+                .into(),
             ("apt.search", [pattern]) => self.search(pattern).await?,
             ("apt.show", [name]) => self.show(name).await?,
             ("apt.show", _) => return Ok(None),
-            ("apt.export", _) => self.export().await?,
+            ("apt.export", _) => self.export().await?.into(),
             ("apt.install", []) if has_child => self.install_document().await?,
             ("apt.install", [_, ..]) => self.install_locked(args, false).await?,
             ("apt.move", [file]) => {
@@ -487,16 +503,16 @@ impl Apt<'_> {
                         self.catalog.sources()[0].dialect,
                     )
                     .await?;
-                format!("{} {name}", self.text("apt_installed", "Installed"))
+                format!("{} {name}", self.text("apt_installed", "Installed")).into()
             }
             ("apt.update", []) => self.update_all().await?,
             ("apt.update", [name]) => self.install_locked(&[name], true).await?,
             ("apt.enable" | "apt.disable" | "apt.remove", [name]) => {
-                self.change_local(name, handler).await?
+                self.change_local(name, handler).await?.into()
             }
             ("apt_source", _) => self.sources(args).await?,
-            ("apt.setting", [name, key, rest @ ..]) => self.setting(name, key, rest).await?,
-            _ => self.argument_error(),
+            ("apt.setting", [name, key, rest @ ..]) => self.setting(name, key, rest).await?.into(),
+            _ => self.argument_error().into(),
         };
         Ok(Some(result))
     }
@@ -517,136 +533,166 @@ impl Apt<'_> {
         Ok(result.to_string())
     }
 
-    async fn status(&self) -> Result<String> {
+    async fn status(&self) -> Result<FormattedText> {
         let mut rows = self.runtime.local_plugins().await?;
         rows.dedup_by(|a, b| a["name"] == b["name"]);
-        let names = |state: &str, empty: &str| {
+        let mut text = FormattedText::new();
+        text.styled(TextStyle::Bold, self.text("apt_plugin_list", "Plugin list"));
+        for (state, label, empty) in [
+            (
+                "enabled",
+                self.text("apt_plugin_running", "Running"),
+                self.text("apt_no_running_plugins", "None"),
+            ),
+            (
+                "disabled",
+                self.text("apt_plugin_disabled", "Disabled"),
+                self.text("apt_no_disabled_plugins", "None"),
+            ),
+            (
+                "failed",
+                self.text("apt_plugin_failed", "Failed"),
+                self.text("apt_no_load_failed_plugins", "None"),
+            ),
+        ] {
+            text.push(&format!("\n{label}: "));
             let names: Vec<_> = rows
                 .iter()
                 .filter(|r| r["state"] == state)
                 .filter_map(|r| r["name"].as_str())
                 .collect();
             if names.is_empty() {
-                empty.to_owned()
+                text.styled(TextStyle::Code, empty);
             } else {
-                names.join(", ")
+                text.push(&names.join(", "));
             }
-        };
-        Ok(format!(
-            "{}\n{}: {}\n{}: {}\n{}: {}",
-            self.text("apt_plugin_list", "Plugin list"),
-            self.text("apt_plugin_running", "Running"),
-            names("enabled", self.text("apt_no_running_plugins", "None")),
-            self.text("apt_plugin_disabled", "Disabled"),
-            names("disabled", self.text("apt_no_disabled_plugins", "None")),
-            self.text("apt_plugin_failed", "Failed"),
-            names("failed", self.text("apt_no_load_failed_plugins", "None"))
-        ))
+        }
+        Ok(text)
     }
 
-    async fn list(&self, args: &[&str]) -> Result<String> {
+    async fn list(&self, args: &[&str]) -> Result<FormattedText> {
         let remote = available::list(self.runtime.root(), &self.catalog, None).await?;
         if remote.is_empty() {
-            return Ok(self.not_found());
+            return Ok(self.not_found().into());
         }
         let pages = remote.len().div_ceil(15);
         let page = match args.first().map(|s| s.parse::<i64>()).transpose() {
-            Err(_) => return Ok(self.argument_error()),
+            Err(_) => return Ok(self.argument_error().into()),
             Ok(Some(page)) if (1..=pages as i64).contains(&page) => page as usize,
             _ => 1,
         };
 
         let local = self.runtime.local_plugins().await?;
-        let mut text = format!(
-            "{} ({page}/{pages})\n",
-            self.text("apt_plugin_list", "Plugin list")
+        let mut text = FormattedText::new();
+        text.styled(
+            TextStyle::Bold,
+            &format!(
+                "{} ({page}/{pages})",
+                self.text("apt_plugin_list", "Plugin list")
+            ),
         );
-        for plugin in remote.iter().skip((page - 1) * 15).take(15) {
-            let state = local.iter().find(|p| p["name"] == plugin.name());
-            let icon = match state.and_then(|p| p["state"].as_str()) {
-                Some("enabled") => "🟢",
-                Some("disabled") => "🔘",
-                Some("failed") => "🔴",
-                _ => "⚪",
-            };
-            text.push_str(&format!(
-                "\n{icon} {}\n  · {}\n",
-                plugin.name(),
-                plugin.description()
+        text.push("\n\n");
+        text.span(TextStyle::ExpandableBlockquote, |quote| {
+            for plugin in remote.iter().skip((page - 1) * 15).take(15) {
+                let state = local.iter().find(|p| p["name"] == plugin.name());
+                let icon = match state.and_then(|p| p["state"].as_str()) {
+                    Some("enabled") => "🟢",
+                    Some("disabled") => "🔘",
+                    Some("failed") => "🔴",
+                    _ => "⚪️",
+                };
+                quote.push(icon);
+                quote.push(" ");
+                quote.styled(TextStyle::Code, plugin.name());
+                quote.push("\n  · ");
+                quote.push(plugin.description());
+                quote.push("\n");
+            }
+            quote.push(&format!(
+                "\n🟢: {}, 🔘: {}, 🔴: {}, ⚪️: {}.",
+                self.text("apt_plugin_running", "running"),
+                self.text("apt_disable", "disabled"),
+                self.text("apt_plugin_failed", "failed"),
+                self.text("apt_plugin_not_installed", "not installed")
             ));
-        }
-
-        text.push_str(&format!(
-            "\n🟢: {}, 🔘: {}, 🔴: {}, ⚪: {}.\n",
-            self.text("apt_plugin_running", "running"),
-            self.text("apt_disable", "disabled"),
-            self.text("apt_plugin_failed", "failed"),
-            self.text("apt_plugin_not_installed", "not installed")
-        ));
+        });
+        text.push("\n");
         let next = format!("{} list {}", self.example(), page % pages + 1);
-        text.push_str(
-            &self
-                .text(
-                    "apt_plugin_list_des",
-                    "For example, use {command} to select a page.",
-                )
-                .replace("{command}", &next),
-        );
+        let mut hint = self
+            .text(
+                "apt_plugin_list_des",
+                "For example, use {command} to select a page.",
+            )
+            .split("{command}");
+        text.push(hint.next().unwrap_or_default());
+        for part in hint {
+            text.styled(TextStyle::Code, &next);
+            text.push(part);
+        }
         Ok(text)
     }
 
-    async fn search(&self, pattern: &str) -> Result<String> {
+    async fn search(&self, pattern: &str) -> Result<FormattedText> {
         let rows = available::list(self.runtime.root(), &self.catalog, Some(pattern)).await?;
         if rows.is_empty() {
-            return Ok(self.not_found());
+            return Ok(self.not_found().into());
         }
-        let matches: Vec<_> = rows
-            .iter()
-            .map(|r| format!("{} / {}\n  {}", r.name(), r.version(), r.description()))
-            .collect();
-        Ok(format!(
-            "{}:\n\n{}",
-            self.text("apt_search_result_hint", "Search results"),
-            matches.join("\n\n")
-        ))
+        let mut text = FormattedText::from(self.text("apt_search_result_hint", "Search results"));
+        text.push(":");
+        for row in rows {
+            text.push("\n\n");
+            text.styled(TextStyle::Code, row.name());
+            text.push(" / ");
+            text.styled(TextStyle::Code, &row.version());
+            text.push("\n  ");
+            text.push(row.description());
+        }
+        Ok(text)
     }
 
-    async fn show(&self, name: &str) -> Result<String> {
+    async fn show(&self, name: &str) -> Result<FormattedText> {
         let Some(p) = available::lookup(self.runtime.root(), &self.catalog, name).await? else {
-            return Ok(self.not_found());
+            return Ok(self.not_found().into());
         };
-        let mut text = format!(
-            "{}: {}\n{}: Ver {}\n{}: {}",
-            self.text("apt_plugin_name", "Plugin name"),
-            p.name(),
-            self.text("apt_plugin_ver", "Version"),
-            p.version(),
-            self.text("apt_plugin_source", "Source"),
-            p.source(&self.catalog),
-        );
+        let mut text = FormattedText::from(self.text("apt_plugin_name", "Plugin name"));
+        text.push(": ");
+        text.styled(TextStyle::Code, p.name());
+        text.push(&format!("\n{}: ", self.text("apt_plugin_ver", "Version")));
+        text.styled(TextStyle::Code, &format!("Ver {}", p.version()));
+        text.push(&format!("\n{}: ", self.text("apt_plugin_source", "Source")));
+        let source = p.source(&self.catalog);
+        if source.starts_with("https://") || source.starts_with("http://") {
+            text.styled(TextStyle::TextLink(source.to_owned()), source);
+        } else {
+            text.push(source);
+        }
         if let available::Offer::Python(legacy) = &p {
+            for (label, value) in [
+                (self.text("apt_plugin_section", "Section"), &legacy.section),
+                (
+                    self.text("apt_plugin_maintainer", "Maintainer"),
+                    &legacy.maintainer,
+                ),
+                (self.text("apt_plugin_size", "Size"), &legacy.size),
+            ] {
+                text.push(&format!("\n{label}: "));
+                text.styled(TextStyle::Code, value);
+            }
             let support = if legacy.supported {
                 self.text("apt_search_supporting", "supported")
             } else {
                 self.text("apt_search_not_supporting", "unsupported")
             };
-            text.push_str(&format!(
-                "\n{}: {}\n{}: {}\n{}: {}\n{}: {}",
-                self.text("apt_plugin_section", "Section"),
-                legacy.section,
-                self.text("apt_plugin_maintainer", "Maintainer"),
-                legacy.maintainer,
-                self.text("apt_plugin_size", "Size"),
-                legacy.size,
-                self.text("apt_plugin_support", "Support"),
-                support,
+            text.push(&format!(
+                "\n{}: {support}",
+                self.text("apt_plugin_support", "Support")
             ));
         }
-        text.push_str(&format!(
-            "\n{}: {}",
-            self.text("apt_plugin_des_short", "Description"),
-            p.description()
+        text.push(&format!(
+            "\n{}: ",
+            self.text("apt_plugin_des_short", "Description")
         ));
+        text.push(p.description());
         Ok(text)
     }
 
@@ -669,19 +715,17 @@ impl Apt<'_> {
         })
     }
 
-    async fn install_document(&self) -> Result<String> {
+    async fn install_document(&self) -> Result<FormattedText> {
         let host = crate::user_commands::Managed(self.runtime.transport.as_ref());
         let Some((filename, bytes)) =
             pagermaid_user_commands::read_package_document(self.event, &host).await?
         else {
-            return Ok(self
-                .text("apt_no_py", "Select a plugin attachment.")
-                .to_owned());
+            return Ok(self.text("apt_no_py", "Select a plugin attachment.").into());
         };
         self.install_snapshot(&filename, bytes).await
     }
 
-    async fn install_snapshot(&self, filename: &str, bytes: Vec<u8>) -> Result<String> {
+    async fn install_snapshot(&self, filename: &str, bytes: Vec<u8>) -> Result<FormattedText> {
         use crate::package_exchange::{self, ArchiveOffer};
 
         let root = self.runtime.root();
@@ -742,25 +786,26 @@ impl Apt<'_> {
             name
         };
         self.runtime.activate_packages(changes, false).await?;
-        Ok(format!(
-            "{}\n\n{} {name} {}",
-            self.title(),
+        let mut text = self.heading();
+        text.push(&format!(
+            "\n\n{} {name} {}",
             self.text("apt_plugin", "Plugin"),
             self.text("apt_installed", "installed")
-        ))
+        ));
+        Ok(text)
     }
 
-    async fn update_all(&self) -> Result<String> {
+    async fn update_all(&self) -> Result<FormattedText> {
         let names = available::update_candidates(self.runtime.root(), &self.catalog).await?;
 
         if names.is_empty() {
-            return Ok(self.no_versions());
+            return Ok(self.no_versions().into());
         }
         let refs = names.iter().map(String::as_str).collect::<Vec<_>>();
         self.install_locked(&refs, true).await
     }
 
-    async fn install_locked(&self, names: &[&str], update: bool) -> Result<String> {
+    async fn install_locked(&self, names: &[&str], update: bool) -> Result<FormattedText> {
         let mut changes = Changes::default();
         let mut installed = Vec::new();
         let mut failed = Vec::new();
@@ -800,51 +845,64 @@ impl Apt<'_> {
         }
         // Historical batch installs keep independent successes. An update batch
         // publishes one coherent generation or restores all its previous versions.
+        let mut text = self.heading();
         if update && !failed.is_empty() {
             drop(changes);
-            return Ok(format!(
-                "{}\n{}: {}",
-                self.title(),
+            text.push(&format!(
+                "\n{}: {}",
                 self.text("apt_update_failed", "Update failed"),
                 failed.join(", "),
             ));
+            return Ok(text);
         }
         self.runtime.activate_packages(changes, false).await?;
 
-        let mut lines = vec![self.title().to_owned()];
         if !installed.is_empty() {
             let label = if update {
                 self.text("apt_updated", "Updated")
             } else {
                 self.text("apt_install_success", "Installed")
             };
-            lines.push(format!("{label}: {}", installed.join(", ")));
+            text.push(&format!("\n{label}: {}", installed.join(", ")));
         }
         if !failed.is_empty() {
-            lines.push(format!(
-                "{} {}",
+            text.push(&format!(
+                "\n{} {}",
                 self.text("apt_not_found", "Unavailable:"),
                 failed.join(", ")
             ));
         }
         if !current.is_empty() {
             if update && installed.is_empty() && failed.is_empty() {
-                lines.push(
-                    self.text(
-                        "apt_loading_from_online_but_nothing_need_to_update",
-                        "All plugins are current.",
-                    )
-                    .to_owned(),
-                );
+                text.push("\n");
+                self.push_no_updates(&mut text);
             } else {
-                lines.push(format!(
-                    "{} {}",
+                text.push(&format!(
+                    "\n{} {}",
                     self.text("apt_no_update", "Already current:"),
                     current.join(", ")
                 ));
             }
         }
-        Ok(lines.join("\n"))
+        Ok(text)
+    }
+
+    fn push_no_updates(&self, text: &mut FormattedText) {
+        // Only the localized notice contains Markdown emphasis. Package names
+        // and catalog descriptions are appended literally at their call sites.
+        let mut rest = self.text(
+            "apt_loading_from_online_but_nothing_need_to_update",
+            "**All plugins are current.**",
+        );
+        while let Some((prefix, marked)) = rest.split_once("**") {
+            let Some((bold, suffix)) = marked.split_once("**") else {
+                break;
+            };
+            text.push(prefix);
+            text.styled(TextStyle::Bold, bold);
+            rest = suffix;
+        }
+        text.push(rest);
     }
 
     async fn change_local(&self, selector: &str, handler: &str) -> Result<String> {
@@ -920,9 +978,8 @@ impl Apt<'_> {
     }
 
     async fn upload(&self, filename: &str, bytes: &[u8]) -> Result<()> {
-        let name = pagermaid_user_commands::package_document_stem(filename)
+        pagermaid_user_commands::package_document_stem(filename)
             .context("invalid package document name")?;
-        let caption = format!("{}\n\n{name}", self.title());
         self.runtime
             .transport
             .invoke(
@@ -930,30 +987,31 @@ impl Apt<'_> {
                     .response(self.text("apt_uploading", "Uploading plugin…")),
             )
             .await?;
-        pagermaid_user_commands::send_package_document(
+        pagermaid_user_commands::send_titled_package_document(
             self.event,
             &crate::user_commands::Managed(self.runtime.transport.as_ref()),
             filename,
             bytes,
-            &caption,
+            self.title(),
         )
         .await
     }
 
-    async fn sources(&self, args: &[&str]) -> Result<String> {
-        let urls = available::source_urls(&self.catalog);
+    async fn sources(&self, args: &[&str]) -> Result<FormattedText> {
         if args.is_empty() || args == ["list"] {
-            return Ok(format!(
-                "{}\n\n{}",
-                self.text("apt_source_header", "Plugin sources"),
-                urls.join("\n")
-            ));
+            let mut text = FormattedText::from(self.text("apt_source_header", "Plugin sources"));
+            text.push("\n");
+            for url in available::source_urls(&self.catalog) {
+                text.push("\n");
+                text.styled(TextStyle::TextLink(url.clone()), &url);
+            }
+            return Ok(text);
         }
         let (add, url, requested) = match args {
             ["add", url] => (true, *url, None),
             ["add", url, kind @ ("pyro" | "modify" | "native")] => (true, *url, Some(*kind)),
             ["del", url] => (false, *url, None),
-            _ => return Ok(self.argument_error()),
+            _ => return Ok(self.argument_error().into()),
         };
         let changed = if add {
             available::add_source(self.runtime.root(), &self.catalog, url, requested).await
@@ -966,7 +1024,7 @@ impl Apt<'_> {
                 self.runtime.record(format!("apt source: {error:#}"));
                 return Ok(self
                     .text("apt_source_add_invalid", "Invalid or empty catalog.")
-                    .to_owned());
+                    .into());
             }
         };
         Ok(match (add, changed) {
@@ -975,7 +1033,7 @@ impl Apt<'_> {
             (false, true) => self.text("apt_source_del_success", "Removed source."),
             (false, false) => self.text("apt_source_del_failed", "No such custom source."),
         }
-        .to_owned())
+        .into())
     }
 }
 

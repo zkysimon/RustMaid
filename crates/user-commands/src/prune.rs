@@ -48,7 +48,7 @@ impl Command<'_> {
     }
 
     fn own_message(&self, m: &t::Message) -> bool {
-        if !m.out || m.post {
+        if !self.outgoing_message(m) || m.post {
             return false;
         }
         match &m.from_id {

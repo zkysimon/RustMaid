@@ -2566,6 +2566,7 @@ dependencies = [
 name = "pagermaid-model"
 version = "2.0.0-alpha.1"
 dependencies = [
+ "grammers-tl-types",
  "serde",
  "serde_json",
 ]
@@ -2633,6 +2634,7 @@ dependencies = [
  "grammers-session",
  "libsql",
  "pagermaid-model",
+ "pagermaid-router",
  "rand 0.9.5",
  "rpassword",
  "serde",

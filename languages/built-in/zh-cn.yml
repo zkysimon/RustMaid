@@ -417,6 +417,8 @@ fbcon_caption: 绑定的帧缓冲区的屏幕截图。
 fbcon_error: 出错了呜呜呜 ~ 由于发生意外错误，导致文件生成失败。请确保已安装 apt 包 fbcat 和 imagemagick，且你的机器有显卡。
 ## status
 status_des: 输出 RustMaid 的运行状态。
+status_runtime: "运行环境"
+status_process_system: "进程 / 系统"
 status_online: 在线
 status_offline: 离线
 status_hint: RustMaid 运行状态
@@ -427,6 +429,14 @@ status_python: Python 版本
 status_telethon: Telethon 版本
 status_pyrogram: Pyrogram 版本
 status_pgm: RustMaid 版本
+status_uptime_year: "{count}年"
+status_uptime_years: "{count}年"
+status_uptime_month: "{count}个月"
+status_uptime_months: "{count}个月"
+status_uptime_day: "{count}天"
+status_uptime_days: "{count}天"
+status_uptime_separator: ""
+status_uptime_under_day: "不足1天"
 status_uptime: 运行时间
 status_cpu: "CPU 使用率"
 status_ram: "内存 使用率"

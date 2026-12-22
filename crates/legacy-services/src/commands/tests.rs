@@ -247,6 +247,7 @@ fn check_clock_language_and_status<'py>(
         ("backup", "recovery", "recovery", message_only, ""),
         ("clock", "time", "time", message_only, "JP"),
         ("help", "lang_change", "lang", message_only, "en"),
+        ("status", "status", "status", message_only, ""),
         ("status", "sysinfo", "sysinfo", message_only, ""),
         ("status", "stats", "stats", with_client, ""),
         (

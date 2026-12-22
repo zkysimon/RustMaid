@@ -3,6 +3,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+use pagermaid_services::StatusSnapshot;
 use serde_json::{json, Value};
 
 pub struct Health {
@@ -56,6 +57,14 @@ impl Health {
 
     pub fn recovered_worker(&self) {
         self.recovered_workers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn status_snapshot(&self) -> StatusSnapshot {
+        StatusSnapshot {
+            connected: self.connected.load(Ordering::Relaxed),
+            uptime_seconds: pagermaid_services::PROCESS_STARTED.elapsed().as_secs(),
+            telegram_tl_layer: pagermaid_telegram::TL_LAYER,
+        }
     }
 
     pub fn snapshot(&self) -> Value {

@@ -31,6 +31,22 @@ impl Transport for Mock {
 fn event(text: &str) -> Event {
     serde_json::from_value(json!({"id":13,"chat_id":-7,"sender_id":3,"outgoing":true,"kind":"message","topic_id":2,"text":text,"raw":{"self_id":3}})).unwrap()
 }
+
+fn spans(action: &Action, kind: &str) -> Vec<String> {
+    let units: Vec<_> = action.text.encode_utf16().collect();
+    action.extra["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entity| entity["type"] == kind)
+        .map(|entity| {
+            let start = entity["offset"].as_u64().unwrap() as usize;
+            let length = entity["length"].as_u64().unwrap() as usize;
+            String::from_utf16(&units[start..start + length]).unwrap()
+        })
+        .collect()
+}
+
 fn command(id: u64, method: &str, parts: &[&str], stage: bool) -> Action {
     Action {
         op: "pagermaid.command".into(),
@@ -234,25 +250,31 @@ async fn configured_feeds_drive_catalog_reads_source_changes_batch_install_updat
         spelling: "packages",
     };
     let sources = initial.sources(&[]).await?;
-    assert!(sources.contains(&format!("{base}/modify/")));
-    assert!(!sources.contains("[modify]"));
+    assert!(sources.as_str().contains(&format!("{base}/modify/")));
+    assert!(!sources.as_str().contains("[modify]"));
     let extra = format!("{base}/extra");
     assert!(initial
         .sources(&["add", &extra, "modify"])
         .await?
+        .as_str()
         .contains("Added"));
     let apt = Apt {
         catalog: Catalog::new(root.path())?,
         ..initial
     };
     let matches = apt.search("same").await?;
-    assert_eq!(matches.matches("same /").count(), 1);
-    assert!(!matches.contains("pyro:") && !matches.contains("modify:"));
+    assert_eq!(matches.as_str().matches("same /").count(), 1);
+    assert!(!matches.as_str().contains("pyro:") && !matches.as_str().contains("modify:"));
     assert!(apt
         .show("modify:same")
         .await?
+        .as_str()
         .contains(&format!("{base}/modify/")));
-    assert!(apt.list(&["1"]).await?.contains("-packages list 1"));
+    assert!(apt
+        .list(&["1"])
+        .await?
+        .as_str()
+        .contains("-packages list 1"));
     assert_eq!(apt.command("apt.show", &["one", "two"], true).await?, None);
     assert!(apt
         .catalog
@@ -278,10 +300,13 @@ async fn configured_feeds_drive_catalog_reads_source_changes_batch_install_updat
         event: &ev,
     };
     for client in [&apt, &comma] {
-        assert!(client
-            .install_snapshot("same.py", b"# inert modify sample\n".to_vec())
-            .await?
-            .contains("same"));
+        let installed = ev.formatted_response(
+            client
+                .install_snapshot("same.py", b"# inert modify sample\n".to_vec())
+                .await?,
+        );
+        assert!(installed.text.contains("same"));
+        assert_eq!(spans(&installed, "bold"), [client.title()]);
         let (selected, _) = client.catalog.installed_file("same").await?;
         assert_eq!(selected.origin.unwrap().dialect, Dialect::Modify);
         assert!(client
@@ -300,10 +325,17 @@ async fn configured_feeds_drive_catalog_reads_source_changes_batch_install_updat
         assert_eq!(selected.origin.unwrap().dialect, Dialect::Pyro);
         client.change_local("tie", "apt.remove").await?;
     }
-    let result = apt
-        .install_locked(&["modify:same", "missing", "extra"], false)
-        .await?;
-    assert!(result.contains("same") && result.contains("extra") && result.contains("missing"));
+    let result = ev.formatted_response(
+        apt.install_locked(&["modify:same", "__missing__", "extra"], false)
+            .await?,
+    );
+    assert!(
+        result.text.contains("same")
+            && result.text.contains("extra")
+            && result.text.contains("__missing__")
+    );
+    assert_eq!(result.extra["entities"].as_array().unwrap().len(), 1);
+    assert_eq!(spans(&result, "bold"), [apt.title()]);
     assert_eq!(
         fs::read(root.path().join("plugins/same.py"))?,
         b"# inert modify sample\n"
@@ -311,7 +343,7 @@ async fn configured_feeds_drive_catalog_reads_source_changes_batch_install_updat
     assert_eq!(apt.export().await?, "-packages install extra same");
     let versions = root.path().join("plugins/version.json");
     fs::write(&versions, r#"{"extra":1,"same":1}"#)?;
-    assert!(apt.update_all().await?.contains("same"));
+    assert!(apt.update_all().await?.as_str().contains("same"));
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(&versions)?)?["same"],
         2.0
@@ -341,7 +373,11 @@ async fn configured_feeds_drive_catalog_reads_source_changes_batch_install_updat
         apt.change_local("pm:component", "apt.enable").await?,
         "Plugin component enabled"
     );
-    assert!(apt.sources(&["del", &extra]).await?.contains("Removed"));
+    assert!(apt
+        .sources(&["del", &extra])
+        .await?
+        .as_str()
+        .contains("Removed"));
     assert!(!Catalog::new(root.path())?
         .sources()
         .iter()
@@ -451,19 +487,88 @@ fn quoted_package_names_preserve_owner_selection_and_batch_boundaries() {
 }
 
 #[tokio::test]
+async fn help_status_source_and_literal_export_reach_the_original_topic() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let instance = Instance::open(root.path())?;
+    let plugins = root.path().join("plugins");
+    let name = "📦 `two words`";
+    fs::write(plugins.join(format!("{name}.py.disabled")), b"# disabled\n")?;
+    fs::write(plugins.join("version.json"), json!({(name): 1}).to_string())?;
+    let rpc = Arc::new(Mock::default());
+    let runtime = Runtime::open(instance, None, rpc.clone())?;
+    let language = runtime.builtins.services().language()?;
+    runtime.start_plugins().await?;
+    let forum = -1_000_000_000_042;
+    for command in ["help", "status", "source list", "export"] {
+        runtime
+            .dispatch(Event {
+                chat_id: forum,
+                ..event(&format!(",apt {command}"))
+            })
+            .await?;
+    }
+    runtime.close_plugins().await?;
+    let actions = rpc.0.lock().unwrap();
+    let [help, status, sources, export] = actions.as_slice() else {
+        bail!("expected one edit for each apt command");
+    };
+    for action in actions.iter() {
+        assert_eq!(
+            (action.op.as_str(), action.chat_id, action.message_id),
+            ("edit", forum, Some(13))
+        );
+        assert_eq!(action.extra["topic_id"], 2);
+    }
+    assert_eq!(
+        spans(help, "bold"),
+        [language.text("apt_name", "RustMaid Plugins Manager")]
+    );
+    let usage = spans(help, "code");
+    assert_eq!(usage.len(), 1);
+    assert!(usage[0].starts_with(",apt ") && usage[0].contains("export"));
+    assert_eq!(
+        spans(status, "bold"),
+        [language.text("apt_plugin_list", "Plugin list")]
+    );
+    assert_eq!(
+        spans(status, "code"),
+        [
+            language.text("apt_no_running_plugins", "None"),
+            language.text("apt_no_load_failed_plugins", "None"),
+        ]
+    );
+    assert!(status.text.contains(name));
+    assert_eq!(sources.extra["no_webpage"], true);
+    assert_eq!(
+        spans(sources, "text_link"),
+        available::source_urls(&Catalog::new(root.path())?)
+    );
+    assert_eq!(export.text, format!(",apt install \"{name}\""));
+    assert_eq!(export.extra, json!({"topic_id":2}));
+    Ok(())
+}
+
+#[tokio::test]
 async fn paginated_catalog_uses_each_public_name_once_and_preserves_the_command_alias() -> Result<()>
 {
     let root = tempfile::tempdir()?;
     let instance = Instance::open(root.path())?;
+    const NAME: &str = "item16🧩`name`";
+    const DESCRIPTION: &str = "🌐 **literal** <b>text</b> [site](https://example.org/)";
     let (base, server) = serve(|path| {
         if !matches!(path, "/a/list.json" | "/b/list.json") {
             return None;
         }
         let rows: Vec<_> = (1..=16)
             .map(|i| {
+                let name = if i == 16 {
+                    NAME.to_owned()
+                } else {
+                    format!("item{i:02}")
+                };
                 json!({
-                    "name":format!("item{i:02}"),"version":1,"supported":true,
-                    "section":"test","maintainer":"owner","size":"tiny",
+                    "name":name,"version":1,"supported":true,"des_short":DESCRIPTION,
+                    "section":"test","maintainer":"`owner`","size":"tiny",
                 })
             })
             .collect();
@@ -487,19 +592,38 @@ async fn paginated_catalog_uses_each_public_name_once_and_preserves_the_command_
         spelling: "packages",
     };
     let first = manager.list(&[]).await?;
-    assert!(first.contains("(1/2)") && first.contains("-packages list 2"));
-    assert!(first.contains("item15") && !first.contains("item16"));
-    let second = manager.list(&["2"]).await?;
-    assert!(second.contains("(2/2)") && second.contains("-packages list 1"));
-    assert!(second.contains("item16") && !second.contains("item15"));
+    assert!(first.as_str().contains("(1/2)") && first.as_str().contains("-packages list 2"));
+    assert!(first.as_str().contains("item15") && !first.as_str().contains(NAME));
+    let second = ev.formatted_response(manager.list(&["2"]).await?);
+    assert_eq!(spans(&second, "bold"), ["Plugin list (2/2)"]);
+    assert!(!second.text.contains("item15"));
+    let quotes = spans(&second, "expandable_blockquote");
+    assert_eq!(quotes.len(), 1);
+    assert!(quotes[0].starts_with(&format!("⚪️ {NAME}\n  · {DESCRIPTION}\n")));
+    assert!(quotes[0].ends_with("⚪️: not installed."));
+    let code = spans(&second, "code");
+    assert!(code.iter().any(|s| s == NAME));
+    assert_eq!(code.last().unwrap(), "-packages list 1");
+    assert!(spans(&second, "text_link").is_empty());
+
+    let search = ev.formatted_response(manager.search("^ITEM16").await?);
+    assert_eq!(spans(&search, "code"), [NAME, "1.0"]);
+    assert!(search.text.ends_with(DESCRIPTION));
+    assert_eq!(search.extra["entities"].as_array().unwrap().len(), 2);
+    let show = ev.formatted_response(manager.show(&format!("pyro:{NAME}")).await?);
     assert_eq!(
-        manager
-            .search("^ITEM16$")
-            .await?
-            .matches("item16 /")
-            .count(),
-        1
+        spans(&show, "code"),
+        [NAME, "Ver 1.0", "test", "`owner`", "tiny"]
     );
+    let source = format!("{base}/a/");
+    assert_eq!(spans(&show, "text_link"), [source.as_str()]);
+    assert!(show.extra["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["url"] == source));
+    assert!(show.text.ends_with(DESCRIPTION));
+    assert_eq!(show.extra["entities"].as_array().unwrap().len(), 6);
     server.abort();
     Ok(())
 }

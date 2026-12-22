@@ -20,6 +20,7 @@ mod console;
 mod error;
 mod events;
 mod legacy_session;
+mod rich_messages;
 mod session;
 #[cfg(test)]
 mod session_tests;

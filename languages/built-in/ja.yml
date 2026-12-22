@@ -417,6 +417,8 @@ fbcon_caption: Ascreenshot of the bound frame buffer。
 fbcon_error: Something went wrong - The file generation failed due to an unexpected error。 Please make sure that the apt packages fbcat and imagemagick have been installed, and your machine has a graphics card。
 ## status
 status_des: Output the running status of RustMaid.
+status_runtime: "実行環境"
+status_process_system: "プロセス / システム"
 status_online: online
 status_offline: off行
 status_hint: RustMaid running status
@@ -427,6 +429,14 @@ status_python: Python version
 status_telethon: Telethon version
 status_pyrogram: Pyrogram version
 status_pgm: RustMaid version
+status_uptime_year: "{count}年"
+status_uptime_years: "{count}年"
+status_uptime_month: "{count}か月"
+status_uptime_months: "{count}か月"
+status_uptime_day: "{count}日"
+status_uptime_days: "{count}日"
+status_uptime_separator: ""
+status_uptime_under_day: "1日未満"
 status_uptime: Uptime
 status_cpu: "CPU 使用率"
 status_ram: "RAM 使用率"

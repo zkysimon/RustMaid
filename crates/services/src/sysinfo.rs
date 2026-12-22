@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use pagermaid_model::{FormattedText, TextStyle};
 use sysinfo::{CpuRefreshKind, System};
 
 use crate::i18n::Catalog;
@@ -26,7 +27,7 @@ fn usage(used: u64, total: u64) -> String {
     format!("{} / {}{ratio}", bytes(used), bytes(total))
 }
 
-pub(crate) fn render(data: &Path, language: &Catalog) -> String {
+pub(crate) fn render(data: &Path, language: &Catalog) -> FormattedText {
     let mut system = System::new();
     system.refresh_cpu_list(CpuRefreshKind::nothing());
     system.refresh_memory();
@@ -98,5 +99,7 @@ pub(crate) fn render(data: &Path, language: &Catalog) -> String {
             );
         }
     }
-    lines.join("\n")
+    let mut text = FormattedText::new();
+    text.styled(TextStyle::Code, &lines.join("\n"));
+    text
 }

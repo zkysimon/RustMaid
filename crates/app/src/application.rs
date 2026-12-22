@@ -3,6 +3,8 @@ mod apt;
 mod apt_cli;
 pub(crate) mod backup;
 mod framework;
+#[cfg(test)]
+mod status_tests;
 mod system;
 mod update;
 mod web_lifecycle;
@@ -768,15 +770,11 @@ impl Invoke for ActiveCallbacks<'_> {
                     .manage(handler, event)
                     .await?
             }
-            BUILTINS if registration["command"] == "status" && arguments.trim() == "health" => {
+            BUILTINS if handler == "status" => {
+                let snapshot = self.runtime.health.status_snapshot();
                 self.runtime
                     .builtins
-                    .status_health(
-                        event,
-                        arguments,
-                        &self.generation.commands,
-                        self.runtime.health_details().await,
-                    )
+                    .status(event, arguments, &self.generation.commands, snapshot)
                     .await?
             }
             BUILTINS

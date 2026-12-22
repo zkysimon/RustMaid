@@ -87,8 +87,13 @@ async fn mixed_updates_keep_origin_state_and_generation_through_rollback_and_ret
     assert!(first
         .sources(&["add", &format!("{base}/empty")])
         .await?
+        .as_str()
         .contains("Invalid"));
-    assert!(first.sources(&["add", &original]).await?.contains("Added"));
+    assert!(first
+        .sources(&["add", &original])
+        .await?
+        .as_str()
+        .contains("Added"));
 
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     let manager = apt(&runtime, &ev)?;
@@ -103,16 +108,18 @@ async fn mixed_updates_keep_origin_state_and_generation_through_rollback_and_ret
         1
     );
     let search = manager.search("^SERVICES-TEST$").await?;
-    assert_eq!(search.matches("services-test /").count(), 1);
-    assert!(search.contains("from release"));
-    assert!(manager.show(PLUGIN).await?.contains(&original));
+    assert_eq!(search.as_str().matches("services-test /").count(), 1);
+    assert!(search.as_str().contains("from release"));
+    assert!(manager.show(PLUGIN).await?.as_str().contains(&original));
     assert!(manager
         .show("alpha")
         .await?
+        .as_str()
         .contains(&format!("{base}/first/")));
     assert!(manager
         .install_locked(&[PLUGIN, "alpha"], false)
         .await?
+        .as_str()
         .contains("Installed"));
     assert_eq!(manager.export().await?, ",apt install alpha services-test");
     let document = crate::package_exchange::export(root, &manager.catalog, PLUGIN).await?;
@@ -185,13 +192,24 @@ async fn mixed_updates_keep_origin_state_and_generation_through_rollback_and_ret
     assert!(next
         .update_all()
         .await?
+        .as_str()
         .contains("Updated: alpha, services-test"));
     let upgraded = snapshots()?;
     assert_eq!(upgraded.0, native_release(2).1);
     assert_eq!(upgraded.2, b"# first release 2\n");
     assert!(!dir.join("services-test").exists() && !dir.join("alpha.py").exists());
     let generation = runtime.generation().await?;
-    assert!(next.update_all().await?.contains("All plugins are current"));
+    let localized = Apt {
+        lang: Language::load(root, Some("zh-cn")),
+        catalog: next.catalog.clone(),
+        ..next
+    };
+    let current = ev.formatted_response(localized.update_all().await?);
+    assert!(!current.text.contains("**"));
+    assert_eq!(
+        spans(&current, "bold"),
+        [localized.title(), "没有需要更新的插件。"]
+    );
     runtime.dispatch(event(",apt update")).await?;
     assert_eq!(rpc.0.lock().unwrap().len(), 1);
     assert!(Arc::ptr_eq(&generation, &runtime.generation().await?));
@@ -200,30 +218,37 @@ async fn mixed_updates_keep_origin_state_and_generation_through_rollback_and_ret
     assert!(next
         .install_locked(&["alpha"], true)
         .await?
+        .as_str()
         .contains("failed"));
     assert_eq!(fs::read(&python)?, b"# private edits\n");
     fs::write(&python, &upgraded.2)?;
     assert!(next
         .sources(&["add", &format!("{base}/other")])
         .await?
+        .as_str()
         .contains("Added"));
-    assert!(next.sources(&["del", &original]).await?.contains("Removed"));
+    assert!(next
+        .sources(&["del", &original])
+        .await?
+        .as_str()
+        .contains("Removed"));
     revision.store(3, Ordering::SeqCst);
     let switched = apt(&runtime, &ev)?;
     // Alpha stages first. Losing the installed package's source rolls it back
     // even though a newly approved source advertises an identical newer name.
     let failed = switched.update_all().await?;
-    assert!(failed.contains("failed") && failed.contains(PLUGIN));
+    assert!(failed.as_str().contains("failed") && failed.as_str().contains(PLUGIN));
     assert_eq!(snapshots()?, upgraded);
     assert!(Arc::ptr_eq(&generation, &runtime.generation().await?));
     assert!(switched
         .install_locked(&["absent"], true)
         .await?
+        .as_str()
         .contains("failed"));
 
     let sibling = dir.join("services-test.py.disabled");
     fs::write(&sibling, "# separately installed file\n")?;
-    assert_eq!(switched.status().await?.matches(PLUGIN).count(), 1);
+    assert_eq!(switched.status().await?.as_str().matches(PLUGIN).count(), 1);
     switched.change_local(PLUGIN, "apt.remove").await?;
     assert!(!dir.join("services-test.disabled").exists());
     assert_eq!(fs::read(sibling)?, b"# separately installed file\n");
@@ -282,7 +307,7 @@ async fn settings_and_source_mutations_require_the_original_owner_command() -> R
     endpoint.invoke(add_source).await?;
     assert!(available::source_urls(&Catalog::new(temp.path())?).contains(&format!("{extra}/")));
     runtime
-        .dispatch(event(",apt setting manual label two words"))
+        .dispatch(event(",apt setting manual label **two** `words`"))
         .await?;
     runtime.dispatch(event(",apt setting manual label")).await?;
     runtime
@@ -295,7 +320,8 @@ async fn settings_and_source_mutations_require_the_original_owner_command() -> R
     {
         let edits = rpc.0.lock().unwrap();
         assert_eq!(edits.len(), 4);
-        assert_eq!(edits[2].text, r#""two words""#);
+        assert_eq!(edits[2].text, r#""**two** `words`""#);
+        assert_eq!(edits[2].extra, json!({"topic_id":2}));
     }
     drop(add);
     drop(unrelated);
@@ -449,7 +475,7 @@ async fn local_distributions_round_trip_documents_update_in_place_and_keep_priva
     }
     fs::write(&program, "version = 2\n")?;
     fs::write(library.join("__init__.py"), "version = 2\n")?;
-    assert!(manager.update_all().await?.contains("Updated"));
+    assert!(manager.update_all().await?.as_str().contains("Updated"));
     let disabled = root.join("plugins/same.disabled");
     let script = root.join("plugins/script.py.disabled");
     assert_eq!(fs::read(disabled.join("__init__.py"))?, b"version = 2\n");
@@ -457,7 +483,7 @@ async fn local_distributions_round_trip_documents_update_in_place_and_keep_priva
     fs::rename(&library, root.join("unavailable"))?;
     assert_eq!(manager.export().await?, ",apt install script");
     let unavailable = manager.update_all().await?;
-    assert!(unavailable.contains("failed") && unavailable.contains("same"));
+    assert!(unavailable.as_str().contains("failed") && unavailable.as_str().contains("same"));
     assert!(!root.join("plugins/same.py").exists());
     let private = disabled.join("user-state.txt");
     fs::write(&private, "keep this state")?;
@@ -481,7 +507,7 @@ async fn install_adds_the_preferred_offer_while_update_and_remove_follow_the_ins
     let ev = event(",apt install ping");
     let manager = apt(&runtime, &ev)?;
     let before = manager.install_locked(&["ping"], true).await?;
-    assert!(before.contains("failed"));
+    assert!(before.as_str().contains("failed"));
     assert_eq!(fs::read(&legacy)?, b"# my original plugin\n");
     let native = root.join("plugins/ping");
     assert!(!native.exists());
@@ -490,8 +516,9 @@ async fn install_adds_the_preferred_offer_while_update_and_remove_follow_the_ins
     assert!(manager
         .install_locked(&["ping"], true)
         .await?
+        .as_str()
         .contains("current"));
-    assert_eq!(manager.status().await?.matches("ping").count(), 1);
+    assert_eq!(manager.status().await?.as_str().matches("ping").count(), 1);
     manager.change_local("ping", "apt.disable").await?;
     assert!(root.join("plugins/ping.disabled/plugin.toml").is_file() && legacy.is_file());
     manager.change_local("ping", "apt.remove").await?;

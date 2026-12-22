@@ -125,9 +125,11 @@ fn legacy_user_chat_roles_denials_and_owner_only_prefix_survive_restart() -> Res
     let unlisted = event("/st", false, 101, chat);
     let reply = &s.handle(&unlisted)?[0];
     assert_eq!(
-        (&reply.op, reply.chat_id, reply.message_id, &reply.extra),
-        (&"reply".to_owned(), chat, Some(17), &json!({"topic_id":9}))
+        (reply.op.as_str(), reply.chat_id, reply.message_id),
+        ("reply", chat, Some(17))
     );
+    assert_eq!(reply.extra["topic_id"], 9);
+    assert!(reply.extra["entities"].is_array());
     assert!(s.handle(&event("!!st", false, 101, chat))?.is_empty());
     assert!(s.handle(&event("/st", true, 42, chat))?.is_empty());
     assert!(s.handle(&event("/st", false, 0, chat))?.is_empty());
@@ -203,8 +205,9 @@ fn help_uses_the_selected_command_owner_before_checking_sudo_grants() -> Result<
     let list = help(",", "", &catalog)?;
     assert_eq!(
         list.lines().next().unwrap(),
-        format!("{}: flip, ping", language.text("help_list", "Commands"))
+        format!("{}:", language.text("help_list", "Commands"))
     );
+    assert_eq!(list.lines().nth(1), Some("flip, ping"));
 
     services.set_sudo_member(42, true)?;
     services.set_sudo_enabled(true)?;
@@ -222,10 +225,7 @@ fn help_uses_the_selected_command_owner_before_checking_sudo_grants() -> Result<
         help("/", "ping", &catalog)?,
         language.text("help_no_permission", "Unknown or unavailable command.")
     );
-    assert_eq!(
-        help("/", "", &catalog)?.lines().next().unwrap(),
-        format!("{}: flip", language.text("help_list", "Commands"))
-    );
+    assert_eq!(help("/", "", &catalog)?.lines().nth(1), Some("flip"));
     services.set_permission(
         "42",
         &format!("-{}", selected.permission_name().unwrap()),
@@ -237,7 +237,7 @@ fn help_uses_the_selected_command_owner_before_checking_sudo_grants() -> Result<
     );
     assert!(!help("/", "", &catalog)?
         .lines()
-        .next()
+        .nth(1)
         .unwrap()
         .contains("flip"));
     Ok(())

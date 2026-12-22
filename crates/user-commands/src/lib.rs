@@ -23,7 +23,7 @@ pub use backup::{confirm_backup_command, original_saved_text};
 pub use message::complete_saved_restart;
 pub use plugin_document::{
     is_package_component, package_document_stem, read_package_document, read_plugin_document,
-    send_package_document, send_plugin_document,
+    send_package_document, send_plugin_document, send_titled_package_document,
 };
 pub use system_log::LogChat;
 

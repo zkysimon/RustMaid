@@ -162,6 +162,7 @@ async fn system_log_document_sends_only_public_records_to_saved_messages() {
                     };
                     assert_eq!(file.name, "pagermaid.log.txt");
                     assert_eq!(req.message, "Log file of RustMaid.");
+                    assert!(req.entities.is_none());
                 }),
                 delete(vec![213]),
             ]
@@ -195,11 +196,17 @@ async fn system_log_document_sends_only_public_records_to_saved_messages() {
 
 #[tokio::test]
 async fn plugin_upload_sends_snapshot_to_original_forum_reply_and_deletes_only_the_command() {
-    for (filename, mime) in [
-        ("sample.py", "text/x-python"),
-        ("sample.tar.gz", "application/gzip"),
+    const TITLE: &str = "📦 管理器";
+    const ARCHIVE: &str = "🧩`name`.tar.gz";
+    const PLAIN: &str = "**caption** `literal`";
+    let archive_id = Arc::new(std::sync::OnceLock::new());
+    for (filename, mime, titled) in [
+        ("sample.py", "text/x-python", false),
+        (ARCHIVE, "application/gzip", false),
+        (ARCHIVE, "application/gzip", true),
     ] {
         let bytes = b"# inert package\n";
+        let archive_id = archive_id.clone();
         let host = Offline {
             steps: Mutex::new(
                 vec![
@@ -229,7 +236,29 @@ async fn plugin_upload_sends_snapshot_to_original_forum_reply_and_deletes_only_t
                         };
                         assert_eq!(file.name, filename);
                         assert_eq!(file.parts, 1);
-                        assert_eq!(req.message, "caption");
+                        if filename == ARCHIVE {
+                            assert_eq!(req.random_id, *archive_id.get_or_init(|| req.random_id));
+                        }
+                        if titled {
+                            assert_eq!(req.message, format!("{TITLE}\n\n{filename}"));
+                            // Each emoji occupies two UTF-16 units on the wire.
+                            let expected: Vec<e::MessageEntity> = vec![
+                                t::MessageEntityBold {
+                                    offset: 0,
+                                    length: 6,
+                                }
+                                .into(),
+                                t::MessageEntityCode {
+                                    offset: 8,
+                                    length: 15,
+                                }
+                                .into(),
+                            ];
+                            assert_eq!(req.entities, Some(expected));
+                        } else {
+                            assert_eq!(req.message, PLAIN);
+                            assert!(req.entities.is_none());
+                        }
                     }),
                     raw::<f::channels::DeleteMessages>(affected(), |req| {
                         assert_eq!(req.channel, channel());
@@ -240,15 +269,22 @@ async fn plugin_upload_sends_snapshot_to_original_forum_reply_and_deletes_only_t
             ),
             language: Catalog::default(),
         };
-        pagermaid_user_commands::send_package_document(
-            &event(FORUM, Some(120), Some(17)),
-            &host,
-            filename,
-            bytes,
-            "caption",
-        )
-        .await
-        .unwrap();
+        let ev = event(FORUM, Some(120), Some(17));
+        if titled {
+            pagermaid_user_commands::send_titled_package_document(
+                &ev, &host, filename, bytes, TITLE,
+            )
+            .await
+            .unwrap();
+        } else if let Some(name) = filename.strip_suffix(".py") {
+            pagermaid_user_commands::send_plugin_document(&ev, &host, name, bytes, PLAIN)
+                .await
+                .unwrap();
+        } else {
+            pagermaid_user_commands::send_package_document(&ev, &host, filename, bytes, PLAIN)
+                .await
+                .unwrap();
+        }
         assert!(host.steps.lock().unwrap().is_empty());
     }
 }
@@ -285,6 +321,15 @@ async fn package_transport_rejects_paths_unsupported_formats_and_nonowner_comman
         "sample.tar.gz",
         b"data",
         ""
+    )
+    .await
+    .is_err());
+    assert!(pagermaid_user_commands::send_titled_package_document(
+        &incoming,
+        &host,
+        "sample.tar.gz",
+        b"data",
+        "Title"
     )
     .await
     .is_err());

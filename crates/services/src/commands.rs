@@ -1,10 +1,11 @@
+mod status;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
-use pagermaid_model::{Action, Event};
+use pagermaid_model::{Action, Event, FormattedText, TextStyle};
 use pagermaid_router::{Dialect, Registration, Router, RouterConfig};
 use rusqlite::{params, Connection, TransactionBehavior};
-use serde_json::Value;
 
 use crate::{
     config,
@@ -15,6 +16,42 @@ use crate::{
 };
 
 const PLUGIN: &str = "@pagermaid";
+
+/// The live host's inputs for the in-chat status overview.
+#[derive(Clone, Copy)]
+pub struct StatusSnapshot {
+    pub uptime_seconds: u64,
+    pub connected: bool,
+    pub telegram_tl_layer: i32,
+}
+
+fn status_field(text: &mut FormattedText, label: &str, value: &str) {
+    text.push("\n");
+    text.push(label);
+    text.push(": ");
+    text.styled(TextStyle::Code, value);
+}
+
+fn ids(event: &Event) -> FormattedText {
+    let mut text = FormattedText::new();
+    for (index, (label, id)) in [
+        ("Chat", event.chat_id),
+        ("Sender", event.sender_id),
+        ("Message", event.id),
+    ]
+    .into_iter()
+    .chain(event.topic_id.map(|id| ("Topic", id)))
+    .enumerate()
+    {
+        if index > 0 {
+            text.push("\n");
+        }
+        text.styled(TextStyle::Bold, label);
+        text.push(": ");
+        text.styled(TextStyle::Code, &id.to_string());
+    }
+    text
+}
 
 struct Command {
     name: &'static str,
@@ -39,7 +76,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "status",
         permission: "modules.status",
-        usage: "[health]",
+        usage: "",
         description: "Show service status and uptime.",
     },
     Command {
@@ -134,9 +171,14 @@ fn help_fields(row: &Registration, language: &Catalog) -> (String, String) {
         return (usage.to_owned(), description.to_owned());
     };
     let original = if name == "help_raw" { "help" } else { name };
-    let usage = language
-        .text(&format!("{original}_parameters"), usage)
-        .to_owned();
+    let usage = if row.plugin == PLUGIN && original == "status" {
+        // The native overview takes no parameters, including with an old custom catalog.
+        String::new()
+    } else {
+        language
+            .text(&format!("{original}_parameters"), usage)
+            .to_owned()
+    };
     // The archived sysinfo_des names external programs. Describe the native
     // report with the actual, localized field names instead.
     let description = if row.plugin == PLUGIN && original == "sysinfo" && language.is_configured() {
@@ -233,7 +275,7 @@ impl Context<'_> {
         format!("{prefix}{name}")
     }
 
-    fn help(&self, all: bool, requested: &str) -> String {
+    fn help(&self, all: bool, requested: &str) -> FormattedText {
         let mut groups = BTreeMap::new();
         for row in self.registered {
             let Some(command) = &row.command else {
@@ -282,46 +324,91 @@ impl Context<'_> {
                 return self
                     .language
                     .text(key, "Unknown or unavailable command.")
-                    .to_owned();
+                    .into();
             };
             let (usage, description) = help_fields(row, &self.language);
             let prefix = command_example_prefix(&self.prefix, name, &self.prefixes);
-            let example = format!("{prefix}{name} {usage}");
-            let heading = self.language.text("use_method", "");
-            let mut lines = vec![if heading.is_empty() {
-                example.trim_end().to_owned()
-            } else {
-                format!("{heading}: {}", example.trim_end())
-            }];
-            if !description.is_empty() {
-                lines.push(description);
+            let mut example = format!("{prefix}{name}");
+            if !usage.is_empty() {
+                example.push(' ');
+                example.push_str(&usage);
             }
-            lines.push(format!(
-                "{}: {}",
-                self.language.text("need_permission", "Permission"),
-                permissions::permission_for(row).unwrap_or_default()
-            ));
-            return lines.join("\n");
+            let mut text = FormattedText::new();
+            text.styled(
+                TextStyle::Bold,
+                &format!("{}:", self.language.text("use_method", "Usage")),
+            );
+            text.push(" ");
+            text.styled(TextStyle::Code, &example);
+            text.push("\n");
+            text.styled(
+                TextStyle::Bold,
+                &format!("{}:", self.language.text("need_permission", "Permission")),
+            );
+            text.push(" ");
+            text.styled(
+                TextStyle::Code,
+                &permissions::permission_for(row).unwrap_or_default(),
+            );
+            if !description.is_empty() {
+                text.push("\n");
+                text.push(&description);
+            }
+            return text;
         }
         let only_plugins = !all && names.values().any(|row| !row.builtin);
-        let list: Vec<_> = names
-            .iter()
+        let mut text = FormattedText::new();
+        text.styled(
+            TextStyle::Bold,
+            &format!("{}:", self.language.text("help_list", "Commands")),
+        );
+        text.push("\n");
+        for (index, (name, _)) in names
+            .into_iter()
             .filter(|(_, row)| !only_plugins || !row.builtin)
-            .map(|(name, _)| *name)
-            .collect();
+            .enumerate()
+        {
+            if index > 0 {
+                text.push(", ");
+            }
+            text.styled(TextStyle::Code, name);
+        }
         let help = self.example("help", &self.prefixes);
         let example = if self.language.is_configured() {
             format!("\"{help} <{}>\"", self.language.text("command", "command"))
         } else {
             format!("{help} COMMAND")
         };
-        format!(
-            "{}: {}\n{} {example} {}",
-            self.language.text("help_list", "Commands"),
-            list.join(", "),
-            self.language.text("help_send", "Use"),
-            self.language.text("help_see", "for details.")
-        )
+        text.push("\n");
+        text.styled(
+            TextStyle::Bold,
+            &format!(
+                "{} {example} {}",
+                self.language.text("help_send", "Use"),
+                self.language.text("help_see", "for details.")
+            ),
+        );
+        text.push(if all { " " } else { "\n" });
+        text.styled(
+            TextStyle::TextLink("https://github.com/zkysimon/RustMaid".into()),
+            self.language.text("help_source", "🖥 Source"),
+        );
+        if !all {
+            text.push(" ");
+            text.styled(
+                TextStyle::TextLink("https://index.xtaolabs.com/".into()),
+                self.language.text("help_plugin", "🔅 Plugins"),
+            );
+            text.push(" ");
+            text.styled(
+                TextStyle::TextLink(
+                    "https://github.com/zkysimon/RustMaid/blob/main/crates/services/README.md"
+                        .into(),
+                ),
+                self.language.text("help_module", "💠 Modules"),
+            );
+        }
+        text
     }
 
     fn prefix(&self, args: &str) -> Result<String> {
@@ -369,76 +456,24 @@ impl Context<'_> {
         Ok(lines.join("\n"))
     }
 
-    fn health(&self, snapshot: &Value) -> String {
-        let Some(fields) = snapshot
-            .as_object()
-            .filter(|_| self.language.is_configured())
-        else {
-            return snapshot.to_string();
-        };
-        let mut lines = vec![self
-            .language
-            .text("status_hint", "RustMaid running status")
-            .to_owned()];
-        for (field, value) in fields {
-            let (key, display) = match (field.as_str(), value) {
-                ("connected", Value::Bool(connected)) => {
-                    let status = if *connected {
-                        self.language.text("status_online", "online")
-                    } else {
-                        self.language.text("status_offline", "offline")
-                    };
-                    ("health_connection".to_owned(), status.to_owned())
-                }
-                ("uptime_seconds", Value::Number(seconds)) => {
-                    ("status_uptime".into(), format!("{seconds} s"))
-                }
-                ("active_updates", value) => ("health_active".into(), value.to_string()),
-                // Additional host counters keep their wire names when no catalog
-                // label exists. Preserve every value from the supplied snapshot.
-                (name, value) => (format!("health_{name}"), value.to_string()),
-            };
-            lines.push(format!("{}: {display}", self.language.text(&key, field)));
-        }
-        lines.join("\n")
-    }
-
-    fn status(&self, uptime: u64) -> String {
-        let version = env!("CARGO_PKG_VERSION");
-        if !self.language.is_configured() {
-            return format!(
-                "RustMaid {version}\nUptime: {uptime} s\nRegistered handlers: {}",
-                self.registered.len()
-            );
-        }
-        let commands = self
-            .registered
-            .iter()
-            .filter(|r| r.command.is_some())
-            .count();
-        format!(
-            "{}\n{}: {version}\n{}: {}\n{}: {uptime} s\n{}: {commands}",
-            self.language.text("status_hint", "RustMaid running status"),
-            self.language.text("status_pgm", "RustMaid version"),
-            self.language.text("status_platform", "Host platform"),
-            std::env::consts::OS,
-            self.language.text("status_uptime", "Uptime"),
-            self.language.text("command", "Commands")
-        )
-    }
-
-    fn alias(&self, args: &str) -> Result<String> {
+    fn alias(&self, args: &str) -> Result<FormattedText> {
         let words: Vec<_> = args.split_whitespace().collect();
         match words.as_slice() {
-            ["list"] => Ok(if self.aliases.is_empty() {
-                "No aliases.".into()
-            } else {
-                self.aliases
-                    .iter()
-                    .map(|(from, to)| format!("{from} > {to}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }),
+            ["list"] => {
+                if self.aliases.is_empty() {
+                    return Ok(self.language.text("alias_no", "No aliases.").into());
+                }
+                let mut text =
+                    FormattedText::from(self.language.text("alias_list", "Command aliases:"));
+                text.push("\n");
+                for (from, to) in &self.aliases {
+                    text.push("\n");
+                    text.styled(TextStyle::Code, from);
+                    text.push(" > ");
+                    text.styled(TextStyle::Code, to);
+                }
+                Ok(text)
+            }
             ["set", name, spelling] => {
                 if *name == "alias" {
                     return Err(invalid(
@@ -465,7 +500,7 @@ impl Context<'_> {
                     return Err(invalid("That command spelling is already in use."));
                 }
                 config::set_alias(self.db, name, spelling)?;
-                Ok(format!("{name} > {spelling}"))
+                Ok(format!("{name} > {spelling}").into())
             }
             ["del" | "remove", name] => {
                 if self
@@ -475,7 +510,7 @@ impl Context<'_> {
                 {
                     return Err(invalid("No such alias."));
                 }
-                Ok(format!("Removed alias for {name}."))
+                Ok(format!("Removed alias for {name}.").into())
             }
             _ => Err(invalid(
                 "Usage: alias list | set COMMAND ALIAS | del COMMAND",
@@ -525,12 +560,28 @@ impl Context<'_> {
         Ok(self.event.chat_id)
     }
 
-    fn member_target(&self, explicit: Option<&str>) -> Result<i64> {
+    fn missing_member(&self, id: i64) -> FormattedText {
+        let mut text = FormattedText::new();
+        text.styled(
+            TextStyle::Italic,
+            self.language
+                .text("sudo_no", "The peer is not in the sudo list."),
+        );
+        text.push(" ");
+        text.styled(TextStyle::Code, &id.to_string());
+        text
+    }
+
+    fn update_member_policy(
+        &self,
+        explicit: Option<&str>,
+        update: impl FnOnce(i64) -> Result<String>,
+    ) -> Result<FormattedText> {
         let id = self.target(explicit)?;
         if !permissions::sudo_members(self.db)?.contains(&id) {
-            return Err(invalid("The peer is not in the sudo list."));
+            return Ok(self.missing_member(id));
         }
-        Ok(id)
+        Ok(update(id)?.into())
     }
 
     fn change_rule(&self, subject: &str, permission: &str, add: bool) -> Result<()> {
@@ -569,7 +620,7 @@ impl Context<'_> {
         Ok(())
     }
 
-    fn list_permissions(&self, subject: &str) -> Result<String> {
+    fn list_permissions(&self, subject: &str) -> Result<Vec<String>> {
         let mut stmt = self.db.prepare(
             "SELECT permission, action, effect FROM pm_policy
             WHERE subject=?1 ORDER BY permission, action, effect",
@@ -587,10 +638,18 @@ impl Context<'_> {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(entries.join(", "))
+        Ok(entries)
     }
 
-    fn sudo(&self, args: &str) -> Result<String> {
+    fn sudo_state(&self, enabled: bool) -> &str {
+        if enabled {
+            self.language.text("sudo_has_enabled", "Sudo is enabled.")
+        } else {
+            self.language.text("sudo_has_disabled", "Sudo is disabled.")
+        }
+    }
+
+    fn sudo(&self, args: &str) -> Result<FormattedText> {
         let words: Vec<_> = args.split_whitespace().collect();
         let Some((sub, rest)) = words.split_first() else {
             return Err(invalid("Use sudo list, on, off, add or remove."));
@@ -599,72 +658,145 @@ impl Context<'_> {
         match (sub.as_str(), rest) {
             ("on" | "off", []) => {
                 let on = sub == "on";
+                let was_enabled = permissions::sudo_enabled(self.db)?;
                 permissions::enable_sudo(self.db, on)?;
-                Ok(format!(
-                    "Sudo is {}.",
-                    if on { "enabled" } else { "disabled" }
-                ))
+                if was_enabled == on {
+                    return Ok(self.sudo_state(on).into());
+                }
+                let mut text = FormattedText::new();
+                let state = if on {
+                    self.language.text("sudo_enable", "Sudo is enabled.")
+                } else {
+                    self.language.text("sudo_disable", "Sudo is disabled.")
+                };
+                text.styled(TextStyle::Italic, state);
+                if permissions::sudo_members(self.db)?.is_empty() {
+                    text.push("\n");
+                    text.styled(
+                        TextStyle::Bold,
+                        self.language
+                            .text("sudo_no_sudo", "No sudo administrators have been added."),
+                    );
+                }
+                Ok(text)
             }
             ("add" | "remove", [] | [_]) => {
                 let id = self.target(rest.first().copied())?;
+                if sub == "remove" && !permissions::sudo_members(self.db)?.contains(&id) {
+                    return Ok(self.missing_member(id));
+                }
                 permissions::sudo_member(self.db, id, sub == "add")?;
-                Ok(format!("Updated sudo membership for {id}."))
+                let mut text = FormattedText::new();
+                let key = match (sub.as_str(), id > 0) {
+                    ("add", true) => "sudo_add",
+                    ("add", false) => "sudo_add_chat",
+                    (_, true) => "sudo_remove",
+                    (_, false) => "sudo_remove_chat",
+                };
+                text.styled(
+                    TextStyle::Italic,
+                    self.language.text(key, "Updated sudo membership for"),
+                );
+                text.push(" ");
+                text.styled(TextStyle::Code, &id.to_string());
+                Ok(text)
             }
             ("list", []) => {
-                let mut lines = vec![format!(
-                    "Sudo is {}.",
-                    if permissions::sudo_enabled(self.db)? {
-                        "enabled"
-                    } else {
-                        "disabled"
-                    }
-                )];
+                let mut text = FormattedText::new();
+                text.styled(
+                    TextStyle::Bold,
+                    self.language.text("sudo_list", "Sudo administrators:"),
+                );
+                text.push("\n");
+                text.push(self.sudo_state(permissions::sudo_enabled(self.db)?));
+                let members = permissions::sudo_members(self.db)?;
+                if members.is_empty() {
+                    text.push("\n");
+                    text.styled(
+                        TextStyle::Italic,
+                        self.language
+                            .text("sudo_no_one", "No sudo administrators have been added."),
+                    );
+                    return Ok(text);
+                }
                 let mut stmt = self
                     .db
                     .prepare("SELECT role FROM pm_roles WHERE subject=?1 ORDER BY role")?;
-                for id in permissions::sudo_members(self.db)? {
+                for id in members {
                     let subject = id.to_string();
                     let roles: Vec<String> = stmt
                         .query_map([&subject], |r| r.get(0))?
                         .collect::<rusqlite::Result<_>>()?;
-                    let rules = self.list_permissions(&subject)?;
-                    lines.push(
-                        format!("{id} {} {rules}", roles.join(" "))
-                            .trim_end()
-                            .to_owned(),
-                    );
+                    text.push("\n• ");
+                    text.styled(TextStyle::Code, &subject);
+                    if !roles.is_empty() {
+                        text.push(" - ");
+                        text.push(&roles.join(" "));
+                    }
+                    for rule in self.list_permissions(&subject)? {
+                        text.push("\n    • ");
+                        text.push(&rule);
+                    }
                 }
-                Ok(lines.join("\n"))
+                Ok(text)
             }
-            ("glist", [group]) => Ok(format!("{group}: {}", self.list_permissions(group)?)),
-            ("gaddu" | "gdelu" | "uaddp" | "udelp", [value] | [value, _]) => {
-                let subject = self.member_target(rest.get(1).copied())?.to_string();
-                if sub.starts_with('g') {
-                    permissions::role(self.db, &subject, value, sub == "gaddu")?;
+            ("glist", [group]) => {
+                let rules = self.list_permissions(group)?;
+                let mut text = FormattedText::new();
+                if rules.is_empty() {
+                    let empty = self
+                        .language
+                        .text("sudo_group_list_no", "No group permissions.");
+                    text.styled(TextStyle::Italic, &format!("{group}: {empty}"));
                 } else {
-                    self.change_rule(&subject, value, sub == "uaddp")?;
+                    let heading = self.language.text("sudo_group_list", "permissions:");
+                    text.styled(TextStyle::Bold, &format!("{group} {heading}"));
+                    for rule in rules {
+                        text.push("\n  • ");
+                        text.styled(TextStyle::Code, &rule);
+                    }
                 }
-                Ok(format!("Updated policy for {subject}."))
+                Ok(text)
             }
+            ("gaddu" | "gdelu" | "uaddp" | "udelp", [value] | [value, _]) => self
+                .update_member_policy(rest.get(1).copied(), |id| {
+                    let subject = id.to_string();
+                    if sub.starts_with('g') {
+                        permissions::role(self.db, &subject, value, sub == "gaddu")?;
+                    } else {
+                        self.change_rule(&subject, value, sub == "uaddp")?;
+                    }
+                    Ok(format!("Updated policy for {subject}."))
+                }),
             ("gaddp" | "gdelp", [group, name] | [group, name, _]) => {
-                self.member_target(rest.get(2).copied())?;
-                self.change_rule(group, name, sub == "gaddp")?;
-                Ok(format!("Updated policy for group {group}."))
+                self.update_member_policy(rest.get(2).copied(), |_| {
+                    self.change_rule(group, name, sub == "gaddp")?;
+                    Ok(format!("Updated policy for group {group}."))
+                })
             }
             ("grename", [old, new] | [old, new, _]) => {
-                self.member_target(rest.get(2).copied())?;
-                if !permissions::valid_field(old) || !permissions::valid_field(new) {
-                    return Err(invalid("Invalid group name."));
-                }
-                if old != new {
-                    self.db.execute("INSERT OR IGNORE INTO pm_roles SELECT subject, ?2 FROM pm_roles WHERE role=?1", params![old, new])?;
-                    self.db
-                        .execute("DELETE FROM pm_roles WHERE role=?1", [old])?;
-                    self.db.execute("INSERT OR IGNORE INTO pm_policy SELECT ?2, permission, action, effect FROM pm_policy WHERE subject=?1", params![old, new])?;
-                    self.db
-                        .execute("DELETE FROM pm_policy WHERE subject=?1", [old])?;
-                }
-                Ok(format!("Group {old} renamed to {new}."))
+                self.update_member_policy(rest.get(2).copied(), |_| {
+                    if !permissions::valid_field(old) || !permissions::valid_field(new) {
+                        return Err(invalid("Invalid group name."));
+                    }
+                    if old != new {
+                        self.db.execute(
+                            "INSERT OR IGNORE INTO pm_roles
+                             SELECT subject, ?2 FROM pm_roles WHERE role=?1",
+                            params![old, new],
+                        )?;
+                        self.db
+                            .execute("DELETE FROM pm_roles WHERE role=?1", [old])?;
+                        self.db.execute(
+                            "INSERT OR IGNORE INTO pm_policy
+                             SELECT ?2, permission, action, effect FROM pm_policy WHERE subject=?1",
+                            params![old, new],
+                        )?;
+                        self.db
+                            .execute("DELETE FROM pm_policy WHERE subject=?1", [old])?;
+                    }
+                    Ok(format!("Group {old} renamed to {new}."))
+                })
             }
             _ => Err(invalid(
                 "Invalid sudo arguments. Use help sudo to list the subcommands.",
@@ -691,17 +823,14 @@ impl Services {
         self.handle_command(event, Some((handler, arguments)), registered, None)
     }
 
-    /// Render the host's live health snapshot only after authorizing status.
-    pub fn invoke_status_health(
+    /// Supply the live host context only to an authorized status invocation.
+    pub fn invoke_status(
         &self,
         event: &Event,
         arguments: &str,
         registered: &[Registration],
-        snapshot: &Value,
+        snapshot: StatusSnapshot,
     ) -> Result<Vec<Action>> {
-        if arguments.trim() != "health" {
-            return Ok(vec![]);
-        }
         self.handle_command(
             event,
             Some(("status", arguments)),
@@ -715,7 +844,7 @@ impl Services {
         event: &Event,
         expected: Option<(&str, &str)>,
         catalog: &[Registration],
-        health: Option<&Value>,
+        snapshot: Option<StatusSnapshot>,
     ) -> Result<Vec<Action>> {
         if !permissions::eligible_message(event)
             || event.text.is_empty()
@@ -725,7 +854,9 @@ impl Services {
         }
         enum Reply {
             Unmatched,
-            Text(String),
+            Text(FormattedText),
+            Help(FormattedText),
+            Status(Catalog),
             SystemInfo(Catalog),
         }
         let mut admitted = false;
@@ -781,13 +912,10 @@ impl Services {
                 return Ok(Reply::Unmatched);
             };
             admitted = true;
-            let language = if matches!(
-                call.registration.handler.as_str(),
-                "prefix" | "help" | "help_raw" | "status" | "time" | "lang" | "sysinfo"
-            ) {
-                self.language()?
-            } else {
-                Catalog::default()
+            let handler = call.registration.handler.as_str();
+            let language = match handler {
+                "ping" | "id" => Catalog::default(),
+                _ => self.language()?,
             };
             let context = Context {
                 db,
@@ -801,32 +929,22 @@ impl Services {
                 prefix: call.prefix,
             };
             let args = call.arguments.as_str();
-            let text = match call.registration.handler.as_str() {
-                "help" | "help_raw" => context.help(call.registration.handler == "help_raw", args),
-                "status" => match health {
-                    Some(snapshot) => context.health(snapshot),
-                    None => context.status(self.0.started.elapsed().as_secs()),
-                },
+            let text = match handler {
+                "help" | "help_raw" => {
+                    return Ok(Reply::Help(context.help(handler == "help_raw", args)));
+                }
+                "status" => return Ok(Reply::Status(context.language)),
                 "time" => crate::clock::render(
                     &self.clock_settings()?,
                     args,
                     &context.language,
                     jiff::Timestamp::now(),
                 ),
-                "lang" => self.language_command(args, &context.language)?,
+                "lang" => self.language_command(args, &context.language)?.into(),
                 "sysinfo" => return Ok(Reply::SystemInfo(context.language)),
                 "ping" => "Pong!".into(),
-                "id" => {
-                    let mut text = format!(
-                        "Chat: {}\nSender: {}\nMessage: {}",
-                        event.chat_id, event.sender_id, event.id
-                    );
-                    if let Some(topic) = event.topic_id {
-                        text.push_str(&format!("\nTopic: {topic}"));
-                    }
-                    text
-                }
-                "prefix" => context.prefix(args)?,
+                "id" => ids(event),
+                "prefix" => context.prefix(args)?.into(),
                 "alias" => context.alias(args)?,
                 "sudo" => context.sudo(args)?,
                 name if name.starts_with("sudo.") => {
@@ -852,14 +970,22 @@ impl Services {
             TransactionBehavior::Deferred
         };
         let result = self.transaction(behavior, Some(true), run);
-        let text = match result {
+        let action = match result {
             Ok(Reply::Unmatched) => return Ok(vec![]),
-            Ok(Reply::Text(text)) => text,
+            Ok(Reply::Text(text)) => event.formatted_response(text),
+            Ok(Reply::Help(help)) => event.formatted_response(help).no_link_preview(),
             // OS and filesystem sampling must not hold the service database lock.
-            Ok(Reply::SystemInfo(language)) => crate::sysinfo::render(&self.0.dir, &language),
-            Err(error) if admitted && error.is::<InvalidInput>() => error.to_string(),
+            Ok(Reply::Status(language)) => {
+                event.formatted_response(status::render(&language, catalog, snapshot))
+            }
+            Ok(Reply::SystemInfo(language)) => {
+                event.formatted_response(crate::sysinfo::render(&self.0.dir, &language))
+            }
+            Err(error) if admitted && error.is::<InvalidInput>() => {
+                event.response(error.to_string())
+            }
             Err(error) => return Err(error),
         };
-        Ok(vec![event.response(text)])
+        Ok(vec![action])
     }
 }

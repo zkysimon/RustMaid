@@ -9,6 +9,7 @@ use jiff::{
     tz::{TimeZone, TimeZoneDatabase},
     Timestamp,
 };
+use pagermaid_model::{FormattedText, TextStyle};
 use serde_json::{Map, Value};
 
 use crate::i18n::Catalog;
@@ -147,7 +148,7 @@ pub(crate) fn render(
     args: &str,
     language: &Catalog,
     now: Timestamp,
-) -> String {
+) -> FormattedText {
     let argument = args.trim();
     let target = if argument.is_empty() {
         settings.region.as_deref().map(str::trim)
@@ -184,7 +185,11 @@ pub(crate) fn render(
     } else {
         format!("{label} {title}")
     };
-    format!("{heading}：\n{stamp}")
+    let mut text = FormattedText::new();
+    text.styled(TextStyle::Bold, &format!("{heading}："));
+    text.push("\n");
+    text.styled(TextStyle::Code, &stamp);
+    text
 }
 
 #[cfg(test)]
@@ -222,11 +227,21 @@ mod tests {
             ("+20", "UTC+12 time：\n2026-01-01 12:15:00 +1200"),
         ] {
             let reply = render(&cfg, arg, &english, winter);
-            assert!(reply.starts_with(expected), "{arg:?}: {reply}");
+            assert!(
+                reply.as_str().starts_with(expected),
+                "{arg:?}: {}",
+                reply.as_str()
+            );
         }
-        assert!(render(&cfg, "Britain (Uk)", &english, summer).contains("01:15:00 +0100 BST"));
-        assert!(render(&cfg, "America/New_York", &english, summer).contains("20:15:00 -0400 EDT"));
-        assert!(render(&cfg, "US", &english, winter).contains("-0500 EST"));
+        assert!(render(&cfg, "Britain (Uk)", &english, summer)
+            .as_str()
+            .contains("01:15:00 +0100 BST"));
+        assert!(render(&cfg, "America/New_York", &english, summer)
+            .as_str()
+            .contains("20:15:00 -0400 EDT"));
+        assert!(render(&cfg, "US", &english, winter)
+            .as_str()
+            .contains("-0500 EST"));
         Ok(())
     }
 
@@ -239,7 +254,7 @@ mod tests {
         };
         let instant = "2026-01-01T00:15:23.100000999Z".parse()?;
         assert_eq!(
-            render(&cfg, "UTC", &Catalog::default(), instant),
+            render(&cfg, "UTC", &Catalog::default(), instant).as_str(),
             "UTC time：\n01/01/26 00:15:23.100000 %f Thu Jan  1 00:15:23 2026"
         );
         Ok(())
@@ -251,15 +266,18 @@ mod tests {
         let instant = "2026-01-01T00:15:00Z".parse()?;
         let mut cfg = settings("Invalid/Region");
         assert_eq!(
-            render(&cfg, "", &english, instant),
+            render(&cfg, "", &english, instant).as_str(),
             "Check the configured clock region or time zone."
         );
         for arg in ["Made/Up", "../UTC", "UTC+bad", "/etc/localtime"] {
-            assert_eq!(render(&cfg, arg, &english, instant), "Invalid argument.");
+            assert_eq!(
+                render(&cfg, arg, &english, instant).as_str(),
+                "Invalid argument."
+            );
         }
         cfg.time = "%".into();
         assert_eq!(
-            render(&cfg, "UTC", &english, instant),
+            render(&cfg, "UTC", &english, instant).as_str(),
             "UTC time：\nThursday 26/01/01 00:15"
         );
         Ok(())

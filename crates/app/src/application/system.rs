@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use async_trait::async_trait;
-use pagermaid_model::{Action, Event};
+use pagermaid_model::{Action, Event, FormattedText, TextStyle};
 use pagermaid_services::{
     diagnostics,
     restart::{Receipt, Target},
@@ -195,7 +195,16 @@ impl Runtime {
             } else {
                 output
             };
-            return state.edit_diagnostic(&owner, event.response(text)).await;
+            let mut formatted = FormattedText::new();
+            let style = if text.contains('\n') {
+                TextStyle::Pre(String::new())
+            } else {
+                TextStyle::Code
+            };
+            formatted.styled(style, &text);
+            return state
+                .edit_diagnostic(&owner, event.formatted_response(formatted))
+                .await;
         }
         ensure!(
             matched.is_some(),

@@ -7,6 +7,8 @@
 ### 当前插件行为
 
 - 使用普通命令名，如 `,ping`。聊天、终端和控制台按同一插件名选取安装源、启停和更新，已启用的原生插件在命令重名时优先。整套应用使用 `-update`，插件使用 `-apt update`。[使用说明](../README.md)
+- 在收藏夹，直接发送 `,help id` 会编辑这条命令，显示用法和权限。Telegram 有时把收藏夹内本人发出的消息标为入站，RustMaid 会用当前登录账号、原始发送者和收藏来源核对。转发到收藏夹的命令文本不会触发这项补正。[收藏夹消息判断](../crates/model/src/saved_message.rs)
+- 帮助、状态和插件列表会保留粗体、行内代码及适用的链接。当前登录的 Telegram 账号有 Premium 时，可表示为富文本的正文使用 Telegram 的富消息布局。普通账号收到带格式实体的常规消息。插件说明和用户提供的文字按原文显示，`,apt export` 输出可直接复制的安装命令。[消息格式](../crates/model/src/formatted.rs) · [Telegram 发送实现](../crates/telegram/src/actions/text.rs)
 - 套接字和账号会话由主进程持有。受管插件可在已获授权的账号上下文中调用旧 Web 启停、二维码登录和管理接口。兼容函数 `login(user)` 保留单参数形式，HTTP 请求和凭据从当前请求上下文取得。真实部署域名、浏览器和 Telegram 的端到端互通仍需对应的在线账号验证。
 - 老插件的 `sh`、`eval` 相关接口提供只读版本查询、简单文本和有界算术。聊天回显限定在本人收藏夹。任意进程启动、Python 脚本执行和远程 shell 均未开放。[诊断实现](../crates/services/src/diagnostics.rs)
 - `attach_report()` 已从两个旧插件环境移除。旧日志函数只做本地记录，Sentry 和 Mixpanel 不再收集或发送事件。本人在收藏夹中可手动使用 `,send_log` 取回筛选过的运行记录。[日志回归](../crates/legacy-facade/tests/log_privacy.rs)

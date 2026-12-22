@@ -136,7 +136,10 @@ async fn stats_pages_by_the_last_peers_top_message_and_counts_unique_conversatio
         ],
     )
     .await;
-    assert_eq!(result,vec![ev.response("Conversation statistics\nTotal: 5\nPrivate chats: 1\nGroups: 1\nSupergroups: 1\nChannels: 1\nBots: 1")]);
+    assert_styled_reply(
+        &result, &ev, "Conversation statistics\nTotal: 5\nPrivate chats: 1\nGroups: 1\nSupergroups: 1\nChannels: 1\nBots: 1",
+        &[("bold", "Conversation statistics"), ("code", "5"), ("code", "1"), ("code", "1"), ("code", "1"), ("code", "1"), ("code", "1")],
+    );
 }
 
 #[tokio::test]
@@ -306,15 +309,22 @@ async fn connection_renders_home_nearest_and_country_and_propagates_errors() {
         lang.clone(),
     )
     .await;
-    assert_eq!(
-        actions,
-        vec![ev.response(format!(
-            "{}\n{}: US\n{}: 2\n{}: 4",
-            lang.text("connection_hint", ""),
+    let heading = lang.text("connection_hint", "");
+    assert_styled_reply(
+        &actions,
+        &ev,
+        &format!(
+            "{heading}\n{}: US\n{}: 2\n{}: 4",
             lang.text("connection_country", ""),
             lang.text("connection_dc", ""),
             lang.text("connection_nearest_dc", "")
-        ))]
+        ),
+        &[
+            ("bold", heading),
+            ("code", "US"),
+            ("code", "2"),
+            ("code", "4"),
+        ],
     );
     for (result, message) in [
         (Err(anyhow::anyhow!("FLOOD_WAIT_17")), "FLOOD_WAIT (17 s)"),
@@ -394,7 +404,10 @@ async fn pingdc_times_only_successful_confirmed_advertised_dcs_and_marks_failure
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(actions,vec![ev.response("Telegram RPC\nDC1: 13.000 ms\nDC2: Telegram connection failed.\nDC3: Telegram connection failed.\nDC4: Telegram request timed out.")]);
+    assert_styled_reply(
+        &actions, &ev, "Telegram RPC\nDC1: 13.000 ms\nDC2: Telegram connection failed.\nDC3: Telegram connection failed.\nDC4: Telegram request timed out.",
+        &[("bold", "Telegram RPC"), ("code", "13.000 ms"), ("code", "Telegram connection failed."), ("code", "Telegram connection failed."), ("code", "Telegram request timed out.")],
+    );
     assert!(host.script.steps.lock().unwrap().is_empty());
 }
 
@@ -413,9 +426,11 @@ async fn flood_wait_stops_dc_fanout_and_dialog_pagination_without_retry() {
             "rpc error 420: FLOOD_WAIT caused by help.getNearestDc (value: 31)"
         )),
     );
-    assert_eq!(
-        run("pingdc", &ev, "", vec![config, flood]).await,
-        vec![ev.response("Telegram RPC\nDC2: FLOOD_WAIT (31 s)")]
+    assert_styled_reply(
+        &run("pingdc", &ev, "", vec![config, flood]).await,
+        &ev,
+        "Telegram RPC\nDC2: FLOOD_WAIT (31 s)",
+        &[("bold", "Telegram RPC"), ("code", "FLOOD_WAIT (31 s)")],
     );
     assert_eq!(
         run(

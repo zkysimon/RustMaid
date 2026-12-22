@@ -13,7 +13,7 @@ base64.workspace = true
 grammers-session = { version = "=0.12.0", default-features = false }
 grammers-tl-types = "=0.12.0"
 md5 = "0.8.1"
-pagermaid-model.workspace = true
+pagermaid-model = { workspace = true, features = ["telegram-entities"] }
 pagermaid-services = { path = "../services" }
 rand = "0.9"
 serde-pickle = "1.2"

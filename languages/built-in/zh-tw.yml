@@ -417,6 +417,8 @@ fbcon_caption: 綁定的幀緩衝區的螢幕截圖。
 fbcon_error: Error！請安裝fbcat and ImageMagick
 ## status
 status_des: 輸出運行狀態
+status_runtime: "執行環境"
+status_process_system: "程序 / 系統"
 status_online: 掛在網上
 status_offline: 離線
 status_hint: 運行狀態
@@ -427,6 +429,14 @@ status_python: Python 版本
 status_telethon: Telethon 版本
 status_pyrogram: Pyrogram 版本
 status_pgm: RustMaid 版本
+status_uptime_year: "{count}年"
+status_uptime_years: "{count}年"
+status_uptime_month: "{count}個月"
+status_uptime_months: "{count}個月"
+status_uptime_day: "{count}天"
+status_uptime_days: "{count}天"
+status_uptime_separator: ""
+status_uptime_under_day: "不足1天"
 status_uptime: 運行時間
 status_cpu: "CPU 使用率"
 status_ram: "記憶體 使用率"

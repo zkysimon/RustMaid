@@ -22,7 +22,7 @@ mod sysinfo;
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -30,13 +30,17 @@ use anyhow::{anyhow, Context, Result};
 use rusqlite::{Connection, TransactionBehavior};
 
 pub use commands::{
-    builtin_registrations, command_example_prefix, localized_builtin_registrations,
+    builtin_registrations, command_example_prefix, localized_builtin_registrations, StatusSnapshot,
 };
 pub use pagermaid_router::Registration;
 pub use permissions::{
     eligible_message as accepts_builtin_event, permission_for, CommandRules, RuleQuery,
 };
 pub use storage::{now_ms, Timer};
+
+/// Monotonic origin for chat status. The native host initializes this on entry
+/// to main; standalone services initialize it on their first open.
+pub static PROCESS_STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 struct Database {
     connection: Connection,
@@ -48,7 +52,6 @@ struct Inner {
     dir: PathBuf,
     config: Mutex<config::ConfigFile>,
     routing: Mutex<Option<permissions::RoutingSnapshot>>,
-    started: Instant,
 }
 
 #[derive(Clone)]
@@ -65,6 +68,7 @@ fn invalid(message: impl Into<String>) -> anyhow::Error {
 
 impl Services {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self> {
+        LazyLock::force(&PROCESS_STARTED);
         let dir = data_dir.as_ref();
         std::fs::create_dir_all(dir).context("create RustMaid data directory")?;
         let dir = dir
@@ -86,7 +90,6 @@ impl Services {
             config: Mutex::new(config),
             dir,
             routing: Mutex::new(None),
-            started: Instant::now(),
         })))
     }
 

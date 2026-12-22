@@ -27,6 +27,7 @@ use cli::Command;
 use instance::Instance;
 
 fn main() -> Result<()> {
+    std::sync::LazyLock::force(&pagermaid_services::PROCESS_STARTED);
     let cli = self_update::entry()?;
     let command = cli.command.unwrap_or(Command::Run);
     if let Command::Update { rollback } = command {

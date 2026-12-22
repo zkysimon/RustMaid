@@ -2,7 +2,7 @@
 //! or destination IDs are accepted from a legacy caller.
 use anyhow::{ensure, Context, Result};
 use grammers_tl_types::{enums as e, functions as f, types as t};
-use pagermaid_model::Event;
+use pagermaid_model::{Event, FormattedText, TextStyle};
 
 use crate::{Command, Host};
 
@@ -184,6 +184,31 @@ pub async fn send_package_document(
     bytes: &[u8],
     caption: &str,
 ) -> Result<()> {
+    send_package(event, host, filename, bytes, caption.into()).await
+}
+
+/// Share a package with the apt heading and the literal attachment filename.
+pub async fn send_titled_package_document(
+    event: &Event,
+    host: &dyn Host,
+    filename: &str,
+    bytes: &[u8],
+    title: &str,
+) -> Result<()> {
+    let mut caption = FormattedText::new();
+    caption.styled(TextStyle::Bold, title);
+    caption.push("\n\n");
+    caption.styled(TextStyle::Code, filename);
+    send_package(event, host, filename, bytes, caption).await
+}
+
+async fn send_package(
+    event: &Event,
+    host: &dyn Host,
+    filename: &str,
+    bytes: &[u8],
+    caption: FormattedText,
+) -> Result<()> {
     let stem =
         package_document_stem(filename).context("expected a .py or .tar.gz package filename")?;
     // Preserve the historical Telegram deduplication key for .py uploads.
@@ -201,7 +226,7 @@ pub(super) async fn send_document(
     name: &str,
     mime: &str,
     bytes: &[u8],
-    caption: &str,
+    caption: impl Into<FormattedText>,
     purpose: &str,
 ) -> Result<()> {
     let cmd = Command {
@@ -217,6 +242,8 @@ pub(super) async fn send_document(
         (1..=LIMIT).contains(&bytes.len()),
         "expected a nonempty document of up to 16 MiB"
     );
+    let caption: FormattedText = caption.into();
+    let entities = caption.tl_entities()?;
     let dialog = cmd.dialog(event.chat_id).await?;
     let reply_to = cmd.destination_reply(dialog.id, cmd.reply_id()?)?;
     let id = rand::random();
@@ -285,10 +312,10 @@ pub(super) async fn send_document(
         peer: dialog.input.clone(),
         reply_to,
         media: document.into(),
-        message: caption.to_owned(),
+        message: caption.as_str().to_owned(),
         random_id: cmd.send_id(purpose, dialog.id, 0),
         reply_markup: None,
-        entities: None,
+        entities: (!entities.is_empty()).then_some(entities),
         schedule_date: None,
         schedule_repeat_period: None,
         send_as: None,

@@ -153,7 +153,7 @@ const COMMANDS: &[(&str, &[Export])] = &[
         "status",
         &[
             Export::command("sysinfo", "sysinfo", Message, Message).args(Fixed("")),
-            Export::command("status", "status", Message, Message).args(Parameters),
+            Export::command("status", "status", Message, Message).args(Fixed("")),
             Export::command("stats", "stats", ClientMessage, ClientMessage).args(Fixed("")),
             Export::command("connection", "connection", ClientMessage, Context).args(Fixed("")),
             Export::command("ping_dc", "pingdc", Message, Message).args(Fixed("")),

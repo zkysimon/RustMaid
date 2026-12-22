@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use grammers_tl_types::{enums as e, functions as f, RemoteCall, Serializable};
-use pagermaid_model::{Action, Event};
+use pagermaid_model::{Action, Event, FormattedText, TextStyle};
 use pagermaid_services::{accepts_builtin_event, i18n::Catalog, Services};
 use serde_json::{json, Value};
 use tokio::time::{timeout, Instant};
@@ -83,6 +83,13 @@ impl Failure {
 }
 
 type StatusResult<T> = std::result::Result<T, Failure>;
+
+fn status_field(out: &mut FormattedText, label: &str, value: &str) {
+    out.push("\n");
+    out.push(label);
+    out.push(": ");
+    out.styled(TextStyle::Code, value);
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -180,10 +187,13 @@ impl Command<'_> {
             "pingdc" => self.pingdc().await,
             _ => unreachable!(),
         };
-        self.response(result.unwrap_or_else(|failure| failure.text(&self.lang)))
+        match result {
+            Ok(text) => vec![self.event.formatted_response(text)],
+            Err(failure) => self.response(failure.text(&self.lang)),
+        }
     }
 
-    async fn stats(&self) -> StatusResult<String> {
+    async fn stats(&self) -> StatusResult<FormattedText> {
         let mut request = f::messages::GetDialogs {
             exclude_pinned: false,
             folder_id: None,
@@ -249,16 +259,16 @@ impl Command<'_> {
             request.offset_peer = peer;
         }
         let count = |kind| seen.values().filter(|k| **k == kind).count();
-        let mut lines = vec![
-            self.lang
-                .text("stats_hint", "Conversation statistics")
-                .to_owned(),
-            format!(
-                "{}: {}",
-                self.lang.text("stats_dialogs", "Total"),
-                seen.len() - count(Kind::Empty)
-            ),
-        ];
+        let mut out = FormattedText::new();
+        out.styled(
+            TextStyle::Bold,
+            self.lang.text("stats_hint", "Conversation statistics"),
+        );
+        status_field(
+            &mut out,
+            self.lang.text("stats_dialogs", "Total"),
+            &(seen.len() - count(Kind::Empty)).to_string(),
+        );
         for (kind, key, label) in [
             (Kind::Private, "stats_private", "Private chats"),
             (Kind::Group, "stats_group", "Groups"),
@@ -266,34 +276,49 @@ impl Command<'_> {
             (Kind::Channel, "stats_channel", "Channels"),
             (Kind::Bot, "stats_bot", "Bots"),
         ] {
-            lines.push(format!("{}: {}", self.lang.text(key, label), count(kind)));
+            status_field(
+                &mut out,
+                self.lang.text(key, label),
+                &count(kind).to_string(),
+            );
         }
         let unknown = count(Kind::Unknown);
         if unknown != 0 {
-            lines.push(format!("Unclassified: {unknown}"));
+            status_field(&mut out, "Unclassified", &unknown.to_string());
         }
-        Ok(lines.join("\n"))
+        Ok(out)
     }
 
-    async fn connection(&self) -> StatusResult<String> {
+    async fn connection(&self) -> StatusResult<FormattedText> {
         let e::NearestDc::Dc(dc) = self.status_rpc(&f::help::GetNearestDc {}, None).await?;
         if dc.this_dc <= 0 || dc.nearest_dc <= 0 {
             return Err(Failure::Unavailable);
         }
-        Ok(format!(
-            "{}\n{}: {}\n{}: {}\n{}: {}",
+        let mut out = FormattedText::new();
+        out.styled(
+            TextStyle::Bold,
             self.lang.text("connection_hint", "Connection information"),
+        );
+        status_field(
+            &mut out,
             self.lang.text("connection_country", "Country"),
-            dc.country,
+            &dc.country,
+        );
+        status_field(
+            &mut out,
             self.lang.text("connection_dc", "Connected data center"),
-            dc.this_dc,
+            &dc.this_dc.to_string(),
+        );
+        status_field(
+            &mut out,
             self.lang
                 .text("connection_nearest_dc", "Nearest data center"),
-            dc.nearest_dc
-        ))
+            &dc.nearest_dc.to_string(),
+        );
+        Ok(out)
     }
 
-    async fn pingdc(&self) -> StatusResult<String> {
+    async fn pingdc(&self) -> StatusResult<FormattedText> {
         let e::Config::Config(config) = self.status_rpc(&f::help::GetConfig {}, None).await?;
         let ids: BTreeSet<i32> = config
             .dc_options
@@ -311,7 +336,8 @@ impl Command<'_> {
         if ids.is_empty() {
             return Err(Failure::Unavailable);
         }
-        let mut lines = vec!["Telegram RPC".to_owned()];
+        let mut out = FormattedText::new();
+        out.styled(TextStyle::Bold, "Telegram RPC");
         for id in ids {
             let fallback = format!("DC{id}");
             let label = self.lang.text(&format!("pingdc_{id}"), &fallback);
@@ -324,17 +350,17 @@ impl Command<'_> {
                     } else {
                         format!("{:.3} ms", elapsed.as_secs_f64() * 1000.0)
                     };
-                    lines.push(format!("{label}: {duration}"));
+                    status_field(&mut out, label, &duration);
                 }
                 result => {
                     let failure = result.err().unwrap_or(Failure::Unavailable);
-                    lines.push(format!("{label}: {}", failure.text(&self.lang)));
+                    status_field(&mut out, label, &failure.text(&self.lang));
                     if matches!(failure, Failure::Flood(_)) {
                         break;
                     }
                 }
             }
         }
-        Ok(lines.join("\n"))
+        Ok(out)
     }
 }

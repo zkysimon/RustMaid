@@ -16,6 +16,8 @@ use serde_json::{json, Value};
 
 #[path = "offline/plugin_document.rs"]
 mod plugin_document;
+#[path = "offline/saved_messages.rs"]
+mod saved_messages;
 mod status;
 
 type Step = Box<dyn FnOnce(Action) -> Result<Value> + Send>;
@@ -39,6 +41,40 @@ impl Host for Offline {
             .unwrap_or_else(|| panic!("unexpected {} request", action.op));
         step(action)
     }
+}
+
+fn styled_parts(action: &Action) -> Vec<(&str, String)> {
+    let utf16: Vec<_> = action.text.encode_utf16().collect();
+    action.extra["entities"]
+        .as_array()
+        .expect("formatting entities")
+        .iter()
+        .map(|span| {
+            let offset = usize::try_from(span["offset"].as_u64().unwrap()).unwrap();
+            let length = usize::try_from(span["length"].as_u64().unwrap()).unwrap();
+            let text = String::from_utf16(&utf16[offset..offset + length]).unwrap();
+            (span["type"].as_str().unwrap(), text)
+        })
+        .collect()
+}
+
+fn assert_styled_reply(actions: &[Action], event: &Event, text: &str, parts: &[(&str, &str)]) {
+    let [action] = actions else {
+        panic!("expected exactly one formatted reply")
+    };
+    let expected = event.response(text);
+    assert_eq!(action.op, expected.op);
+    assert_eq!(action.chat_id, expected.chat_id);
+    assert_eq!(action.message_id, expected.message_id);
+    assert_eq!(action.extra.get("topic_id"), expected.extra.get("topic_id"));
+    assert_eq!(action.text, text);
+    assert_eq!(
+        styled_parts(action),
+        parts
+            .iter()
+            .map(|&(kind, value)| (kind, value.to_owned()))
+            .collect::<Vec<_>>()
+    );
 }
 
 fn boxed<T: Serializable>(value: T) -> Value {
@@ -455,7 +491,12 @@ async fn remove_photos_only_uses_selected_references_and_confirmed_ids() {
         ],
     )
     .await;
-    assert_eq!(actions, vec![ev.response("Removed 1 profile photo.")]);
+    assert_styled_reply(
+        &actions,
+        &ev,
+        "Removed 1 profile photo.",
+        &[("code", "Removed 1 profile photo.")],
+    );
     assert!(run("rmpfp", &ev, "0", vec![]).await[0]
         .text
         .contains("0 profile"));
@@ -495,7 +536,7 @@ async fn contact_resolution_uses_exact_peer_and_access_hash() {
             ],
         )
         .await;
-        assert_eq!(actions, vec![ev.response("Blocked user 77.")]);
+        assert_styled_reply(&actions, &ev, "Blocked user 77.", &[("code", "77")]);
     }
     let reply = event(-7, Some(11), None);
     let unblocked = run(
@@ -513,7 +554,7 @@ async fn contact_resolution_uses_exact_peer_and_access_hash() {
         ],
     )
     .await;
-    assert_eq!(unblocked, vec![reply.response("Unblocked user 77.")]);
+    assert_styled_reply(&unblocked, &reply, "Unblocked user 77.", &[("code", "77")]);
 }
 
 #[tokio::test]
@@ -1034,25 +1075,40 @@ async fn profile_uses_real_account_entities_and_falls_back_to_text_for_protected
     from_batch.access_hash = Some(987);
     ev.raw.as_mut().unwrap()["users"] =
         json!([STANDARD.encode(e::User::from(from_batch).to_bytes())]);
+    let e::users::UserFull::Full(mut profile) = full_user(77, Some(photo(28, 10)), true);
+    let e::User::User(person) = &mut profile.users[0] else {
+        unreachable!()
+    };
+    let name = "Ada 🦀 **literal**";
+    person.first_name = Some(name.into());
     let result = run(
         "profile",
         &ev,
         "77",
-        vec![raw::<f::users::GetFullUser>(
-            full_user(77, Some(photo(28, 10)), true),
-            |r| {
-                assert_eq!(
-                    r.id,
-                    e::InputUser::from(t::InputUser {
-                        user_id: 77,
-                        access_hash: 987
-                    })
-                );
-            },
-        )],
+        vec![raw::<f::users::GetFullUser>(profile.into(), |r| {
+            assert_eq!(
+                r.id,
+                e::InputUser::from(t::InputUser {
+                    user_id: 77,
+                    access_hash: 987
+                })
+            );
+        })],
     )
     .await;
     assert_eq!(result[0].op, "edit");
+    let styles = styled_parts(&result[0]);
+    assert!(styles
+        .iter()
+        .any(|(kind, value)| *kind == "code" && value == "77"));
+    assert!(styles
+        .iter()
+        .any(|(kind, value)| *kind == "text_link" && value == name));
+    assert!(result[0].extra["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|span| span["type"] == "text_link" && span["url"] == "tg://user?id=77"));
     for info in [
         "ID: 77",
         "@ada_user",
@@ -1099,6 +1155,10 @@ async fn profile_photo_caption_replies_in_the_original_forum_topic() {
                     })
                 );
                 assert!(r.message.contains("A biography"));
+                let entities = r.entities.expect("formatted photo caption");
+                assert!(entities.iter().any(|e| matches!(e, e::MessageEntity::Bold(_))));
+                assert!(entities.iter().any(|e| matches!(e, e::MessageEntity::Code(_))));
+                assert!(entities.iter().any(|e| matches!(e, e::MessageEntity::TextUrl(link) if link.url == "tg://user?id=77")));
             }),
             forum_delete(vec![213]),
         ],
@@ -1151,7 +1211,7 @@ async fn numeric_resolution_uses_authorized_dialogs_when_ambient_id_is_unknown()
         ],
     )
     .await;
-    assert_eq!(result, vec![ev.response("Blocked user 77.")]);
+    assert_styled_reply(&result, &ev, "Blocked user 77.", &[("code", "77")]);
 }
 
 #[tokio::test]

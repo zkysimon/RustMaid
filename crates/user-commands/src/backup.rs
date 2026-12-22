@@ -1,11 +1,11 @@
 use anyhow::{ensure, Context, Result};
 use grammers_tl_types::{enums as e, types as t};
-use pagermaid_model::Event;
+use pagermaid_model::{direct_saved_message, Event};
 
 use crate::{peer::marked, Command, Host};
 
 fn ordinary_owner_text(m: &t::Message, owner: i64, text: &str) -> bool {
-    m.out
+    (m.out || direct_saved_message(m, owner))
         && m.message == text
         && !m.post
         && !m.from_scheduled

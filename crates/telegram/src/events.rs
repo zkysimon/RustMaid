@@ -1,4 +1,12 @@
-use std::{collections::HashSet, sync::Arc, time::Duration, vec::IntoIter};
+use std::{
+    collections::HashSet,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+    vec::IntoIter,
+};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use grammers_client::{
@@ -10,11 +18,14 @@ use grammers_client::{
     },
     tl::{self, enums, Serializable},
 };
-use pagermaid_model::Event;
+use pagermaid_model::{direct_saved_message, Event};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{Result, TL_LAYER};
+
+#[cfg(test)]
+pub(crate) mod tests;
 
 /// Ordered updates. Move this receiver into one task and clone the account handle
 /// for handlers. Dropping a pending `next()` does not discard a staged batch.
@@ -22,6 +33,7 @@ pub struct EventReceiver {
     source: UpdatesReceiver,
     session: Arc<ErasedSession>,
     self_id: i64,
+    premium: Arc<AtomicBool>,
     batch: Option<Batch>,
 }
 
@@ -77,11 +89,17 @@ impl From<UpdateAndPeers> for Batch {
 }
 
 impl EventReceiver {
-    pub(crate) fn new(source: UpdatesReceiver, session: Arc<ErasedSession>, self_id: i64) -> Self {
+    pub(crate) fn new(
+        source: UpdatesReceiver,
+        session: Arc<ErasedSession>,
+        self_id: i64,
+        premium: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             source,
             session,
             self_id,
+            premium,
             batch: None,
         }
     }
@@ -107,7 +125,15 @@ impl EventReceiver {
                 }
                 self.sync_update_state().await?;
             }
-            self.batch = Some(self.source.next().await?.into());
+            let batch = self.source.next().await?;
+            if let Some(premium) = batch
+                .1
+                .iter()
+                .find_map(|user| crate::account::owner_premium(user, self.self_id))
+            {
+                self.premium.store(premium, Ordering::Relaxed);
+            }
+            self.batch = Some(batch.into());
         }
     }
 
@@ -235,22 +261,7 @@ fn event_from_update(
         topic_id: None,
         raw: None,
     };
-    let message = match update {
-        enums::Update::NewMessage(u) => Some(("message", &u.message)),
-        enums::Update::NewChannelMessage(u) => Some(("message", &u.message)),
-        enums::Update::EditMessage(u) => Some(("edited", &u.message)),
-        enums::Update::EditChannelMessage(u) => Some(("edited", &u.message)),
-        enums::Update::NewScheduledMessage(u) => {
-            raw["scheduled"] = Value::Bool(true);
-            Some(("scheduled", &u.message))
-        }
-        // Business messages belong to the business connection, with distinct
-        // send/reply semantics. Preserve the connection in the raw update.
-        _ => None,
-    };
-    if let Some((kind, message)) = message {
-        fill_message(&mut event, &mut raw, kind, message, entities, self_id);
-    }
+    fill_message(&mut event, &mut raw, update, entities, self_id);
     event.raw = Some(raw);
     event
 }
@@ -258,14 +269,38 @@ fn event_from_update(
 fn fill_message(
     event: &mut Event,
     raw: &mut Value,
-    kind: &str,
-    message: &enums::Message,
+    update: &enums::Update,
     entities: &Entities,
     self_id: i64,
 ) {
+    let (kind, message, can_be_saved) = match update {
+        enums::Update::NewMessage(u) => ("message", &u.message, true),
+        enums::Update::NewChannelMessage(u) => ("message", &u.message, false),
+        enums::Update::EditMessage(u) => ("edited", &u.message, true),
+        enums::Update::EditChannelMessage(u) => ("edited", &u.message, false),
+        enums::Update::NewScheduledMessage(u) => {
+            raw["scheduled"] = Value::Bool(true);
+            ("scheduled", &u.message, false)
+        }
+        // Business messages belong to the business connection, with distinct
+        // send/reply semantics. Preserve the connection in the raw update.
+        _ => return,
+    };
     let (id, peer, sender, out, post, saved, created, reply, date) = match message {
         enums::Message::Message(m) => {
             event.text.clone_from(&m.message);
+            // TDLib can edit text (including web previews), rich messages and games
+            // as rich text. A rich body lives in m.rich_message, separate from media.
+            if !matches!(
+                m.media.as_ref(),
+                None | Some(
+                    enums::MessageMedia::Empty
+                        | enums::MessageMedia::WebPage(_)
+                        | enums::MessageMedia::Game(_)
+                )
+            ) {
+                raw["rich_editable"] = Value::Bool(false);
+            }
             raw["edit_date"] = json!(m.edit_date);
             raw["grouped_id"] = json!(m.grouped_id);
             raw["via_bot_id"] = json!(m.via_bot_id);
@@ -275,7 +310,7 @@ fn fill_message(
                 m.id,
                 &m.peer_id,
                 m.from_id.as_ref(),
-                m.out,
+                m.out || (can_be_saved && direct_saved_message(m, self_id)),
                 m.post,
                 m.saved_peer_id.is_some(),
                 false,

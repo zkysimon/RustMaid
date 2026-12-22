@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use grammers_client::{
@@ -17,12 +20,16 @@ use crate::{
     Result, TransportError,
 };
 
+mod text;
+use text::TextPayload;
+
 /// All clones share the same session, sender pool and authorization.
 #[derive(Clone)]
 pub struct AccountHandle {
     client: Client,
     pool: SenderPoolFatHandle,
     self_id: i64,
+    premium: Arc<AtomicBool>,
     // Serialize authorization transfers racing on the same managed account.
     imported_dcs: Arc<Mutex<Vec<i32>>>,
     driver: Driver,
@@ -50,11 +57,13 @@ impl AccountHandle {
         pool: SenderPoolFatHandle,
         self_id: i64,
         driver: Driver,
+        premium: Arc<AtomicBool>,
     ) -> Self {
         Self {
             client,
             pool,
             self_id,
+            premium,
             imported_dcs: Default::default(),
             driver,
         }
@@ -62,6 +71,14 @@ impl AccountHandle {
 
     pub fn self_id(&self) -> i64 {
         self.self_id
+    }
+
+    fn premium(&self) -> bool {
+        self.premium.load(Ordering::Relaxed)
+    }
+
+    fn set_premium(&self, value: bool) {
+        self.premium.store(value, Ordering::Relaxed);
     }
 
     /// Stop network I/O for all handles. Checkpoint the event receiver first.
@@ -77,35 +94,22 @@ impl AccountHandle {
     /// `edit` and `reply` target `message_id`. A `send` or `reply` may include a
     /// forum root in `extra.topic_id`. Successful text actions return `chat_id` and
     /// `message_id` (null if Telegram acknowledged a send without identifying it).
+    /// Text actions accept Bot API style `extra.entities` and boolean `extra.no_webpage`.
     /// For `raw`, pass a standard base64 request in `extra.tl` and optionally an
     /// integer `extra.dc_id`. The response bytes are returned in `tl`.
     pub async fn execute(&self, action: &Action) -> Result<Value> {
         match action.op.as_str() {
             "raw" => raw_action(&action.extra, |bytes, dc| self.raw(bytes, dc)).await,
-            "edit" => {
-                let id = required_message_id(action.message_id)?;
+            "edit" | "reply" | "send" => {
                 let peer = self.peer(action.chat_id).await?;
-                self.client
-                    .edit_message(peer, id, action.text.as_str())
-                    .await?;
-                Ok(json!({ "chat_id": action.chat_id, "message_id": id }))
-            }
-            "reply" | "send" => {
-                let reply = if action.op == "reply" {
-                    Some(required_message_id(action.message_id)?)
-                } else {
-                    None
-                };
-                let topic = match action.extra.get("topic_id") {
-                    None | Some(Value::Null) => None,
-                    Some(value) => Some(required_message_id(value.as_i64())?),
-                };
-                let peer = self.peer(action.chat_id).await?;
-                let random_id = rand::random();
-                let request = send_request(peer, action.text.clone(), reply, topic, random_id);
-                let updates = self.client.invoke(&request).await?;
-                let id = sent_id(&updates, random_id, action.chat_id);
-                Ok(json!({ "chat_id": action.chat_id, "message_id": id }))
+                text::dispatch(
+                    action,
+                    peer,
+                    self.premium(),
+                    || self.set_premium(false),
+                    |request| request.invoke(&self.client),
+                )
+                .await
             }
             other => Err(TransportError::UnsupportedAction(other.to_owned())),
         }
@@ -189,9 +193,26 @@ fn required_message_id(value: Option<i64>) -> Result<i32> {
         ))
 }
 
+fn edit_request(peer: PeerRef, id: i32, body: TextPayload) -> tl::functions::messages::EditMessage {
+    tl::functions::messages::EditMessage {
+        no_webpage: body.no_webpage,
+        invert_media: false,
+        peer: peer.into(),
+        id,
+        message: Some(body.text).filter(|text| !text.is_empty()),
+        media: None,
+        reply_markup: None,
+        entities: body.entities,
+        schedule_date: None,
+        schedule_repeat_period: None,
+        quick_reply_shortcut_id: None,
+        rich_message: body.rich_message,
+    }
+}
+
 fn send_request(
     peer: PeerRef,
-    text: String,
+    body: TextPayload,
     reply: Option<i32>,
     topic: Option<i32>,
     random_id: i64,
@@ -215,9 +236,9 @@ fn send_request(
     tl::functions::messages::SendMessage {
         peer: peer.into(),
         reply_to,
-        message: text,
+        message: body.text,
         random_id,
-        no_webpage: false,
+        no_webpage: body.no_webpage,
         silent: false,
         background: false,
         clear_draft: false,
@@ -226,7 +247,7 @@ fn send_request(
         invert_media: false,
         allow_paid_floodskip: false,
         reply_markup: None,
-        entities: None,
+        entities: body.entities,
         schedule_date: None,
         schedule_repeat_period: None,
         send_as: None,
@@ -234,7 +255,7 @@ fn send_request(
         effect: None,
         allow_paid_stars: None,
         suggested_post: None,
-        rich_message: None,
+        rich_message: body.rich_message,
     }
 }
 
@@ -286,9 +307,15 @@ mod tests {
             id: PeerId::channel(777).unwrap(),
             auth: PeerAuth::from_hash(888),
         };
-        let request = send_request(peer, "ok".into(), Some(37), Some(8), 1234567);
+        let plain = |text: &str| TextPayload {
+            text: text.into(),
+            entities: None,
+            no_webpage: false,
+            rich_message: None,
+        };
+        let request = send_request(peer, plain("ok"), Some(37), Some(8), 1234567);
         assert_eq!(STANDARD.encode(request.to_bytes()), REQUEST);
-        let as_topic = send_request(peer, "text".into(), None, Some(8), 1);
+        let as_topic = send_request(peer, plain("text"), None, Some(8), 1);
         let Some(enums::InputReplyTo::Message(header)) = as_topic.reply_to else {
             panic!("expected reply header")
         };
@@ -300,7 +327,7 @@ mod tests {
 
     #[tokio::test]
     async fn sdk_request_and_primitive_response_are_passed_through_without_reboxing() {
-        let params = json!({"tl":REQUEST,"dc_id":4});
+        let params = json!({"tl":REQUEST,"dc_id":4,"entities":"ignored on raw","native_rich":true});
         let result = raw_action(&params, |body, dc| async move {
             assert_eq!(dc, Some(4));
             assert_eq!(body, STANDARD.decode(REQUEST).unwrap());

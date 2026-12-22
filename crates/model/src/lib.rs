@@ -3,6 +3,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod formatted;
+pub use formatted::{FormattedText, TextEntity, TextStyle};
+
+#[cfg(feature = "telegram-entities")]
+mod saved_message;
+#[cfg(feature = "telegram-entities")]
+pub use saved_message::direct_saved_message;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     /// Telegram message id within its peer, or zero for a non-message update.
@@ -38,6 +46,17 @@ pub struct Action {
     pub text: String,
     #[serde(default)]
     pub extra: Value,
+}
+
+impl Action {
+    /// Disable Telegram's link preview for this text action.
+    pub fn no_link_preview(mut self) -> Self {
+        // Preserve malformed plugin parameters for the transport to report.
+        if self.extra.is_null() || self.extra.is_object() {
+            self.extra["no_webpage"] = Value::Bool(true);
+        }
+        self
+    }
 }
 
 impl Event {

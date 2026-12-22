@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use grammers_session::types::{PeerId, PeerKind};
 use grammers_tl_types::{enums as e, functions as f, types as t};
+use pagermaid_model::direct_saved_message;
 
 use crate::{invalid, profile_error, rpc, translated_error, Command};
 
@@ -372,7 +373,16 @@ impl Command<'_> {
         let update: e::Update = rpc::decode(encoded)?;
         let message = match update {
             e::Update::NewMessage(u) => u.message,
-            e::Update::NewChannelMessage(u) => u.message,
+            e::Update::NewChannelMessage(u) => {
+                // A channel update cannot identify a private Saved Messages command.
+                if let e::Message::Message(m) = &u.message {
+                    anyhow::ensure!(
+                        matches!(m.peer_id, e::Peer::Channel(_)),
+                        "invalid peer in the original channel update"
+                    );
+                }
+                u.message
+            }
             _ => return Ok(None),
         };
         match message {
@@ -501,7 +511,7 @@ impl Command<'_> {
             return Ok(false);
         };
         let m = current.message;
-        if !m.out
+        if !self.outgoing_message(&m)
             || m.post
             || m.message != self.event.text
             || m.fwd_from.is_some()
@@ -535,11 +545,18 @@ impl Command<'_> {
             && in_topic(message, topic)
     }
 
+    pub(super) fn outgoing_message(&self, message: &t::Message) -> bool {
+        message.out
+            || self
+                .self_id()
+                .is_some_and(|id| direct_saved_message(message, id))
+    }
+
     pub(super) fn author(&self, message: &t::Message) -> Option<i64> {
         if let Some(peer) = &message.from_id {
             return marked(peer);
         }
-        if message.out && !message.post {
+        if self.outgoing_message(message) && !message.post {
             return self.self_id().or_else(|| {
                 (self.owner() && self.event.sender_id > 0).then_some(self.event.sender_id)
             });

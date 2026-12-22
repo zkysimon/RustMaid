@@ -14,6 +14,7 @@ const PROBE: &str = r#"from pathlib import Path
 from pagermaid.enums.command import CommandHandler
 from pagermaid.listener import listener
 from pagermaid.modules.help import help_raw_command
+from pagermaid.modules.status import status
 from pagermaid.modules.sudo import sudo_on
 
 assert isinstance(help_raw_command, CommandHandler)
@@ -24,6 +25,10 @@ async def outgoing(message):
     global previous_owner_message
     previous_owner_message = message
     await help_raw_command(message)
+
+@listener(command="bridgestatus", outgoing=True, ignore_edited=True)
+async def overview(message):
+    await status(message)
 
 async def incoming(message):
     assert previous_owner_message.id == 617 and message.id == 618
@@ -91,18 +96,38 @@ fn replay(app: &Path, worker: &Path, dialect: &str, observer: &str) -> Result<()
         "topic_id":29,"text":",bridgehelp id","raw":{"self_id":101,"dc_id":2}});
     let incoming = json!({"id":618,"chat_id":CHAT,"sender_id":303,"outgoing":false,"kind":"message",
         "topic_id":31,"text":"ordinary incoming","raw":{"self_id":101,"dc_id":2}});
-    let expected = json!({"op":"edit","chat_id":CHAT,"message_id":617,"extra":{"topic_id":29}});
+    let expected = json!({"op":"edit","chat_id":CHAT,"message_id":617,
+                          "extra":{"topic_id":29,"no_webpage":true}});
     let actions = run(
         app,
         worker,
         root,
         dialect,
-        &[outgoing, incoming],
-        &[json!({"expect":expected,"value":null})],
+        &[
+            outgoing,
+            incoming,
+            json!({"id":619,"chat_id":CHAT,"sender_id":101,"outgoing":true,
+            "kind":"message","topic_id":33,"text":",bridgestatus health","raw":{"self_id":101,"dc_id":2}}),
+        ],
+        &[
+            json!({"expect":expected,"value":null}),
+            json!({"expect":{
+            "op":"edit","chat_id":CHAT,"message_id":619,"extra":{"topic_id":33}
+        },"value":null}),
+        ],
     )?;
     ensure!(
-        actions.len() == 1 && actions[0]["type"] == "action",
+        actions.len() == 2 && actions.iter().all(|row| row["type"] == "action"),
         "{dialect}: {actions:?}"
+    );
+    let overview = &actions[1]["action"];
+    ensure!(
+        overview["message_id"] == 619
+            && overview["extra"]["topic_id"] == 33
+            && overview["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("grammers (TL ") && text.contains('%')),
+        "{dialect}: expected the native status overview"
     );
     let action = &actions[0]["action"];
     ensure!(
@@ -111,10 +136,24 @@ fn replay(app: &Path, worker: &Path, dialect: &str, observer: &str) -> Result<()
             .is_some_and(|s| s.to_lowercase().contains("id")),
         "{dialect}: {action}"
     );
-    for key in ["op", "chat_id", "message_id", "extra"] {
+    for key in ["op", "chat_id", "message_id"] {
         ensure!(
             action[key] == expected[key],
             "{dialect}: unexpected {key} in {action}"
+        );
+    }
+    let extra = &action["extra"];
+    ensure!(
+        extra["topic_id"] == 29 && extra["no_webpage"] == true,
+        "{dialect}: wrong help reply options: {extra}"
+    );
+    let entities = extra["entities"]
+        .as_array()
+        .context("missing help formatting")?;
+    for style in ["bold", "code"] {
+        ensure!(
+            entities.iter().any(|entity| entity["type"] == style),
+            "{dialect}: missing {style} in help reply: {entities:?}"
         );
     }
     ensure!(

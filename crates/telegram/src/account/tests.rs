@@ -67,6 +67,27 @@ async fn memory_session_restarts_keep_cursors_and_owner_until_logout() {
     assert_eq!(std::fs::read(path).unwrap(), b"other storage");
 }
 
+#[test]
+fn premium_requires_the_verified_full_user_and_tracks_subscription_changes() {
+    let tl::enums::User::User(mut me) = user(33, true) else {
+        unreachable!()
+    };
+    me.premium = true;
+    assert_eq!(owner_premium(&me.clone().into(), 33), Some(true));
+    assert_eq!(owner_premium(&me.clone().into(), 99), None);
+    me.is_self = false;
+    assert_eq!(owner_premium(&me.clone().into(), 33), None);
+    me.is_self = true;
+    me.min = true;
+    assert_eq!(owner_premium(&me.clone().into(), 33), None);
+    me.min = false;
+    me.bot = true;
+    assert_eq!(owner_premium(&me.clone().into(), 33), Some(false));
+    me.bot = false;
+    me.premium = false;
+    assert_eq!(owner_premium(&me.into(), 33), Some(false));
+}
+
 #[tokio::test]
 async fn invalid_code_is_retryable_but_expired_code_invalidates_the_challenge() {
     let dir = tempfile::tempdir().unwrap();

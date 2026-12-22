@@ -1,11 +1,15 @@
 use std::{env, fs, process::Command};
 
 use anyhow::{Context, Result};
-use pagermaid_model::{Action, Event};
+use pagermaid_model::{Action, Event, TextStyle};
+use pagermaid_router::{Dialect, Registration};
 use pagermaid_services::{builtin_registrations, Services};
 use serde_json::{json, Value};
 use sysinfo::System;
 use tempfile::tempdir;
+
+mod support;
+use support::assert_spans;
 
 fn packet(text: &str, outgoing: bool) -> Event {
     Event {
@@ -31,6 +35,191 @@ fn response(s: &Services, text: &str) -> Result<Action> {
     );
     assert_eq!(action.extra["topic_id"], 17);
     Ok(action)
+}
+
+#[test]
+fn help_lists_and_details_style_only_the_intended_literal_fragments() -> Result<()> {
+    use TextStyle::{Bold, Code, TextLink};
+
+    let dir = tempdir()?;
+    let services = Services::open(dir.path().join("data"))?;
+    services.set_config("application_language", &json!("en"))?;
+    services.set_alias("help", "🧭guide")?;
+    let alias = "🔎<a>&_`[name]";
+    services.set_alias("search", alias)?;
+    let parameters = "<🔣ARG> **literal** `&`";
+    let description = "📚 [read](https://example.org/) **literal**\n<b>& more</b>";
+    let mut plugin = Registration::command(Dialect::Pm, "sample", "search", "search");
+    plugin
+        .metadata
+        .insert("parameters".into(), parameters.into());
+    plugin
+        .metadata
+        .insert("description".into(), description.into());
+    let mut rows = builtin_registrations();
+    rows.retain(|row| row.handler == "id");
+    rows.push(plugin);
+    let run = |handler: &str, spelling: &str, args: &str| -> Result<Action> {
+        let command = format!(",{spelling} {args}");
+        services
+            .invoke_builtin(&packet(command.trim_end(), true), handler, args, &rows)?
+            .pop()
+            .context("missing help response")
+    };
+    let lang = services.language()?;
+    let title = format!("{}:", lang.text("help_list", "Commands"));
+    let hint = format!(
+        "{} \",🧭guide <{}>\" {}",
+        lang.text("help_send", "Use"),
+        lang.text("command", "command"),
+        lang.text("help_see", "for details.")
+    );
+    let source = lang.text("help_source", "Source");
+    let plugins = lang.text("help_plugin", "Plugins");
+    let modules = lang.text("help_module", "Modules");
+    let source_link = TextLink("https://github.com/zkysimon/RustMaid".into());
+    let help = run("help", "🧭guide", "")?;
+    assert_eq!(help.extra["no_webpage"], true);
+    assert_eq!(help.extra["topic_id"], 17);
+    assert_eq!(
+        help.text,
+        format!("{title}\n{alias}\n{hint}\n{source} {plugins} {modules}")
+    );
+    assert_spans(
+        &help,
+        &[
+            (Bold, &title),
+            (Code, alias),
+            (Bold, &hint),
+            (source_link.clone(), source),
+            (TextLink("https://index.xtaolabs.com/".into()), plugins),
+            (
+                TextLink(
+                    "https://github.com/zkysimon/RustMaid/blob/main/crates/services/README.md"
+                        .into(),
+                ),
+                modules,
+            ),
+        ],
+    );
+    let raw = run("help_raw", "help_raw", "")?;
+    assert_eq!(raw.extra["no_webpage"], true);
+    assert_eq!(raw.text, format!("{title}\nid, {alias}\n{hint} {source}"));
+    assert_spans(
+        &raw,
+        &[
+            (Bold, &title),
+            (Code, "id"),
+            (Code, alias),
+            (Bold, &hint),
+            (source_link, source),
+        ],
+    );
+
+    let usage = format!("{}:", lang.text("use_method", "Usage"));
+    let required = format!("{}:", lang.text("need_permission", "Permission"));
+    let example = format!(",{alias} {parameters}");
+    for detail in [
+        run("help", "🧭guide", alias)?,
+        run("help_raw", "help_raw", alias)?,
+    ] {
+        assert_eq!(
+            detail.text,
+            format!("{usage} {example}\n{required} plugins.search\n{description}")
+        );
+        assert_eq!(detail.extra["no_webpage"], true);
+        assert_spans(
+            &detail,
+            &[
+                (Bold, &usage),
+                (Code, &example),
+                (Bold, &required),
+                (Code, "plugins.search"),
+            ],
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ids_aliases_and_sudo_preserve_numeric_and_user_supplied_values() -> Result<()> {
+    use TextStyle::{Bold, Code, Italic};
+
+    let root = tempdir()?;
+    let services = Services::open(root.path().join("data"))?;
+    let ids = response(&services, ",id")?;
+    assert_eq!(ids.text, "Chat: -300\nSender: 42\nMessage: 61\nTopic: 17");
+    assert_spans(
+        &ids,
+        &[
+            (Bold, "Chat"),
+            (Code, "-300"),
+            (Bold, "Sender"),
+            (Code, "42"),
+            (Bold, "Message"),
+            (Code, "61"),
+            (Bold, "Topic"),
+            (Code, "17"),
+        ],
+    );
+    let alias = "🧩_`**<raw>&";
+    services.set_alias("status", alias)?;
+    let aliases = response(&services, ",alias list")?;
+    assert!(aliases.text.ends_with(&format!("\nstatus > {alias}")));
+    assert_spans(&aliases, &[(Code, "status"), (Code, alias)]);
+
+    let language = services.language()?;
+    let on = response(&services, ",sudo on")?;
+    let state = language.text("sudo_enable", "Sudo is enabled.");
+    let empty = language.text("sudo_no_sudo", "No sudo administrators have been added.");
+    assert_eq!(on.text, format!("{state}\n{empty}"));
+    assert_spans(&on, &[(Italic, state), (Bold, empty)]);
+    assert!(response(&services, ",sudo on")?
+        .extra
+        .get("entities")
+        .is_none());
+    let missing = language.text("sudo_no", "The peer is not in the sudo list.");
+    for command in [",sudo remove 812", ",sudo uaddp modules.id 812"] {
+        let denied = response(&services, command)?;
+        assert_eq!(denied.text, format!("{missing} 812"));
+        assert_spans(&denied, &[(Italic, missing), (Code, "812")]);
+    }
+    let add = response(&services, ",sudo add 812")?;
+    assert_spans(
+        &add,
+        &[
+            (
+                Italic,
+                language.text("sudo_add", "Updated sudo membership for"),
+            ),
+            (Code, "812"),
+        ],
+    );
+    let group = "🐈_`**";
+    let rule = "plugins.<😺>&";
+    services.set_role("812", group, true)?;
+    services.set_permission(group, rule, true)?;
+    let members = response(&services, ",sudo list")?;
+    assert!(members.text.contains(&format!("812 - default {group}")));
+    assert_spans(
+        &members,
+        &[
+            (Bold, language.text("sudo_list", "Sudo administrators:")),
+            (Code, "812"),
+        ],
+    );
+    let group_list = response(&services, &format!(",sudo glist {group}"))?;
+    let heading = format!(
+        "{group} {}",
+        language.text("sudo_group_list", "permissions:")
+    );
+    assert_eq!(group_list.text, format!("{heading}\n  • {rule}"));
+    assert_spans(&group_list, &[(Bold, &heading), (Code, rule)]);
+
+    let prefix = response(&services, ",prefix set 🧩_`**")?;
+    assert!(prefix.text.contains("🧩_`**"));
+    assert!(prefix.extra.get("entities").is_none());
+    Ok(())
 }
 
 #[test]
@@ -145,7 +334,7 @@ fn native_clock_language_and_system_info_through_live_commands() -> Result<()> {
     let data = dir.path().join("data");
     fs::create_dir(&data)?;
     let file = data.join("config.yml");
-    let original = format!("# Keep this comment and CRLFs.\r\napplication_language: \"{source_lang}\" # owner's preference\r\napplication_region: Invalid/Area\r\ndate_form: FROM_FILE\r\ntime_form: '%z'\r\napi_hash: 'private-fixture'\r\nplugin:\r\n  application_language: en\r\n");
+    let original = format!("# Keep this comment and CRLFs.\r\napplication_language: \"{source_lang}\" # owner's preference\r\napplication_region: Invalid/Area\r\ndate_form: '📅`FROM_FILE` & <date>'\r\ntime_form: '%z'\r\napi_hash: 'private-fixture'\r\nplugin:\r\n  application_language: en\r\n");
     fs::write(&file, &original)?;
     let services = Services::open(&data)?;
     // Represents another program editing deployment configuration after startup.
@@ -160,20 +349,21 @@ fn native_clock_language_and_system_info_through_live_commands() -> Result<()> {
         assert_eq!(fs::read(&file)?, external.as_bytes());
     }
 
-    let clock = response(&services, ",time Asia/Kathmandu")?.text;
-    assert!(
-        clock.contains(tr("time_time")) && clock.ends_with("+0545"),
-        "{clock}"
-    );
-    assert!(clock.contains(if scenario == "env" {
-        "FROM_ENV"
+    let clock = response(&services, ",time Asia/Kathmandu")?;
+    let heading = format!("Asia/Kathmandu {}：", tr("time_time"));
+    let stamp = if scenario == "env" {
+        "FROM_ENV +0545"
     } else {
-        "FROM_FILE"
-    }));
-    assert_eq!(
-        response(&services, ",time Missing/Test")?.text,
-        tr("arg_error")
+        "📅`FROM_FILE` & <date> +0545"
+    };
+    assert_eq!(clock.text, format!("{heading}\n{stamp}"));
+    assert_spans(
+        &clock,
+        &[(TextStyle::Bold, &heading), (TextStyle::Code, stamp)],
     );
+    let bad_time = response(&services, ",time Missing/Test")?;
+    assert_eq!(bad_time.text, tr("arg_error"));
+    assert!(bad_time.extra.get("entities").is_none());
     if scenario == "env" {
         assert!(response(&services, ",time")?
             .text
@@ -189,8 +379,10 @@ fn native_clock_language_and_system_info_through_live_commands() -> Result<()> {
             && !help.contains("neofetch")
     );
     let before = System::uptime();
-    let info = response(&services, ",sysinfo")?.text;
+    let info = response(&services, ",sysinfo")?;
     let after = System::uptime();
+    assert_spans(&info, &[(TextStyle::Code, &info.text)]);
+    let info = info.text;
     assert!(!info.contains("private-fixture") && !info.contains("keep this exact value"));
     let fields: std::collections::HashMap<_, _> =
         info.lines().filter_map(|l| l.split_once(": ")).collect();

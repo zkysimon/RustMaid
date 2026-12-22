@@ -22,11 +22,12 @@ const EDIT: &str = "900/G9O5AHaIgQAAAAAAACUAAAAiF1FZIQAAAAAAAAAeN6WiCQMAAAAAAAB1
 const USER: &str = "g8y4sQMAAAAAAAAAIQAAAAAAAADbAwAAAAAAAAZUZXN0ZXIA";
 const EXTRA_USER: &str = "eku803AAAAAAAAAA";
 const CHAT: &str = "1ZPUFwABAAAJAwAAAAAAAHgDAAAAAAAAB0ZpeHR1cmU=";
-const PRIVATE: &str = "/QorH9O5AHYCAAAAAAAAADQAAAAiF1FZWAAAAAAAAADTBAAABWhlbGxvAABIAAAAAQAAAA==";
-const TOPIC_ROOT: &str =
+pub(super) const PRIVATE: &str =
+    "/QorH9O5AHYCAAAAAAAAADQAAAAiF1FZWAAAAAAAAADTBAAABWhlbGxvAABIAAAAAQAAAA==";
+pub(super) const TOPIC_ROOT: &str =
     "2QS6YgoOgHoAAAAAWwAAAB43paIJAwAAAAAAAOgDAABWkpkNAAAAAAV0b3BpYwAAiBEAAEkAAAABAAAA";
 
-fn decode<T: Deserializable>(boxed: &str) -> T {
+pub(super) fn decode<T: Deserializable>(boxed: &str) -> T {
     T::from_bytes(&STANDARD.decode(boxed).unwrap()).unwrap()
 }
 
@@ -58,7 +59,7 @@ async fn receiver(updates: Vec<enums::Update>) -> (EventReceiver, Arc<MemorySess
         ))
         .await
         .unwrap();
-    (EventReceiver::new(source, pool.handle.session, 99), session)
+    (EventReceiver::new(source, pool.handle.session, 99, Arc::default()), session)
 }
 
 #[tokio::test]

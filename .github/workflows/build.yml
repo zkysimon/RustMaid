@@ -152,8 +152,17 @@ jobs:
           -p rustmaid -p pagermaid-router -p pagermaid-wasm
           --test entrypoint --test apt_cli --test parity --test ping
 
-      - name: Test Telegram session import
-        run: cargo test --locked --release -p pagermaid-telegram --lib session_tests
+      - name: Test Telegram transport and session import
+        run: cargo test --locked --release -p pagermaid-telegram --lib
+
+      - name: Test native command formatting and owner callbacks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p pagermaid-model --features telegram-entities --lib
+          cargo test --locked --release -p pagermaid-services --lib --test native_commands --test localization --test services
+          cargo test --locked --release -p pagermaid-user-commands --test offline
+          cargo test --locked --release -p rustmaid --bin rustmaid -- application::apt::tests application::system::tests application::status_tests builtins::tests
 
       - name: Test update verification and plugin catalogs
         run: cargo test --locked --release -p rustmaid-self-update -p pagermaid-catalog
@@ -259,6 +268,29 @@ jobs:
           tar -xzf "dist/$CORE_ARCHIVE" -C "$payload"
           tar -xzf "dist/$LEGACY_ARCHIVE" -C "$payload"
 
+          app="$payload/bin/rustmaid$suffix"
+          "$app" --root "$scratch/chat" init
+          PGM_LANGUAGE=zh-cn "$app" --root "$scratch/chat" replay - >"$scratch/chat.jsonl" <<'EVENTS'
+          {"id":11,"chat_id":-1000000000901,"sender_id":101,"outgoing":true,"kind":"message","topic_id":17,"text":",status"}
+          {"id":12,"chat_id":-1000000000901,"sender_id":101,"outgoing":true,"kind":"message","topic_id":17,"text":",help status"}
+          {"id":13,"chat_id":-1000000000901,"sender_id":101,"outgoing":true,"kind":"message","topic_id":17,"text":",status health"}
+          EVENTS
+          "$python" -I -B - "$scratch/chat.jsonl" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              status, help_reply, trailing_argument = (json.loads(line)["action"] for line in stream)
+          for message_id, action in [(11, status), (12, help_reply), (13, trailing_argument)]:
+              assert (action["op"], action["chat_id"], action["message_id"]) == ("edit", -1000000000901, message_id)
+              assert action["extra"]["topic_id"] == 17
+              assert any(entity["type"] == "code" for entity in action["extra"]["entities"])
+          assert "不足1天" in status["text"]
+          assert help_reply["extra"]["no_webpage"] is True
+          assert "health" not in help_reply["text"].casefold()
+          def labels(action):
+              return [line.partition(": ")[0] for line in action["text"].splitlines()]
+          assert labels(trailing_argument) == labels(status)
+          PY
+
           "$python" -I -m venv "$scratch/venv"
           pip_python="$scratch/venv/bin/python"
           [[ -x $pip_python ]] || pip_python="$scratch/venv/Scripts/python.exe"
@@ -303,6 +335,11 @@ jobs:
             "$scratch/surface.json" >> "$GITHUB_STEP_SUMMARY"
           site_packages=$("$pip_python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))' | tr -d '\r')
           PYTHONPATH="$site_packages" cargo test --locked --release -p pagermaid-legacy-services --test reference_types
+          PAGERMAID_TEST_BIN="$RUSTMAID_TEST_RELEASE_BIN" PYTHONPATH="$site_packages" \
+            cargo test --locked --release -p pagermaid-legacy-services --lib \
+            commands::tests::replay::direct_builtins_keep_packet_authority_and_topic_in_both_dialects -- --exact --ignored \
+            | tee "$scratch/legacy-help.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$scratch/legacy-help.log"
           if [[ $RUNNER_OS == Windows ]]; then
             cargo test --locked --release -p rustmaid-self-update --lib --no-run --message-format=json \
               > "$scratch/test-build.jsonl"

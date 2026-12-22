@@ -50,7 +50,7 @@ pub async fn complete_saved_restart(
             e::Message::Message(m)
                 if m.id == target.mid
                     && crate::peer::marked(&m.peer_id) == Some(target.cid)
-                    && m.out
+                    && cmd.outgoing_message(&m)
                     && !m.post
                     && cmd.author(&m) == Some(owner) =>
             {

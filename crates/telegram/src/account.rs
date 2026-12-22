@@ -1,6 +1,9 @@
 use std::{
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
 };
 
 use grammers_client::{
@@ -26,6 +29,16 @@ mod passkey;
 mod qr;
 
 pub(crate) type Driver = Arc<Mutex<Option<JoinHandle<()>>>>;
+
+/// Only a complete Telegram user object for the verified account carries its subscription.
+pub(crate) fn owner_premium(user: &tl::enums::User, owner: i64) -> Option<bool> {
+    match user {
+        tl::enums::User::User(me) if me.id == owner && me.is_self && !me.min => {
+            Some(me.premium && !me.bot)
+        }
+        _ => None,
+    }
+}
 
 pub(crate) async fn join_driver(driver: &Driver) -> Result<()> {
     let mut slot = driver.lock().await;
@@ -98,6 +111,7 @@ pub struct Account {
     challenge: Challenge,
     driver: Driver,
     expected_owner: Arc<OnceLock<i64>>,
+    premium: Arc<AtomicBool>,
 }
 
 /// Storage and connection settings retained across sender-pool restarts.
@@ -179,6 +193,7 @@ impl AccountSession {
             challenge: Challenge::None,
             driver: Arc::new(Mutex::new(Some(tokio::spawn(runner.run())))),
             expected_owner: self.expected_owner.clone(),
+            premium: Arc::default(),
         })
     }
 
@@ -419,6 +434,7 @@ impl Account {
             self.pool.clone(),
             self_id,
             self.driver.clone(),
+            self.premium.clone(),
         ))
     }
 
@@ -445,6 +461,9 @@ impl Account {
             ));
         }
         self.pool.session.cache_peer(PeerInfo::from(user)).await?;
+        if let Some(premium) = owner_premium(user, self_id) {
+            self.premium.store(premium, Ordering::Relaxed);
+        }
         Ok(self_id)
     }
 
@@ -489,6 +508,7 @@ impl Account {
             updates,
             self.pool.session.clone(),
             self_id,
+            self.premium.clone(),
         ))
     }
 }

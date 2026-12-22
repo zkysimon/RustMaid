@@ -8,6 +8,7 @@ use anyhow::{bail, ensure, Context, Result};
 use pagermaid_model::Event;
 use pagermaid_services::{
     i18n::Catalog, localized_builtin_registrations, Registration, RuleQuery, Services,
+    StatusSnapshot,
 };
 use serde_json::{json, Value};
 
@@ -100,12 +101,12 @@ impl Builtins {
         self.run(handler, event, arguments, commands, None).await
     }
 
-    pub async fn status_health(
+    pub async fn status(
         &self,
         event: &Event,
         arguments: &str,
         commands: &Commands,
-        snapshot: Value,
+        snapshot: StatusSnapshot,
     ) -> Result<CallbackResult> {
         self.run("status", event, arguments, commands, Some(snapshot))
             .await
@@ -117,15 +118,15 @@ impl Builtins {
         event: &Event,
         arguments: &str,
         commands: &Commands,
-        health: Option<Value>,
+        snapshot: Option<StatusSnapshot>,
     ) -> Result<CallbackResult> {
         let handler = handler.to_owned();
         let rows = commands.0.clone();
         let services = self.services.clone();
         let event = event.clone();
         let args = arguments.to_owned();
-        let actions = tokio::task::spawn_blocking(move || match health {
-            Some(snapshot) => services.invoke_status_health(&event, &args, &rows, &snapshot),
+        let actions = tokio::task::spawn_blocking(move || match snapshot {
+            Some(snapshot) => services.invoke_status(&event, &args, &rows, snapshot),
             None => services.invoke_builtin(&event, &handler, &args, &rows),
         })
         .await??;
@@ -376,22 +377,24 @@ mod tests {
             .find(|r| r["handler"] == "status")
             .unwrap();
         assert!(b.invoke(status, &s, "", &rows).await?.handled);
-        let health = packet(",st health", true)?;
-        let snapshot = json!({"connected":true,"uptime_seconds":98});
-        let rendered = b
-            .status_health(&health, "health", &rows, snapshot.clone())
-            .await?;
-        assert!(rendered.handled && rendered.actions[0].text.contains("98"));
+        let snapshot = StatusSnapshot {
+            connected: true,
+            uptime_seconds: 98,
+            telegram_tl_layer: pagermaid_telegram::TL_LAYER,
+        };
+        let rendered = b.status(&s, "", &rows, snapshot).await?;
+        assert!(rendered.handled);
+        assert!(rendered.actions[0].text.contains(
+            b.services()
+                .language()?
+                .text("status_uptime_under_day", "less than a day")
+        ));
         assert_eq!(rendered.actions[0].extra["topic_id"], 5);
         b.admin("group.set", json!({"id":123,"ignored":true}))
             .await?;
         assert!(b.rules(&s, &rows).await?.ignored);
         assert!(!b.invoke(status, &s, "", &rows).await?.handled);
-        assert!(
-            !b.status_health(&health, "health", &rows, snapshot)
-                .await?
-                .handled
-        );
+        assert!(!b.status(&s, "", &rows, snapshot).await?.handled);
         b.admin("groups.clear", json!({})).await?;
         assert!(!b.rules(&s, &rows).await?.ignored);
         assert_eq!(b.admin("aliases", json!({})).await?, json!({"status":"st"}));

@@ -230,8 +230,9 @@ async fn saved_diagnostics_edit_from_the_original_route_once_even_after_a_lost_a
         (11, ",sh echo 'hello  world'", "hello  world".into()),
         (12, ",eval (6 + 2) * 3", "24".into()),
     ] {
-        let (event, _) = telegram_fixture::packet(id, text, None);
-        app.dispatch(event).await?;
+        let (event, mut message) = telegram_fixture::packet(id, text, None);
+        message.out = false;
+        app.dispatch(with_telegram_message(&event, message)).await?;
         assert_eq!(
             account.edits.lock().unwrap()[&(42, i64::from(id))],
             expected
@@ -262,9 +263,19 @@ async fn saved_diagnostics_edit_from_the_original_route_once_even_after_a_lost_a
     assert_eq!(account.edits.lock().unwrap()[&(42, 14)], "once");
     let calls = account.calls.lock().unwrap();
     assert_eq!(calls.len(), 5);
-    assert!(calls
-        .iter()
-        .all(|a| a.op == "edit" && a.chat_id == 42 && a.extra.is_null()));
+    for edit in calls.iter() {
+        assert_eq!((edit.op.as_str(), edit.chat_id), ("edit", 42));
+        let spans = edit.extra["entities"]
+            .as_array()
+            .expect("literal diagnostic output");
+        assert_eq!(
+            spans.as_slice(),
+            &[json!({
+                "type": "code", "offset": 0, "length": edit.text.encode_utf16().count()
+            })]
+        );
+        assert!(edit.extra.get("tl").is_none() && edit.extra.get("params").is_none());
+    }
     Ok(())
 }
 
@@ -344,11 +355,19 @@ async fn refused_diagnostics_issue_no_outbound_actions() -> Result<()> {
     delegated.via_business_bot_id = Some(77);
     let mut subdialog = original.clone();
     subdialog.saved_peer_id = Some(t::PeerUser { user_id: 77 }.into());
+    let mut saved_subdialog = original.clone();
+    saved_subdialog.saved_peer_id = Some(t::PeerUser { user_id: 42 }.into());
     let mut foreign = original.clone();
     foreign.from_id = Some(t::PeerUser { user_id: 77 }.into());
     let mut edited = original.clone();
     edited.edit_date = Some(1);
-    for msg in [forwarded, delegated, subdialog, foreign, edited] {
+    let mut media = original.clone();
+    media.media = Some(grammers_tl_types::enums::MessageMedia::Empty);
+    for mut msg in [
+        forwarded, delegated, subdialog, saved_subdialog, foreign, edited, media,
+    ] {
+        rejected.push(with_telegram_message(&source, msg.clone()));
+        msg.out = false;
         rejected.push(with_telegram_message(&source, msg));
     }
     // Even a consistent pinned identity cannot edit through another account's current lease.
