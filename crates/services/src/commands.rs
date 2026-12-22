@@ -25,6 +25,12 @@ pub struct StatusSnapshot {
     pub telegram_tl_layer: i32,
 }
 
+/// An authorized command needs the sender of a Telegram reply. Resolve it
+/// outside SQLite and repeat authorization before applying the change.
+#[derive(Debug, thiserror::Error)]
+#[error("Reply sender ID is unavailable. Supply the intended peer ID.")]
+pub struct SudoReplyRequired;
+
 fn status_field(text: &mut FormattedText, label: &str, value: &str) {
     text.push("\n");
     text.push(label);
@@ -171,13 +177,20 @@ fn help_fields(row: &Registration, language: &Catalog) -> (String, String) {
         return (usage.to_owned(), description.to_owned());
     };
     let original = if name == "help_raw" { "help" } else { name };
-    let usage = if row.plugin == PLUGIN && original == "status" {
-        // The native overview takes no parameters, including with an old custom catalog.
-        String::new()
+    let usage = if usage.is_empty() || original == "apt" {
+        // No-argument commands and apt's literal subcommand names come from the registration.
+        usage.to_owned()
     } else {
-        language
-            .text(&format!("{original}_parameters"), usage)
-            .to_owned()
+        let translated = language.text(&format!("{original}_parameters"), usage);
+        // Old instance catalogs wrote these optional counts and places as <required>.
+        let old_label = translated
+            .strip_prefix('<')
+            .and_then(|s| s.strip_suffix('>'))
+            .filter(|s| !s.is_empty() && !s.contains(['<', '>']));
+        match (original, old_label) {
+            ("time" | "re" | "selfprune", Some(label)) => format!("[{label}]"),
+            _ => translated.to_owned(),
+        }
     };
     // The archived sysinfo_des names external programs. Describe the native
     // report with the actual, localized field names instead.
@@ -229,6 +242,7 @@ struct Context<'a> {
     grants: Grants,
     language: Catalog,
     prefix: String,
+    verified_sudo_target: Option<i64>,
 }
 
 /// Select a usable prefix for a command example or a reconstructed framework call.
@@ -528,30 +542,23 @@ impl Context<'_> {
         if let Some(s) = explicit {
             return parse(s);
         }
+        if let Some(peer) = self.verified_sudo_target {
+            return Ok(peer);
+        }
         if let Some(raw) = self.event.raw.as_ref() {
-            if let Some(id) = raw["reply_sender_id"]
-                .as_i64()
-                .or_else(|| {
-                    raw.pointer("/reply_to_message/from_user/id")
-                        .and_then(|v| v.as_i64())
-                })
-                .or_else(|| {
-                    raw.pointer("/reply_to_message/sender_chat/id")
-                        .and_then(|v| v.as_i64())
-                })
-            {
-                return if id != 0 {
-                    Ok(id)
-                } else {
-                    Err(invalid("Reply sender ID is unavailable."))
-                };
+            if raw.get("tl").is_some() {
+                return Err(SudoReplyRequired.into());
             }
-            if raw.get("reply_to_message_id").is_some_and(|v| !v.is_null())
-                || raw.get("reply_to_message").is_some_and(|v| !v.is_null())
+            if [
+                "reply_to_message_id",
+                "reply_to_message",
+                "reply_sender_id",
+                "reply_to_peer_id",
+            ]
+            .iter()
+            .any(|key| raw.get(*key).is_some_and(|value| !value.is_null()))
             {
-                return Err(invalid(
-                    "Reply sender ID is unavailable. Supply the intended peer ID.",
-                ));
+                return Err(invalid(SudoReplyRequired.to_string()));
             }
         }
         if self.event.chat_id == 0 {
@@ -649,10 +656,23 @@ impl Context<'_> {
         }
     }
 
+    fn sudo_usage(&self) -> FormattedText {
+        let mut text = FormattedText::new();
+        let label = self.language.text("use_method", "Usage");
+        text.styled(TextStyle::Bold, &format!("{label}:"));
+        text.push(" ");
+        let command = self.example("sudo", &self.prefixes);
+        text.styled(
+            TextStyle::Code,
+            &format!("{command} {}", SUDO_CHILDREN.join("|")),
+        );
+        text
+    }
+
     fn sudo(&self, args: &str) -> Result<FormattedText> {
         let words: Vec<_> = args.split_whitespace().collect();
         let Some((sub, rest)) = words.split_first() else {
-            return Err(invalid("Use sudo list, on, off, add or remove."));
+            return Ok(self.sudo_usage());
         };
         let sub = sub.to_ascii_lowercase();
         match (sub.as_str(), rest) {
@@ -798,9 +818,7 @@ impl Context<'_> {
                     Ok(format!("Group {old} renamed to {new}."))
                 })
             }
-            _ => Err(invalid(
-                "Invalid sudo arguments. Use help sudo to list the subcommands.",
-            )),
+            _ => Ok(self.sudo_usage()),
         }
     }
 }
@@ -808,7 +826,7 @@ impl Context<'_> {
 impl Services {
     /// Standalone built-in dispatch, including authorization and topic-preserving responses.
     pub fn handle(&self, event: &Event) -> Result<Vec<Action>> {
-        self.handle_command(event, None, &builtin_registrations(), None)
+        self.handle_command(event, None, &builtin_registrations(), None, None)
     }
 
     /// Invoke a built-in selected by the host. Validate its identity, arguments,
@@ -820,7 +838,30 @@ impl Services {
         arguments: &str,
         registered: &[Registration],
     ) -> Result<Vec<Action>> {
-        self.handle_command(event, Some((handler, arguments)), registered, None)
+        self.handle_command(event, Some((handler, arguments)), registered, None, None)
+    }
+
+    /// Complete a previously admitted sudo command with the target verified by
+    /// the account transport. The original packet is routed again in the write transaction.
+    pub fn invoke_sudo_with_target(
+        &self,
+        event: &Event,
+        handler: &str,
+        arguments: &str,
+        registered: &[Registration],
+        peer: i64,
+    ) -> Result<Vec<Action>> {
+        anyhow::ensure!(
+            handler.starts_with("sudo.") && peer != 0,
+            "invalid sudo target"
+        );
+        self.handle_command(
+            event,
+            Some((handler, arguments)),
+            registered,
+            None,
+            Some(peer),
+        )
     }
 
     /// Supply the live host context only to an authorized status invocation.
@@ -836,6 +877,7 @@ impl Services {
             Some(("status", arguments)),
             registered,
             Some(snapshot),
+            None,
         )
     }
 
@@ -845,6 +887,7 @@ impl Services {
         expected: Option<(&str, &str)>,
         catalog: &[Registration],
         snapshot: Option<StatusSnapshot>,
+        verified_sudo_target: Option<i64>,
     ) -> Result<Vec<Action>> {
         if !permissions::eligible_message(event)
             || event.text.is_empty()
@@ -927,6 +970,7 @@ impl Services {
                 grants,
                 language,
                 prefix: call.prefix,
+                verified_sudo_target,
             };
             let args = call.arguments.as_str();
             let text = match handler {
@@ -940,7 +984,7 @@ impl Services {
                     &context.language,
                     jiff::Timestamp::now(),
                 ),
-                "lang" => self.language_command(args, &context.language)?.into(),
+                "lang" => self.language_command(args, &context.language)?,
                 "sysinfo" => return Ok(Reply::SystemInfo(context.language)),
                 "ping" => "Pong!".into(),
                 "id" => ids(event),
@@ -981,7 +1025,11 @@ impl Services {
             Ok(Reply::SystemInfo(language)) => {
                 event.formatted_response(crate::sysinfo::render(&self.0.dir, &language))
             }
-            Err(error) if admitted && error.is::<InvalidInput>() => {
+            Err(error)
+                if admitted
+                    && (error.is::<InvalidInput>()
+                        || (expected.is_none() && error.is::<SudoReplyRequired>())) =>
+            {
                 event.response(error.to_string())
             }
             Err(error) => return Err(error),

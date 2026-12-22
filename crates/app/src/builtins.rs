@@ -35,6 +35,11 @@ pub struct Builtins {
     services: Services,
 }
 
+enum LiveInput {
+    Status(StatusSnapshot),
+    SudoTarget(i64),
+}
+
 impl Builtins {
     pub fn services(&self) -> &Services {
         &self.services
@@ -108,8 +113,32 @@ impl Builtins {
         commands: &Commands,
         snapshot: StatusSnapshot,
     ) -> Result<CallbackResult> {
-        self.run("status", event, arguments, commands, Some(snapshot))
-            .await
+        self.run(
+            "status",
+            event,
+            arguments,
+            commands,
+            Some(LiveInput::Status(snapshot)),
+        )
+        .await
+    }
+
+    pub async fn sudo_with_target(
+        &self,
+        handler: &str,
+        event: &Event,
+        arguments: &str,
+        commands: &Commands,
+        peer: i64,
+    ) -> Result<CallbackResult> {
+        self.run(
+            handler,
+            event,
+            arguments,
+            commands,
+            Some(LiveInput::SudoTarget(peer)),
+        )
+        .await
     }
 
     async fn run(
@@ -118,15 +147,20 @@ impl Builtins {
         event: &Event,
         arguments: &str,
         commands: &Commands,
-        snapshot: Option<StatusSnapshot>,
+        input: Option<LiveInput>,
     ) -> Result<CallbackResult> {
         let handler = handler.to_owned();
         let rows = commands.0.clone();
         let services = self.services.clone();
         let event = event.clone();
         let args = arguments.to_owned();
-        let actions = tokio::task::spawn_blocking(move || match snapshot {
-            Some(snapshot) => services.invoke_status(&event, &args, &rows, snapshot),
+        let actions = tokio::task::spawn_blocking(move || match input {
+            Some(LiveInput::Status(snapshot)) => {
+                services.invoke_status(&event, &args, &rows, snapshot)
+            }
+            Some(LiveInput::SudoTarget(peer)) => {
+                services.invoke_sudo_with_target(&event, &handler, &args, &rows, peer)
+            }
             None => services.invoke_builtin(&event, &handler, &args, &rows),
         })
         .await??;

@@ -67,7 +67,8 @@ int: 数字
 rmpfp_p: 删除了
 rmpfp_l: 张头像。
 ## profile
-profile_des: 生成一位用户简介 ~ 消息有点长
+profile_des: "按用户名或 ID 查看资料。回复消息可查看发送者，省略目标可查看自己。"
+user_target_parameters: "[用户名或 ID]"
 profile_process: 正在生成用户简介摘要中 . . .
 profile_e_no: 指定的用户不存在。
 profile_e_nou: 指定的道纹不存在。
@@ -94,12 +95,12 @@ profile_group: 群组
 profile_members: 成员数量
 profile_type: 类型
 ## block
-block_des: 拉黑一个用户
+block_des: "按用户名或 ID 拉黑用户，也可回复对方的消息。在私聊中可省略目标。"
 block_process: 正在拉黑中 . . .
 block_success: 成功拉黑
 block_exist: 已存在黑名单中。
 ## unblock
-unblock_des: 取消拉黑一个用户
+unblock_des: "按用户名或 ID 解除拉黑，也可回复对方的消息。在私聊中可省略目标。"
 unblock_process: 正在取消拉黑中 . . .
 unblock_success: 成功取消拉黑
 unblock_exist: 不存在黑名单中。
@@ -155,12 +156,12 @@ parseqr_e_noqr: 回复的附件不是 QR 码。
 parseqr_log: 已解析一张带有 QR 码的消息，内容：
 #backup
 ## backup
-backup_des: 备份数据文件到本地以及日志频道，支持数据库的全量备份，安全可靠。
+backup_des: "将实例的数据和插件备份到本地，并在当前对话留下备份回执。"
 backup_process: 备份中，请耐心等待备份程序完成...
 backup_success_channel: 数据文件备份完成并已打包发送到 Log 频道！
 backup_success: 数据文件备份完成！
 ## recovery
-recovery_des: 从本地备份或者所回复的备份文件中恢复数据，支持数据库的全量恢复，方便快速。
+recovery_des: "回复本次运行最近一次本地备份的原回执，恢复实例并重启。"
 recovery_file_error: 未知的文件，可能并不是通过 PagerMaid 所备份的文件类型。
 recovery_down: 正在下载备份文件到本地... 在备份的过程中，建议减少使用 PagerMaid
 recovery_process: 开始恢复，可能需要一定的时间。。
@@ -198,7 +199,7 @@ handle_failure_error: 出错了呜呜呜 ~ 请报告此问题。
 #clock
 ## time
 time_des: 显示特定区域的时间，如果参数为空，则默认显示配置值。
-time_parameters: <地区>
+time_parameters: "[地区或时区]"
 time_time: 时间
 time_config: 出错了呜呜呜 ~ 配置文件填写错误
 #external
@@ -287,14 +288,15 @@ id_hint: 以下是被回复消息的信息
 id_is_bot_yes: "是"
 id_da: 死号
 ## uslog
-uslog_des: 将消息存入自己的收藏夹。
+uslog_des: "输入文字或回复一条消息，将它保存到自己的收藏夹。"
 uslog_success: 已记录。
 uslog_log_disable: 出错了呜呜呜 ~ 日志记录已禁用。
 ## log
-log_des: 将消息存入自己的收藏夹并移除命令。
+log_des: "输入文字或回复一条消息，将它保存到自己的收藏夹并删除命令。"
+log_parameters: "[文字]"
 ## re
 re_des: 在当前会话复读回复的消息。（需要回复一条消息）
-re_parameters: <次数>
+re_parameters: "[次数]"
 re_too_big: 呜呜呜出错了...这个数字太大惹
 re_arg_error: 呜呜呜出错了...可能参数包含了数字以外的符号
 re_forbidden: 呜呜呜出错了...此群组的消息禁止转发
@@ -328,7 +330,7 @@ hitokoto_type_meme: 抖机灵
 #plugin
 ## apt
 apt_des: 用于管理安装到 RustMaid 的插件。
-apt_parameters: "{list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting} <插件名称/文件>"
+apt_parameters: "[list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting]"
 apt_name: "RustMaid 插件管理器"
 apt_processing: 安装插件中 . . .
 apt_no_py: 出错了呜呜呜 ~ 无法从附件获取插件文件。
@@ -361,6 +363,7 @@ apt_loading_from_online_and_updating: "正在读取云端插件列表...完成\n
 apt_reading_list: "正在读取云端插件列表...完成\n正在读取本地插件版本信息...完成\n"
 apt_search_no_name: 没插件名我怎么搜索？
 apt_search_not_found: 未在插件仓库中搜索到相关插件。
+apt_search_invalid_pattern: "搜索用的正则表达式无效。"
 apt_search_result_hint: 以下是插件仓库的搜索结果
 apt_search_supporting: 仍在周期中
 apt_search_not_supporting: 已弃疗
@@ -375,26 +378,29 @@ apt_plugin_des_short: 说明
 apt_source_des: "添加/删除/查看 自定义插件源"
 apt_source_parameters: "add <来源地址> / del <来源地址>"
 apt_source_not_found: 当前没有自定义插件源
-apt_source_header: "当前自定义插件源:"
+apt_source_header: "插件源"
 apt_source_add_success: 添加成功
 apt_source_del_success: 删除成功
 apt_source_add_failed: 添加失败，此源已存在
 apt_source_add_invalid: 添加失败，此源无效
 apt_source_del_failed: 删除失败，此源不存在
+apt_source_del_error: "无法删除这个插件源。"
 #prune
 ## prune
 prune_des: 以此命令回复某条消息，将删除最新一条消息至该条消息之间的所有消息。限制：基于消息 ID 的 1000 条消息，大于 1000 条可能会触发删除消息过快限制。（非群组管理员只删除自己的消息）
 prune_hint1: 批量删除了
 prune_hint2: 条消息。
 ## selfprune
-sp_des: 删除当前对话您发送的特定数量的消息。限制：基于消息 ID 的 1000 条消息，大于 1000 条可能会触发删除消息过快限制。入群消息非管理员无法删除。（倒序）当数字足够大时即可实现删除所有消息。
+sp_des: "按数量清理自己在当前话题发送的消息。省略数量时，回复待清理范围的第一条消息。单次最多 1000 条。"
 sp_parameters: <数量>
+selfprune_parameters: "[数量]"
+yourprune_parameters: "<数量>"
 sp_hint: 自行发送的
 ## yourprune
-yp_des: 删除当前对话您回复用户所发送的特定数量的消息。限制：基于消息 ID 的 1000 条消息，大于 1000 条可能会触发删除消息过快限制。（倒序、需要删除消息权限）当数字足够大时即可实现删除所有消息。
+yp_des: "回复目标发送者的一条消息，并指定要在当前话题清理的数量，最多 1000 条。删除他人消息需要相应权限。"
 yp_hint: 回复用户所发送的
 ## del
-del_des: 删除当前对话您回复的那条消息。（需要回复一条消息）
+del_des: "删除命令本身。回复消息时，也删除被回复的消息。"
 del_notification: 删除了一条消息。
 del_BadRequestError: 出错了呜呜呜 ~ 缺少删除此消息的权限。
 ## send_prune_notify
@@ -575,7 +581,7 @@ chat_error: 出错了呜呜呜 ~ 请尝试手动加入 @PagerMaid_Modify
 chat_join_success: 您已成功加入
 #update
 ## update
-update_des: 从远程来源检查更新，并将其安装到 PagerMaid。
+update_des: "检查并安装 RustMaid 的官方发行更新。"
 update_processing: 正在检查远程源以进行更新 . . .
 update_platform_version: 系统版本号
 update_git_version: Git 版本号

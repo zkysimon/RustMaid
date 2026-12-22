@@ -2,15 +2,40 @@
 import asyncio
 import inspect
 from contextlib import redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
-SUFFIX = "\n\n> PagerMaid has been restarted."
+from pyrogram import raw as pr
+from pyrogram.raw.core.tl_object import TLObject
+from telethon import functions, types as tt
+from telethon.extensions import BinaryReader
+
+LABEL = "PagerMaid has been restarted."
+SUFFIX = "\n\n" + LABEL
+
+
+def decode(data, modify):
+    return BinaryReader(data).tgread_object() if modify else TLObject.read(BytesIO(data))
+
+
+def units(value):
+    return len(value.encode("utf-16-le")) // 2
 
 
 async def exercise():
     messages = {}
+    spans = {}
+    dialogs = {}
+    incoming_from_self = set()
+    channel = -1000000000007
+
+    def target(cid, *, input_peer=False):
+        if cid == channel:
+            return tt.InputPeerChannel(7, 1234) if input_peer else tt.PeerChannel(7)
+        assert cid == -7
+        return tt.InputPeerChat(7) if input_peer else tt.PeerChat(7)
+
     reads = []
     edits = []
     faults = {}
@@ -19,8 +44,8 @@ async def exercise():
     owner = 42
 
     def client(modify):
-        sdk = Mock()
-        sdk.me = NS(id=owner)
+        sdk = AsyncMock() if modify else Mock()
+        sdk.me = NS(id=owner, is_self=True)
 
         async def fetch(cid, *args, **kw):
             if modify:
@@ -36,31 +61,62 @@ async def exercise():
             if faults.pop((mid, "read"), False):
                 raise OSError("synthetic fetch failure")
             body, caption, owned = messages[mid]
-            if modify:
-                return NS(chat_id=cid, id=mid, out=owned, sender=NS(is_self=owned),
-                          raw_text=body, media=True if caption else None)
-            return NS(chat=NS(id=cid), id=mid, outgoing=owned, from_user=NS(is_self=owned),
-                      text=None if caption else body, caption=body if caption else None)
+            assert cid == dialogs.get(mid, -7)
+            message = tt.Message(id=mid, peer_id=target(cid), date=None,
+                                 message=body, out=owned and mid not in incoming_from_self,
+                                 from_id=tt.PeerUser(owner if owned else 17),
+                                 media=tt.MessageMediaPhoto() if caption else None, invert_media=caption,
+                                 entities=[decode(data, True) for data in spans.get(mid, [])])
+            return message if modify else decode(bytes(message), False)
 
-        async def edit(cid, mid, text, *, parse_mode):
-            if modify:
-                assert parse_mode is None
-            else:
-                assert parse_mode.value == "disabled"
-            body, caption, owned = messages[mid]
-            assert cid == -7 and owned
-            edits.append((modify, mid, text))
-            messages[mid] = (text, caption, owned)
+        async def edit(request):
+            # Decode both real SDK requests with the other dialect's TL schema.
+            data = bytes(request) if modify else request.write()
+            assert type(decode(data, not modify)).__name__ in ("EditMessage", "EditMessageRequest")
+            req = decode(data, True)
+            assert isinstance(req, functions.messages.EditMessageRequest)
+            mid = req.id
+            _, caption, owned = messages[mid]
+            cid = dialogs.get(mid, -7)
+            assert owned and req.peer == target(cid, input_peer=True) and req.media is None
+            assert req.no_webpage and bool(req.invert_media) == caption and req.rich_message is None
+            assert isinstance(req.entities[-1], tt.MessageEntityBlockquote)
+            edits.append((modify, mid, req.message))
+            messages[mid] = (req.message, caption, owned)
+            spans[mid] = [bytes(entity) for entity in req.entities]
             if faults.pop((mid, "ack"), False):
                 raise OSError("synthetic lost edit acknowledgement")
-            if faults.pop((mid, "wrong_ack"), False):
-                return NS(id=mid + 1, chat_id=cid, chat=NS(id=cid))
-            return True
+            ack_id = mid + 1 if faults.pop((mid, "wrong_ack"), False) else mid
+            msg = tt.Message(id=ack_id, peer_id=target(cid), date=None, message=req.message)
+            if cid == channel:
+                update = tt.UpdateEditChannelMessage(msg, pts=1, pts_count=1)
+                ack = tt.Updates(updates=[update], users=[], chats=[], date=None, seq=1)
+            else:
+                ack = tt.UpdateShort(update=tt.UpdateEditMessage(msg, pts=1, pts_count=1), date=None)
+            return decode(bytes(ack), modify)
 
         sdk.get_messages = AsyncMock(side_effect=fetch)
-        sdk.edit_message = AsyncMock(side_effect=edit)
-        sdk.edit_message_text = AsyncMock(side_effect=edit)
-        sdk.edit_message_caption = AsyncMock(side_effect=edit)
+        def peer(cid):
+            return decode(bytes(target(cid, input_peer=True)), modify)
+
+        if modify:
+            sdk.get_input_entity = AsyncMock(side_effect=peer)
+            sdk.side_effect = edit
+        else:
+            sdk.resolve_peer = AsyncMock(side_effect=peer)
+
+            async def invoke(request):
+                if isinstance(request, pr.functions.channels.GetMessages):
+                    assert (request.channel.channel_id, request.channel.access_hash) == (7, 1234)
+                    message = await fetch(channel, request.id[0].id)
+                elif isinstance(request, pr.functions.messages.GetMessages):
+                    message = await fetch(-7, request.id[0].id)
+                else:
+                    return await edit(request)
+                return pr.types.messages.Messages(messages=[message], topics=[], chats=[],
+                                                  users=[pr.types.User(id=owner, is_self=True)])
+
+            sdk.invoke = AsyncMock(side_effect=invoke)
         return sdk
 
     def create():
@@ -198,7 +254,9 @@ async def exercise():
     system = pyro["pagermaid.modules.system"]
     # Drive the actual registered startup hook, concurrently with a direct call.
     await asyncio.gather(pyro["pagermaid.hook"].HookRunner.startup(), system.restart_startup_hook(bridge.pyro))
-    bridge.pyro.edit_message_caption.assert_awaited_once()
+    writes = [call for call in bridge.pyro.invoke.await_args_list
+              if isinstance(call.args[0], pr.functions.messages.EditMessage)]
+    assert len(writes) == 1
     assert messages == {1: ("caption" + SUFFIX, True, True), 2: ("text" + SUFFIX, False, True),
                         3: ("original" + SUFFIX, False, True)}
     assert [mid for _, mid, _ in edits] == [2, 3, 1]
@@ -224,6 +282,70 @@ async def exercise():
     assert shared["sqlite"]["exit_msg"] == {"cid": -7, "mid": 4}
     await system.process_exit(True, bridge.pyro)
     assert "exit_msg" not in shared["sqlite"]
+
+    # The two SDKs read the same TL body and caption entities; there is no
+    # parser between a literal Markdown/HTML string and messages.editMessage.
+    for tele, modules, sdk in ((True, modify, bridge.modify), (False, pyro, bridge.pyro)):
+        system = modules["pagermaid.modules.system"]
+        for caption in (False, True):
+            mid = 10 + 2 * int(tele) + int(caption)
+            cid = dialogs[mid] = channel if caption else -7
+            if not tele and not caption:
+                incoming_from_self.add(mid)
+            capacity = (1024 if caption else 4096) - units(SUFFIX)
+            prefix = "😀 **<b>" + "x" * (capacity - units("😀 **<b>") - 1)
+            body = prefix + "😀z"
+            messages[mid] = (body, caption, True)
+            emoji = tt.MessageEntityCustomEmoji(0, 2, 123456)
+            mention = tt.MessageEntityMentionName(3, 2, 17)
+            diff = tt.MessageEntityDiffInsert(6, 1)
+            spans[mid] = [bytes(emoji), bytes(mention), bytes(tt.MessageEntityUnderline(5, units(body) - 5)),
+                          bytes(diff), bytes(tt.MessageEntityCustomEmoji(units(prefix), 2, 765))]
+            shared["sqlite"]["exit_msg"] = {"cid": cid, "mid": mid}
+            faults[(mid, "ack")] = True
+            before = len(edits)
+            await system.process_exit(True, sdk)
+            assert shared["sqlite"]["exit_msg"] == {"cid": cid, "mid": mid}
+            assert messages[mid] == (prefix + SUFFIX, caption, True)
+            assert spans[mid] == [
+                bytes(emoji),
+                bytes(tt.InputMessageEntityMentionName(3, 2, tt.InputUserFromMessage(target(cid, input_peer=True), mid, 17))),
+                bytes(tt.MessageEntityUnderline(5, units(prefix) - 5)), bytes(diff),
+                bytes(tt.MessageEntityBlockquote(units(prefix) + 2, units(LABEL))),
+            ]
+            await system.process_exit(True, sdk)
+            assert len(edits) == before + 1 and "exit_msg" not in shared["sqlite"]
+
+        messages[20] = ("old receipt\n\n> " + LABEL, False, True)
+        shared["sqlite"]["exit_msg"] = {"cid": -7, "mid": 20}
+        before = len(edits)
+        await system.process_exit(True, sdk)
+        assert len(edits) == before and "exit_msg" not in shared["sqlite"]
+
+        # A substitute SDK or a resolved peer for another conversation cannot
+        # consume even a valid historical marker or reach get_messages/edit.
+        mid = 30 + int(tele)
+        messages[mid] = ("pending", False, True)
+        marker = {"cid": -7, "mid": mid}
+        shared["sqlite"]["exit_msg"] = marker
+        before = len(reads), len(edits)
+        try:
+            await system.process_exit(True, Mock())
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("unmanaged client was allowed to deliver a receipt")
+        resolver = sdk.get_input_entity if tele else sdk.resolve_peer
+        original_resolver = resolver.side_effect
+        resolver.side_effect = lambda _: decode(bytes(tt.InputPeerChat(8)), tele)
+        try:
+            await system.process_exit(True, sdk)
+        finally:
+            resolver.side_effect = original_resolver
+        assert (len(reads), len(edits)) == before and shared["sqlite"]["exit_msg"] == marker
+        await system.process_exit(True, sdk)
+        assert messages[mid] == ("pending" + SUFFIX, False, True)
+        assert "exit_msg" not in shared["sqlite"]
     await close(shared)
 
 

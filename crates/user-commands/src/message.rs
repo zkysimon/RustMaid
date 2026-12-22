@@ -1,6 +1,6 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use grammers_tl_types::{enums as e, functions as f, types as t};
 use pagermaid_model::Action;
 use serde_json::Value;
@@ -10,64 +10,10 @@ use crate::{
     rpc, translated_error, Command,
 };
 
-/// A cold start without a Python worker can still acknowledge the old cid/mid marker.
-/// Only the verified message is edited; its contents are never returned to the caller.
-pub async fn complete_saved_restart(
-    owner: i64,
-    row: &pagermaid_services::restart::Receipt,
-    host: &dyn crate::Host,
-) -> Result<()> {
-    let target = &row.target;
-    anyhow::ensure!(
-        owner > 0
-            && target.account.is_none_or(|id| id == owner)
-            && row.notice.is_none()
-            && target.mid > 0
-            && target.cid != 0,
-        "invalid saved restart receipt"
-    );
-    let event = pagermaid_model::Event {
-        id: target.mid.into(),
-        chat_id: target.cid,
-        sender_id: owner,
-        text: String::new(),
-        outgoing: true,
-        kind: "message".into(),
-        topic_id: None,
-        raw: Some(serde_json::json!({"self_id":owner})),
-    };
-    let cmd = Command {
-        event: &event,
-        host,
-        lang: Default::default(),
-    };
-    let dialog = cmd.dialog(target.cid).await?;
-    let page = cmd.message_page(&dialog, target.mid).await?;
-    let message = page
-        .messages
-        .into_iter()
-        .find_map(|m| match m {
-            e::Message::Message(m)
-                if m.id == target.mid
-                    && crate::peer::marked(&m.peer_id) == Some(target.cid)
-                    && cmd.outgoing_message(&m)
-                    && !m.post
-                    && cmd.author(&m) == Some(owner) =>
-            {
-                Some(m)
-            }
-            _ => None,
-        })
-        .context("saved restart message is unavailable or belongs to another sender")?;
-    let caption = matches!(
-        message.media,
-        Some(e::MessageMedia::Photo(_) | e::MessageMedia::Document(_))
-    );
-    if let Some(text) = row.completed_body(&message.message, caption) {
-        host.invoke(event.response(text)).await?;
-    }
-    Ok(())
-}
+mod entities;
+mod note;
+mod restart;
+pub use restart::{complete_restart_receipt, complete_saved_restart, RestartBody, RestartDialog};
 
 impl Command<'_> {
     pub(super) fn check_forward(&self, reply: &Reply) -> Result<()> {
@@ -209,12 +155,25 @@ impl Command<'_> {
         Ok(vec![])
     }
 
-    async fn send_text(&self, target: &Dialog, text: &str) -> Result<()> {
+    async fn send_saved_note(&self, owner: i64, text: &str) -> Result<()> {
+        let entities = self
+            .original_message()?
+            .filter(|message| message.message == self.event.text)
+            .and_then(|message| message.entities)
+            .unwrap_or_default();
+        let (message, mut entities) = note::format(&self.event.text, text, entities);
+        if entities
+            .iter()
+            .any(|e| matches!(e, e::MessageEntity::MentionName(_)))
+        {
+            let source = self.dialog(self.event.chat_id).await?;
+            entities::prepare_mentions(&mut entities, &source.input, self.command_id()?);
+        }
         self.rpc(&f::messages::SendMessage {
-            peer: target.input.clone(),
-            message: text.to_owned(),
-            random_id: self.send_id("log", target.id, 0),
-            reply_to: self.destination_reply(target.id, None)?,
+            peer: e::InputPeer::PeerSelf,
+            message,
+            random_id: self.send_id("log", owner, 0),
+            reply_to: self.destination_reply(owner, None)?,
             no_webpage: false,
             silent: false,
             background: false,
@@ -224,7 +183,7 @@ impl Command<'_> {
             invert_media: false,
             allow_paid_floodskip: false,
             reply_markup: None,
-            entities: None,
+            entities: (!entities.is_empty()).then_some(entities),
             schedule_date: None,
             schedule_repeat_period: None,
             send_as: None,
@@ -255,7 +214,7 @@ impl Command<'_> {
             self.check_forward(&reply)?;
             self.forward(&source, &dest, id, 0).await?;
         } else if !args.trim().is_empty() {
-            self.send_text(&dest, args).await?;
+            self.send_saved_note(dest.id, args).await?;
         } else {
             return Err(translated_error(
                 "arg_error",

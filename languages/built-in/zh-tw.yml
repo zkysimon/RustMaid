@@ -67,7 +67,8 @@ int: 數字
 rmpfp_p: 刪除了
 rmpfp_l: 張頭貼
 ## profile
-profile_des: 生成一位用戶的介紹（訊息有點長）
+profile_des: "依使用者名稱或 ID 查看資料。回覆訊息可查看傳送者，省略目標可查看自己。"
+user_target_parameters: "[使用者名稱或 ID]"
 profile_process: 生成用戶介紹摘要中…
 profile_e_no: 指定的用戶不存在。
 profile_e_nou: 指定的用戶名不存在。
@@ -94,12 +95,12 @@ profile_group: 群組
 profile_members: 成員數量
 profile_type: 類型
 ## block
-block_des: 拉黑一個用戶
+block_des: "依使用者名稱或 ID 封鎖使用者，也可回覆對方的訊息。在私聊中可省略目標。"
 block_process: 正在拉黑中 . . .
 block_success: 成功拉黑
 block_exist: 已存在黑名單中。
 ## unblock
-unblock_des: 取消拉黑一個用戶
+unblock_des: "依使用者名稱或 ID 解除封鎖，也可回覆對方的訊息。在私聊中可省略目標。"
 unblock_process: 正在取消拉黑中 . . .
 unblock_success: 成功取消拉黑
 unblock_exist: 不存在黑名單中。
@@ -155,12 +156,12 @@ parseqr_e_noqr: 回覆的附件錯誤！
 parseqr_log: 已解析QR 扣的內容，如下：
 #backup
 ## backup
-backup_des: 備份數據文件到本地以及日誌頻道，支援數據庫備份，安全可靠。
+backup_des: "將實例的資料與插件備份到本機，並在目前對話中留下備份回執。"
 backup_process: 備份中，請耐心等待備份程序完成...
 backup_success_channel: 數據文件備份完成並已打包發送到 Log 頻道！
 backup_success: 數據文件備份完成！
 ## recovery
-recovery_des: 從本地備份或者所回复的備份文件中恢復數據，支持數據庫的全量恢復，方便快速。
+recovery_des: "回覆本次執行期間最新本機備份的原回執，即可還原實例並重新啟動。"
 recovery_file_error: 未知的文件，可能並不是通過 PagerMaid 所備份的文件類型。
 recovery_down: 正在下載備份文件到本地... 備份的過程中，建議減少使用 PagerMaid
 recovery_process: 開始恢復，可能需要一定的時間。。
@@ -198,7 +199,7 @@ handle_failure_error: Error！請報告此問題。
 #clock
 ## time
 time_des: 顯示特定區域的時間。
-time_parameters: <地區>
+time_parameters: "[地區或時區]"
 time_time: 時間
 time_config: 出錯了嗚嗚嗚 ~ 配置文件填寫錯誤
 #external
@@ -287,14 +288,15 @@ id_hint: 以下：
 id_is_bot_yes: "是"
 id_da: 死號
 ## uslog
-uslog_des: 將訊息存入自己的「已儲存訊息」。
+uslog_des: "輸入文字或回覆一則訊息，將它存入自己的「已儲存訊息」。"
 uslog_success: 紀錄了。
 uslog_log_disable: Error！日誌紀錄被禁用。
 ## log
-log_des: 將訊息存入自己的「已儲存訊息」並移除指令。
+log_des: "輸入文字或回覆一則訊息，將它存入自己的「已儲存訊息」並刪除指令。"
+log_parameters: "[文字]"
 ## re
 re_des: 在目前聊天室復讀回覆的訊息。
-re_parameters: <次數>
+re_parameters: "[次數]"
 re_too_big: Error！數字過大
 re_arg_error: Error！不是數字！
 re_forbidden: Error！您没有权限！
@@ -328,7 +330,7 @@ hitokoto_type_meme: 迷因
 #plugin
 ## apt
 apt_des: 用於管理插件。
-apt_parameters: "{list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting} <插件名稱/文件>"
+apt_parameters: "[list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting]"
 apt_name: "RustMaid 插件管理器"
 apt_processing: 安裝插件中…
 apt_no_py: Error！無法獲取插件文件。
@@ -361,6 +363,7 @@ apt_loading_from_online_and_updating: "正在獲取雲端插件列表（1/3）\n
 apt_reading_list: "正在獲取雲端插件列表（1/2）\n正在讀取本地插件版本訊息（2/2）"
 apt_search_no_name: 沒有插件名！
 apt_search_not_found: 未搜索到您指定的插件。
+apt_search_invalid_pattern: "搜尋用的正規表示式無效。"
 apt_search_result_hint: 以下是搜索結果。
 apt_search_supporting: 仍在支援週期中。
 apt_search_not_supporting: 已不被支援。
@@ -375,26 +378,29 @@ apt_plugin_des_short: 說明
 apt_source_des: "新增/刪除/檢視 自訂插件來源"
 apt_source_parameters: "add <來源位址> / del <來源位址>"
 apt_source_not_found: 目前沒有自訂插件來源
-apt_source_header: "當前自訂插件來源:"
+apt_source_header: "插件來源"
 apt_source_add_success: 添加成功
 apt_source_del_success: 刪除成功
 apt_source_add_failed: 新增失敗，此來源已存在
 apt_source_add_invalid: 新增失敗，此來源無效
 apt_source_del_failed: 刪除失敗，此來源不存在
+apt_source_del_error: "無法刪除這個插件來源。"
 #prune
 ## prune
 prune_des: 刪除回覆的訊息後的所有消息。
 prune_hint1: 批量刪除了
 prune_hint2: 條訊息
 ## selfprune
-sp_des: 刪除您發送的特定數量訊息。
+sp_des: "依數量清理自己在目前話題中傳送的訊息。省略數量時，請回覆待清理範圍的第一則訊息。每次最多 1000 則。"
 sp_parameters: <數量>
+selfprune_parameters: "[數量]"
+yourprune_parameters: "<數量>"
 sp_hint: 自行發送的
 ## yourprune
-yp_des: 刪除您回覆用戶的特定數量訊息。
+yp_des: "回覆目標傳送者的一則訊息，並指定要在目前話題中刪除的數量，最多 1000 則。刪除他人訊息需要相應權限。"
 yp_hint: 回覆用戶所發送的
 ## del
-del_des: 刪除您回覆的訊息
+del_des: "刪除指令本身。回覆訊息時，也刪除被回覆的訊息。"
 del_notification: 刪除了一條訊息。
 del_BadRequestError: Error！沒有權限。
 ## send_prune_notify
@@ -575,7 +581,7 @@ chat_error: Error！請手動加入 @PagerMaid_Modify
 chat_join_success: 您已成功加入
 #update
 ## update
-update_des: 檢查更新並安裝
+update_des: "檢查並安裝 RustMaid 的官方版本更新。"
 update_processing: 正在檢查源…
 update_platform_version: 系統版本號
 update_git_version: Git 版本號

@@ -21,12 +21,24 @@ impl Transport for Account {
         ensure!(owner == 42, "switched account");
         self.calls.lock().unwrap().push(action.clone());
         if action.op == "raw" {
-            return self
+            let step = self
                 .uploads
                 .lock()
                 .unwrap()
                 .pop()
-                .context("unexpected raw operation");
+                .context("unexpected raw operation")?;
+            if let Some(expected) = step.get("expect") {
+                assert_eq!(action.extra, expected["extra"]);
+                if let Some(chat) = expected["chat_id"].as_i64() {
+                    assert_eq!(action.chat_id, chat);
+                }
+                ensure!(
+                    step["lost_ack"] != true,
+                    "synthetic acknowledgement lost after edit"
+                );
+                return Ok(step["value"].clone());
+            }
+            return Ok(step);
         }
         assert_eq!(action.op, "edit");
         let previous = self.edits.lock().unwrap().insert(
@@ -72,6 +84,56 @@ fn open(root: &std::path::Path, account: Arc<Account>) -> Result<Arc<Runtime>> {
     let instance = Instance::open(root)?;
     let journal = Journal::open(&instance.root)?;
     Runtime::open_with_journal(Arc::new(instance), None, account, Some(Arc::new(journal)))
+}
+
+fn restart_read(chat: i64, id: i32, body: &str, quote: Option<(i32, i32)>) -> Value {
+    use grammers_tl_types::types as t;
+    let (_, mut message) = telegram_fixture::packet(id, body, None);
+    if chat < 0 {
+        message.peer_id = t::PeerChat { chat_id: -chat }.into();
+        message.from_id = Some(t::PeerUser { user_id: 42 }.into());
+    }
+    message.entities = quote.map(|(offset, length)| {
+        vec![t::MessageEntityBlockquote {
+            collapsed: false,
+            offset,
+            length,
+        }
+        .into()]
+    });
+    let mut step = telegram_fixture::read(message);
+    step["expect"]["chat_id"] = chat.into();
+    step
+}
+
+fn restart_write(chat: i64, id: i32, body: &str, label: &str) -> Value {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use grammers_tl_types::{enums as e, functions as f, types as t, Serializable};
+    let edit = f::messages::EditMessage {
+        no_webpage: true,
+        invert_media: false,
+        peer: if chat < 0 {
+            t::InputPeerChat { chat_id: -chat }.into()
+        } else {
+            e::InputPeer::PeerSelf
+        },
+        id,
+        message: Some(format!("{body}\n\n{label}")),
+        media: None,
+        reply_markup: None,
+        entities: Some(vec![t::MessageEntityBlockquote {
+            collapsed: false,
+            offset: body.encode_utf16().count() as i32 + 2,
+            length: label.encode_utf16().count() as i32,
+        }
+        .into()]),
+        schedule_date: None,
+        schedule_repeat_period: None,
+        quick_reply_shortcut_id: None,
+        rich_message: None,
+    };
+    json!({"expect":{"chat_id":chat,"extra":{"tl":STANDARD.encode(edit.to_bytes())}},
+           "value":{"tl":STANDARD.encode(e::Updates::TooLong.to_bytes())}})
 }
 
 #[tokio::test]
@@ -160,20 +222,39 @@ async fn authorized_restart_waits_for_dispatch_and_keeps_unconfirmed_edits_acros
                 .await
                 .is_err()
         );
+        let mut write = restart_write(-7, 10, "RustMaid restarts.", "RustMaid has been restarted.");
+        write["lost_ack"] = true.into();
         account
-            .lose_next
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+            .uploads
+            .lock()
+            .unwrap()
+            .extend([write, restart_read(-7, 10, "RustMaid restarts.", None)]);
         assert!(app.complete_restart(42, &rows[0]).await.is_err());
         assert_eq!(app.pending_restarts(42).await?.len(), 2);
     }
     let app = open(dir.path(), account.clone())?;
     app.start_plugins().await?;
-    app.complete_restarts(42, app.pending_restarts(42).await?)
-        .await?;
+    let notice = "RustMaid restarts.";
+    let label = "RustMaid has been restarted.";
+    account.uploads.lock().unwrap().extend([
+        restart_write(42, 11, notice, label),
+        // A pending row may have survived even if the initial notice did not.
+        restart_read(42, 11, ",restart", None),
+        // Telegram applied the first edit before its acknowledgement was lost.
+        restart_read(
+            -7,
+            10,
+            &format!("{notice}\n\n{label}"),
+            Some((notice.len() as i32 + 2, label.len() as i32)),
+        ),
+    ]);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        app.complete_restarts(42, app.pending_restarts(42).await?),
+    )
+    .await??;
     assert!(app.pending_restarts(42).await?.is_empty());
-    let final_text = "RustMaid restarts.\n\n> RustMaid has been restarted.";
-    assert_eq!(account.edits.lock().unwrap()[&(-7, 10)], final_text);
-    assert_eq!(account.edits.lock().unwrap()[&(42, 11)], final_text);
+    assert!(account.uploads.lock().unwrap().is_empty());
     let before = account.calls.lock().unwrap().len();
     app.dispatch(message).await?;
     assert_eq!(before, account.calls.lock().unwrap().len());
@@ -182,6 +263,32 @@ async fn authorized_restart_waits_for_dispatch_and_keeps_unconfirmed_edits_acros
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn existing_native_receipt_uses_the_fetched_caption_limit() -> Result<()> {
+    use grammers_tl_types::{types as t, Deserializable};
+    let dir = tempfile::tempdir()?;
+    let account = Arc::new(Account::default());
+    let app = open(dir.path(), account.clone())?;
+    app.start_plugins().await?;
+    let db = app.builtins.services();
+    let notice = "😀".repeat(512);
+    let target = Target::new(Some(42), 42, 21)?;
+    db.remember_restart(&target, Some(&notice), "好😀")?;
+    db.accept_restart(&target)?;
+    let (_, mut message) = telegram_fixture::packet(21, &notice, None);
+    message.media = Some(t::MessageMediaPhoto::from_bytes(&[0; 4])?.into());
+    account.uploads.lock().unwrap().extend([
+        restart_write(42, 21, &"😀".repeat(509), "好😀"),
+        telegram_fixture::read(message),
+    ]);
+    let rows = app.pending_restarts(42).await?;
+    assert_eq!(rows.len(), 1);
+    app.complete_restart(42, &rows[0]).await?;
+    assert!(account.uploads.lock().unwrap().is_empty());
+    assert!(app.pending_restarts(42).await?.is_empty());
     Ok(())
 }
 
@@ -482,16 +589,16 @@ async fn cold_start_without_a_worker_recovers_an_old_sqlitedict_receipt() -> Res
     }
     let app = open(dir.path(), account.clone())?;
     app.start_plugins().await?;
-    account.uploads.lock().unwrap().push(json!({"tl":OWN}));
+    account.uploads.lock().unwrap().extend([
+        restart_write(-7, 19, "existing", "PagerMaid has been restarted."),
+        json!({"tl":OWN}),
+    ]);
     tokio::time::timeout(
         Duration::from_secs(2),
         app.complete_restarts(42, app.pending_restarts(42).await?),
     )
     .await??;
-    assert_eq!(
-        account.edits.lock().unwrap()[&(-7, 19)],
-        "existing\n\n> PagerMaid has been restarted."
-    );
+    assert!(account.uploads.lock().unwrap().is_empty());
     assert!(app.pending_restarts(42).await?.is_empty());
     assert!(app
         .builtins

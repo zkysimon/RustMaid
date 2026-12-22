@@ -223,6 +223,33 @@ fn ids_aliases_and_sudo_preserve_numeric_and_user_supplied_values() -> Result<()
 }
 
 #[test]
+fn sudo_usage_uses_the_active_alias_and_the_registered_subcommands() -> Result<()> {
+    let root = tempdir()?;
+    let services = Services::open(root.path().join("data"))?;
+    services.set_alias("sudo", "admins")?;
+    let children: Vec<_> = builtin_registrations()
+        .into_iter()
+        .filter(|row| row.parent.as_deref() == Some("sudo"))
+        .filter_map(|row| row.command)
+        .collect();
+    let example = format!(",admins {}", children.join("|"));
+    for command in [",admins", ",admins add one two"] {
+        let usage = response(&services, command)?;
+        assert!(usage.text.contains(&example));
+        assert_eq!(
+            usage.extra["entities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entity| entity["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["bold", "code"]
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn registered_commands_keep_their_owner_and_sudo_boundaries() -> Result<()> {
     let root = tempdir()?;
     let s = Services::open(root.path().join("data"))?;
@@ -341,7 +368,20 @@ fn native_clock_language_and_system_info_through_live_commands() -> Result<()> {
     let external =
         format!("{original}external: {{enabled: true, token: 'keep this exact value'}}\r\n");
     fs::write(&file, &external)?;
-    let report = response(&services, ",lang")?.text;
+    let lang_reply = response(&services, ",lang")?;
+    assert_spans(
+        &lang_reply,
+        &[
+            (TextStyle::Bold, tr("lang_current_lang")),
+            (TextStyle::Code, current_lang),
+            (TextStyle::Bold, tr("lang_all_lang")),
+            (TextStyle::Code, "en"),
+            (TextStyle::Code, "ja"),
+            (TextStyle::Code, "zh-cn"),
+            (TextStyle::Code, "zh-tw"),
+        ],
+    );
+    let report = lang_reply.text;
     assert!(report.contains(tr("lang_current_lang")) && report.contains(current_lang));
     assert!(report.contains(tr("lang_all_lang")) && report.contains("en，ja，zh-cn，zh-tw"));
     for bad in ["../zh-cn", "zz-missing", "en extra"] {

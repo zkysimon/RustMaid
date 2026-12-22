@@ -67,7 +67,8 @@ int: integer
 rmpfp_p: Removed
 rmpfp_l: profile picture(s).
 ## profile
-profile_des: Shows user profile in a large message.
+profile_des: "Show a profile by username, ID or reply. With no target, show your own profile."
+user_target_parameters: "[username | ID]"
 profile_process: Generating user profile summary . . .
 profile_e_no: The specified user does not exist.
 profile_e_nou: The username specified does not exist.
@@ -94,12 +95,12 @@ profile_group: Group
 profile_members: Members
 profile_type: Type
 ## block
-block_des: Block an user.
+block_des: "Block a user by username, ID or reply. In a private chat the other user is the default."
 block_process: Processing . . .
 block_success: Success block
 block_exist: is already a blacklist.
 ## unblock
-unblock_des: Unblock an user.
+unblock_des: "Unblock a user by username, ID or reply. In a private chat the other user is the default."
 unblock_process: Processing . . .
 unblock_success: Success unblock
 unblock_exist: isn't in a blacklist.
@@ -155,12 +156,12 @@ parseqr_e_noqr: Target is not a QR Code.
 parseqr_log: Parsed QR Code with content
 #backup
 ## backup
-backup_des: Backup data files to local and log channel, support database backup, safe and reliable.
+backup_des: "Back up this instance's data and plugins locally and leave a receipt in this chat."
 backup_process: Processing backup... It may take some time to complete.
 backup_success_channel: Backup complete! Zipped backup has been sent to log channel.
 backup_success: Backup complete!
 ## recovery
-recovery_des: Restore data from local backup or replied backup file, and support full database recovery easily and quickly.
+recovery_des: "Reply to the latest local backup receipt from this service run to restore the instance and restart it."
 recovery_file_error: Unknown backup file. It may not be the type of file backed up by PagerMaid.
 recovery_down: Downloading backup file to local... It is recommended to reduce the use of PagerMaid in the backup process.
 recovery_process: Restoring backup... It may take some time to complete.
@@ -198,7 +199,7 @@ handle_failure_error: Something went wrong oh woo woo ~ Please report this probl
 #clock
 ## time
 time_des: Display the time in a specific area. If the parameter is empty, the configuration value will be displayed by default.
-time_parameters: <area>
+time_parameters: "[area or time zone]"
 time_time: time
 time_config: Something went wrong oh woo woo ~ Please check your config file.
 #external
@@ -287,14 +288,15 @@ id_hint: The following is the information of the reply message
 id_is_bot_yes: "Yes"
 id_da: dead number
 ## uslog
-uslog_des: Save a message to your Saved Messages.
+uslog_des: "Send text or forward the replied-to message to Saved Messages."
 uslog_success: Logged.
 uslog_log_disable: Something went wrong, woooo~ Logging has been disabled.
 ## log
-log_des: Silently save a message to your Saved Messages.
+log_des: "Send text or forward the replied-to message to Saved Messages, then delete the command."
+log_parameters: "[text]"
 ## re
 re_des: Reread the reply message in the current conversation. (Need to reply to a message)
-re_parameters: <number of times>
+re_parameters: "[count]"
 re_too_big: oh oh something went wrong... this number is too big to provoke
 re_arg_error: Oh, something went wrong...maybe the parameter contains symbols other than numbers
 re_forbidden: Oh, something went wrong...you do not have permission to forward messages from this group.
@@ -328,7 +330,7 @@ hitokoto_type_meme: trembling
 #plugin
 ## apt
 apt_des: Used to manage plugins installed to RustMaid.
-apt_parameters: "{list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting} <plugin name/file>"
+apt_parameters: "[list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting]"
 apt_name: "RustMaid Plugins Manager"
 apt_processing: Installing plugins...
 apt_no_py: Something went wrong ~ Failed to get the plug-in file from the attachment.
@@ -361,6 +363,7 @@ apt_loading_from_online_and_updating: "Reading cloud plug-in list...complete\nre
 apt_reading_list: "Reading cloud plug-in list...complete\nreading local plug-in version information...complete\n"
 apt_search_no_name: How can I search without a plug-in name?
 apt_search_not_found: No related plugins were found in the plugin repository.
+apt_search_invalid_pattern: "Invalid regular expression in the plugin search."
 apt_search_result_hint: The following are the search results of the plugin repository
 apt_search_supporting: still in cycle
 apt_search_not_supporting: Abandoned treatment
@@ -375,26 +378,29 @@ apt_plugin_des_short: description
 apt_source_des: "Add/Del/View Custom Plugin Sources."
 apt_source_parameters: "add <URL> / del <URL>"
 apt_source_not_found: There is currently no custom plugin source.
-apt_source_header: "Current custom plugin source:"
+apt_source_header: "Plugin sources"
 apt_source_add_success: Add successful.
 apt_source_del_success: Del successful.
 apt_source_add_failed: Add failed, this source already exists.
 apt_source_add_invalid: Add failed, this source is invalid.
 apt_source_del_failed: Deletion failed, this source does not exist.
+apt_source_del_error: "Could not remove the plugin source."
 #prune
 ## prune
 prune_des: Replying to a message with this command will delete all messages between the latest message and the message. Limit, 1000 messages based on message ID, more than 1000 messages may trigger the limit of deleting messages too quickly. (Non-group administrators only delete their own messages)
 prune_hint1: Deleted in bulk
 prune_hint2: messages.
 ## selfprune
-sp_des: delete a specific number of messages sent by you in the current conversation. Limit, 1000 messages based on message ID, more than 1000 may trigger the limit of deleting messages too quickly. Non-administrators cannot delete the group message. (Reverse order) When the number is large enough, all messages can be deleted.
+sp_des: "Delete your messages in this topic by count. To select a range, reply to its first message and omit the count. The limit is 1000."
 sp_parameters: <quantity>
+selfprune_parameters: "[count]"
+yourprune_parameters: "<count>"
 sp_hint: self-sent
 ## yourprune
-yp_des: delete the current conversation you reply to a specific number of messages sent by the user. Limit, 1000 messages based on message ID, more than 1000 may trigger the limit of deleting messages too quickly. (Reverse order, need to delete message permission) When the number is large enough, all messages can be deleted.
+yp_des: "Reply to the sender and give the number of their messages to delete in this topic, up to 1000. Deleting other users' messages requires permission."
 yp_hint: Reply to what the user sent
 ## del
-del_des: Delete the message you replied to in the current conversation. (Need to reply to a message)
+del_des: "Delete the command and, when used as a reply, the replied-to message."
 del_notification: A message was deleted.
 del_BadRequestError: Something went wrong, woooo~ I don
 ## send_prune_notify
@@ -575,7 +581,7 @@ chat_error: Something went wrong ~ Please try to manually add @PagerMaid_Modify
 chat_join_success: You have successfully joined
 #update
 ## update
-update_des: Check for updates from remote sources and install them to PagerMaid.
+update_des: "Check for and install an official RustMaid release."
 update_processing: Checking the remote source for update...
 update_platform_version: system version number
 update_git_version: Git version number

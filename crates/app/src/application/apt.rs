@@ -24,6 +24,8 @@ const CHILDREN: &[&str] = &[
     "list", "export", "move", "setting",
 ];
 
+const USAGE: &str = "[list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting]";
+
 pub(super) fn registrations() -> Vec<Value> {
     let row = |name: &str, handler: &str| {
         json!({
@@ -42,10 +44,13 @@ pub(super) fn registrations() -> Vec<Value> {
         .collect();
     // All owner management registrations run at priority zero. Put children
     // before the fallback so a valid subcommand produces a single response.
+    let mut apt = row("apt", "apt");
+    apt["parameters"] = USAGE.into();
+    apt["description"] = "Manage plugins and their sources.".into();
     rows.extend([
         child("source", "apt_source"),
         child("reload", "reload"),
-        row("apt", "apt"),
+        apt,
     ]);
     rows
 }
@@ -341,9 +346,16 @@ impl Runtime {
                 spelling,
             };
             if let ("apt.upload", [selector]) = (handler, args) {
-                let document =
-                    crate::package_exchange::export(self.root(), &apt.catalog, selector).await?;
-                return Ok((apt, Some(Reply::Document(document))));
+                let exported =
+                    crate::package_exchange::export(self.root(), &apt.catalog, selector).await;
+                let reply = match exported {
+                    Ok(document) => Reply::Document(document),
+                    Err(error) if error.is::<packages::NotInstalled>() => {
+                        Reply::Text(apt.not_installed().into())
+                    }
+                    Err(error) => return Err(error),
+                };
+                return Ok((apt, Some(reply)));
             }
             let staged = state
                 .as_ref()
@@ -474,13 +486,9 @@ impl Apt<'_> {
     ) -> Result<Option<FormattedText>> {
         let result = match (handler, args) {
             ("apt", [] | ["help"]) => {
-                let parameters = self.text(
-                    "apt_parameters",
-                    "{list|search|show|install|update|remove|enable|disable|status|export|upload|source|setting|reload}",
-                );
                 let mut text = self.heading();
                 text.push("\n");
-                text.styled(TextStyle::Code, &format!("{} {parameters}", self.example()));
+                text.styled(TextStyle::Code, &format!("{} {USAGE}", self.example()));
                 text
             }
             ("apt", _) => self.argument_error().into(),
@@ -633,7 +641,18 @@ impl Apt<'_> {
     }
 
     async fn search(&self, pattern: &str) -> Result<FormattedText> {
-        let rows = available::list(self.runtime.root(), &self.catalog, Some(pattern)).await?;
+        let rows = match available::list(self.runtime.root(), &self.catalog, Some(pattern)).await {
+            Ok(rows) => rows,
+            Err(error) if error.is::<regex::Error>() => {
+                return Ok(self
+                    .text(
+                        "apt_search_invalid_pattern",
+                        "Invalid regular expression in the plugin search.",
+                    )
+                    .into());
+            }
+            Err(error) => return Err(error),
+        };
         if rows.is_empty() {
             return Ok(self.not_found().into());
         }
@@ -999,7 +1018,11 @@ impl Apt<'_> {
 
     async fn sources(&self, args: &[&str]) -> Result<FormattedText> {
         if args.is_empty() || args == ["list"] {
-            let mut text = FormattedText::from(self.text("apt_source_header", "Plugin sources"));
+            let mut text = FormattedText::new();
+            text.styled(
+                TextStyle::Bold,
+                self.text("apt_source_header", "Plugin sources"),
+            );
             text.push("\n");
             for url in available::source_urls(&self.catalog) {
                 text.push("\n");
@@ -1022,9 +1045,15 @@ impl Apt<'_> {
             Ok(changed) => changed,
             Err(error) => {
                 self.runtime.record(format!("apt source: {error:#}"));
-                return Ok(self
-                    .text("apt_source_add_invalid", "Invalid or empty catalog.")
-                    .into());
+                let message = if add {
+                    self.text("apt_source_add_invalid", "Invalid or empty catalog.")
+                } else {
+                    self.text(
+                        "apt_source_del_error",
+                        "Could not remove the plugin source.",
+                    )
+                };
+                return Ok(message.into());
             }
         };
         Ok(match (add, changed) {

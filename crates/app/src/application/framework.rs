@@ -30,6 +30,7 @@ struct Entry {
     package: Option<Arc<super::apt::PacketState>>,
     backup: Option<Arc<super::backup::Packet>>,
     update: Option<Arc<super::update::Packet>>,
+    sudo: Option<Arc<super::sudo::Packet>>,
 }
 
 #[derive(Default)]
@@ -62,6 +63,7 @@ impl Deliveries {
                 package: None,
                 backup: None,
                 update: None,
+                sudo: None,
             },
         );
         Ok(Delivery { book: self, id })
@@ -109,6 +111,18 @@ impl Deliveries {
         Ok((
             entry.packet.clone(),
             entry.system.get_or_insert_with(Default::default).clone(),
+        ))
+    }
+
+    pub(super) fn sudo(&self, id: u64) -> Result<(Packet, Arc<super::sudo::Packet>)> {
+        let mut active = self
+            .active
+            .lock()
+            .map_err(|_| anyhow!("packet registry poisoned"))?;
+        let entry = active.get_mut(&id).context("sudo command has expired")?;
+        Ok((
+            entry.packet.clone(),
+            entry.sudo.get_or_insert_with(Default::default).clone(),
         ))
     }
 
@@ -188,6 +202,23 @@ impl Transport for WorkerEndpoint {
         let packet_id = action.extra["packet_id"]
             .as_u64()
             .context("framework commands require an active plugin callback")?;
+        if super::sudo::targets_peer(method) {
+            let args = params["arguments"]
+                .as_str()
+                .context("missing sudo arguments")?;
+            ensure!(
+                params == &json!({"arguments":args}),
+                "unexpected sudo parameters"
+            );
+            let outcome = runtime
+                .run_sudo(packet_id, method, args, Some(&self.worker_updates))
+                .await?;
+            ensure!(
+                outcome.handled,
+                "sudo requires its own authorized command and arguments"
+            );
+            return Ok(json!({"handled":true,"stop":outcome.stop}));
+        }
         if method == "update" {
             let force = params["force"]
                 .as_bool()
@@ -273,7 +304,9 @@ impl Transport for WorkerEndpoint {
             let matched = generation.routes.plan(&original, &rules)?.find(|c| {
                 c.registration.plugin == MANAGEMENT
                     && c.registration.handler == row.handler
-                    && super::apt::arguments(&row.handler, &c.arguments) == parts
+                    && (super::apt::arguments(&row.handler, &c.arguments) == parts
+                        // The SDK's root plugin() callback always forwards an empty tail.
+                        || (row.handler == "apt" && parts.is_empty() && c.arguments.trim() == "help"))
             });
             ensure!(
                 !sensitive || matched.is_some(),
@@ -305,11 +338,14 @@ impl Transport for WorkerEndpoint {
                     .await?;
                 return Ok(Value::Null);
             }
-            let spelling = rules
+            let configured = rules
                 .aliases
                 .get("apt")
                 .map(String::as_str)
                 .unwrap_or("apt");
+            let spelling = matched.as_ref().map_or(configured, |call| {
+                super::apt_spelling(&call.matched_command, call.registration.parent.is_some())
+            });
             runtime
                 .run_apt(
                     packet_id,

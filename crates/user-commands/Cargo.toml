@@ -16,6 +16,7 @@ md5 = "0.8.1"
 pagermaid-model = { workspace = true, features = ["telegram-entities"] }
 pagermaid-services = { path = "../services" }
 rand = "0.9"
+regex = "1"
 serde-pickle = "1.2"
 serde_json.workspace = true
 thiserror.workspace = true

@@ -119,15 +119,16 @@ impl pagermaid_user_commands::Host for Owner<'_> {
 }
 
 impl Owner<'_> {
+    fn not_modified(error: &anyhow::Error) -> bool {
+        error
+            .downcast_ref::<pagermaid_telegram::TransportError>()
+            .and_then(|e| e.rpc_error())
+            .is_some_and(|r| r.name == "MESSAGE_NOT_MODIFIED")
+    }
+
     async fn edit(&self, action: Action) -> Result<()> {
         match self.transport.invoke_as_owner(self.id, action).await {
-            Err(e)
-                if e.downcast_ref::<pagermaid_telegram::TransportError>()
-                    .and_then(|e| e.rpc_error())
-                    .is_some_and(|r| r.name == "MESSAGE_NOT_MODIFIED") =>
-            {
-                Ok(())
-            }
+            Err(error) if Self::not_modified(&error) => Ok(()),
             result => result.map(|_| ()),
         }
     }
@@ -223,9 +224,15 @@ impl Runtime {
                     );
                     let _serial = self.restart_notice.lock().await;
                     let target = Target::new(Some(owner.id), event.chat_id, event.id.try_into()?)?;
-                    let notice = language
-                        .text("restart_log", "RustMaid restarts.")
-                        .to_owned();
+                    let caption = event
+                        .raw
+                        .as_ref()
+                        .is_some_and(|raw| raw["rich_editable"] == false);
+                    let notice = pagermaid_services::restart::fit_notice(
+                        language.text("restart_log", "RustMaid restarts."),
+                        caption,
+                    )
+                    .to_owned();
                     let complete = language
                         .text("restart_complete_native", "RustMaid has been restarted.")
                         .to_owned();
@@ -282,22 +289,13 @@ impl Runtime {
             id: account,
             transport: self.transport.as_ref(),
         };
-        if let Some(notice) = &row.notice {
-            let text = row
-                .completed_body(notice, false)
-                .unwrap_or_else(|| notice.clone());
-            owner
-                .edit(Action {
-                    op: "edit".into(),
-                    chat_id: target.cid,
-                    message_id: Some(target.mid.into()),
-                    text,
-                    extra: Value::Null,
-                })
-                .await?;
-        } else {
-            pagermaid_user_commands::complete_saved_restart(account, row, &owner).await?;
-        }
+        pagermaid_user_commands::complete_restart_receipt(
+            account,
+            row,
+            &owner,
+            Owner::not_modified,
+        )
+        .await?;
         let db = self.builtins.services().clone();
         let target = target.clone();
         let native = row.notice.is_some();

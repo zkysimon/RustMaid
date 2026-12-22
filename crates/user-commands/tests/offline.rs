@@ -14,11 +14,15 @@ use pagermaid_services::{i18n::Catalog, Services};
 use pagermaid_user_commands::{invoke, local_operation, registrations, Host};
 use serde_json::{json, Value};
 
+#[path = "offline/log_notes.rs"]
+mod log_notes;
 #[path = "offline/plugin_document.rs"]
 mod plugin_document;
 #[path = "offline/saved_messages.rs"]
 mod saved_messages;
 mod status;
+#[path = "offline/sudo.rs"]
+mod sudo;
 
 type Step = Box<dyn FnOnce(Action) -> Result<Value> + Send>;
 struct Offline {
@@ -41,6 +45,45 @@ impl Host for Offline {
             .unwrap_or_else(|| panic!("unexpected {} request", action.op));
         step(action)
     }
+}
+
+#[test]
+fn translated_usage_separates_reply_context_from_text_arguments() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    for code in ["en", "zh-cn", "zh-tw", "ja"] {
+        let language = Catalog::load(root.path(), Some(code));
+        let rows = pagermaid_user_commands::registrations_for(&language);
+        let usage = |name: &str| {
+            rows.iter()
+                .find(|row| row["command"] == name)
+                .and_then(|row| row["parameters"].as_str())
+                .expect("registered chat command with help metadata")
+        };
+        for name in ["pfp", "del", "prune"] {
+            assert_eq!(usage(name), "", "{code} {name}");
+        }
+        for name in [
+            "re",
+            "selfprune",
+            "profile",
+            "block",
+            "unblock",
+            "log",
+            "uslog",
+        ] {
+            let hint = usage(name);
+            assert!(
+                hint.starts_with('[') && hint.ends_with(']'),
+                "{code} {name}: {hint}"
+            );
+        }
+        let required = usage("yourprune");
+        assert!(
+            required.starts_with('<') && required.ends_with('>'),
+            "{code}: {required}"
+        );
+    }
+    Ok(())
 }
 
 fn styled_parts(action: &Action) -> Vec<(&str, String)> {
@@ -828,6 +871,7 @@ async fn logging_commands_honor_the_enabled_flag_and_send_only_to_saved_messages
                     (r.peer, r.reply_to, r.message.as_str()),
                     (e::InputPeer::PeerSelf, None, "multi  line\nlog")
                 );
+                assert!(r.entities.is_none());
             }),
             delete(vec![213]),
         ],
@@ -838,7 +882,7 @@ async fn logging_commands_honor_the_enabled_flag_and_send_only_to_saved_messages
     let result = run(
         "uslog",
         &source,
-        "",
+        "**ignored when replying**",
         vec![
             enabled(),
             resolve_forum(),

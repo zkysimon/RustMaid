@@ -36,18 +36,86 @@ pub struct Receipt {
     pub complete: String,
 }
 
-impl Receipt {
-    /// If an edit succeeded before its acknowledgement was lost, both transports
-    /// recognize the completion line on the next read.
-    pub fn completed_body(&self, body: &str, caption: bool) -> Option<String> {
-        let limit = if caption { 1024 } else { 4096 };
-        let suffix = format!("\n\n> {}", self.complete);
-        let suffix = fit(&suffix, limit);
-        if body.ends_with(suffix) || body.contains(&format!("{suffix}\n")) {
+/// One ordinary Telegram text/caption edit. All entity coordinates are UTF-16 units.
+pub struct Completion {
+    pub text: String,
+    pub quote_offset: i32,
+    pub quote_length: i32,
+    retained: i32,
+}
+
+impl Completion {
+    /// A source entity may only cover the part of the fetched body we kept.
+    pub fn retained_length(&self, offset: i32, length: i32) -> Option<i32> {
+        if offset < 0 || offset >= self.retained || length <= 0 {
             return None;
         }
-        let body = fit(body, limit - suffix.encode_utf16().count());
-        Some(format!("{body}{suffix}"))
+        let end = offset.checked_add(length)?.min(self.retained);
+        let boundary =
+            |units: i32| fit(&self.text, units as usize).encode_utf16().count() == units as usize;
+        (boundary(offset) && boundary(end)).then_some(end - offset)
+    }
+}
+
+fn text_limit(caption: bool) -> usize {
+    if caption {
+        1024
+    } else {
+        4096
+    }
+}
+
+pub fn fit_notice(text: &str, caption: bool) -> &str {
+    fit(text, text_limit(caption))
+}
+
+impl Receipt {
+    /// Recognize both the old literal marker and an acknowledged blockquote. Identical
+    /// words in unformatted user text do not count as a new-style acknowledgement.
+    pub fn completion(
+        &self,
+        current: &str,
+        caption: bool,
+        has_quote: impl Fn(i32, i32) -> bool,
+    ) -> Option<Completion> {
+        let old = format!("\n\n> {}", self.complete);
+        let old = fit_notice(&old, caption);
+        if current.ends_with(old)
+            || current.contains(&format!("{old}\n"))
+            || current == old.trim_start_matches('\n')
+        {
+            return None;
+        }
+        let label = if self.complete.trim().is_empty() {
+            "Restarted."
+        } else {
+            &self.complete
+        };
+        let quote = fit_notice(label, caption);
+        let quote_length = quote.encode_utf16().count();
+        for (at, _) in current.match_indices(quote) {
+            let before = &current[..at];
+            let after = &current[at + quote.len()..];
+            if (before.is_empty() || before.ends_with("\n\n"))
+                && (after.is_empty() || after.starts_with('\n'))
+                && has_quote(before.encode_utf16().count() as i32, quote_length as i32)
+            {
+                return None;
+            }
+        }
+
+        // A native receipt was journalled before the initial edit. If that edit
+        // never landed, complete the saved notice, not the original command.
+        let source = self.notice.as_deref().unwrap_or(current);
+        let body = fit(source, text_limit(caption).saturating_sub(quote_length + 2));
+        let units = body.encode_utf16().count() as i32;
+        let separator = if body.is_empty() { "" } else { "\n\n" };
+        Some(Completion {
+            text: format!("{body}{separator}{quote}"),
+            quote_offset: units + separator.len() as i32,
+            quote_length: quote_length as i32,
+            retained: if current.starts_with(body) { units } else { 0 },
+        })
     }
 }
 
@@ -212,5 +280,57 @@ impl Services {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn receipt(complete: &str) -> Receipt {
+        Receipt {
+            target: Target::new(Some(42), 42, 1).unwrap(),
+            notice: None,
+            complete: complete.into(),
+        }
+    }
+
+    #[test]
+    fn only_the_generated_quote_or_a_legacy_marker_acknowledges_an_edit() {
+        let row = receipt("好😀");
+        let body = "😀 **x**\n\n好😀";
+        let offset = "😀 **x**\n\n".encode_utf16().count() as i32;
+        assert!(row
+            .completion(body, false, |o, n| (o, n) == (offset, 3))
+            .is_none());
+        for current in ["😀 **x**\n\n> 好😀", "😀 **x**\n\n> 好😀\nlater"] {
+            assert!(row.completion(current, false, |_, _| false).is_none());
+        }
+        let edit = row.completion(body, false, |_, _| false).unwrap();
+        assert_eq!(edit.text, format!("{body}\n\n好😀"));
+        assert_eq!(edit.quote_offset, offset + 5);
+        assert_eq!(edit.quote_length, 3);
+        assert_eq!(edit.retained_length(0, 2), Some(2));
+        assert_eq!(edit.retained_length(1, 1), None);
+    }
+
+    #[test]
+    fn an_oversize_translation_fits_without_splitting_a_surrogate_or_repeating_the_quote() {
+        let label = "😀".repeat(2500);
+        let row = receipt(&label);
+        for caption in [true, false] {
+            let limit = if caption { 1024 } else { 4096 };
+            let edit = row.completion("original", caption, |_, _| false).unwrap();
+            assert_eq!(edit.quote_offset, 0);
+            assert_eq!(edit.quote_length, limit);
+            assert_eq!(edit.text, "😀".repeat(limit as usize / 2));
+            assert!(row
+                .completion(&edit.text, caption, |o, n| o == 0 && n == limit)
+                .is_none());
+            let old = format!("\n\n> {label}");
+            assert!(row
+                .completion(fit_notice(&old, caption), caption, |_, _| false)
+                .is_none());
+        }
     }
 }

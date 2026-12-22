@@ -276,13 +276,22 @@ fn localized_commands_use_yaml_environment_and_english_fallback() -> Result<()> 
         fs::create_dir_all(&languages)?;
         fs::write(
             languages.join("custom.yml"),
-            "status_parameters: '[obsolete-argument]'\nstatus_uptime_days: '🕰️ **{count}** `days` <literal>'\n",
+            concat!(
+                "status_parameters: '[obsolete-argument]'\n",
+                "id_parameters: '[obsolete-argument]'\n",
+                "ping_parameters: '[obsolete-argument]'\n",
+                "time_parameters: '<Old Area>'\n",
+                "status_uptime_days: '🕰️ **{count}** `days` <literal>'\n",
+            ),
         )?;
         services.set_config("application_language", &serde_json::json!("custom"))?;
         let plain: Event = serde_json::from_value(serde_json::json!({
             "id":32, "chat_id":123, "sender_id":123, "topic_id":6, "outgoing":true, "text":"!!status",
         }))?;
-        assert!(!run("!!help status")?.contains("obsolete-argument"));
+        for name in ["status", "id", "ping"] {
+            assert!(!run(&format!("!!help {name}"))?.contains("obsolete-argument"));
+        }
+        assert!(run("!!help time")?.contains("!!time [Old Area]"));
         let snapshot = StatusSnapshot {
             uptime_seconds: 12 * 86_400,
             connected: false,

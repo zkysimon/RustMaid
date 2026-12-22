@@ -31,6 +31,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 pub use commands::{
     builtin_registrations, command_example_prefix, localized_builtin_registrations, StatusSnapshot,
+    SudoReplyRequired,
 };
 pub use pagermaid_router::Registration;
 pub use permissions::{

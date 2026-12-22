@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
+use pagermaid_model::{FormattedText, TextStyle};
 use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
 
@@ -271,7 +272,11 @@ impl Services {
 
     /// Invoked within the admitted command's SQLite writer transaction. Calling
     /// set_config here would take the same database lock a second time.
-    pub(crate) fn language_command(&self, arguments: &str, language: &Catalog) -> Result<String> {
+    pub(crate) fn language_command(
+        &self,
+        arguments: &str,
+        language: &Catalog,
+    ) -> Result<FormattedText> {
         let root = self.0.dir.parent().unwrap_or(&self.0.dir);
         let available = available_languages(root)?;
         let requested = arguments.trim();
@@ -287,6 +292,7 @@ impl Services {
                 })
                 .unwrap_or("en");
             let label = language.text("lang_current_lang", "The current language is");
+            let mut text = FormattedText::new();
             if !available.contains(requested) {
                 let all = language.text("lang_all_lang", "All available languages are");
                 let separator = if all.ends_with([':', '：', ' ']) {
@@ -294,25 +300,40 @@ impl Services {
                 } else {
                     " "
                 };
-                return Ok(format!(
-                    "{label} {current}\n\n{all}{separator}{}",
-                    available.into_iter().collect::<Vec<_>>().join("，")
-                ));
+                text.styled(TextStyle::Bold, label);
+                text.push(" ");
+                text.styled(TextStyle::Code, current);
+                text.push("\n\n");
+                text.styled(TextStyle::Bold, all);
+                text.push(separator);
+                for (index, name) in available.iter().enumerate() {
+                    if index > 0 {
+                        text.push("，");
+                    }
+                    text.styled(TextStyle::Code, name);
+                }
+                return Ok(text);
             }
             config.update(
                 "application_language",
                 Some(&Value::String(requested.to_owned())),
             )?;
             if let Some(active) = forced.as_deref().filter(|active| *active != requested) {
-                return Ok(format!(
-                    "application_language = {requested}\n{label} {active} (PGM_LANGUAGE)"
-                ));
+                text.push("application_language = ");
+                text.styled(TextStyle::Code, requested);
+                text.push("\n");
+                text.styled(TextStyle::Bold, label);
+                text.push(" ");
+                text.styled(TextStyle::Code, active);
+                text.push(" (PGM_LANGUAGE)");
+                return Ok(text);
             }
-            Ok(format!(
-                "{} {requested}, {}",
-                language.text("lang_change_to", "The language has been switched to"),
-                language.text("lang_reboot", "Reloading.")
-            ))
+            text.push(language.text("lang_change_to", "The language has been switched to"));
+            text.push(" ");
+            text.styled(TextStyle::Code, requested);
+            text.push(", ");
+            text.push(language.text("lang_reboot", "Reloading."));
+            Ok(text)
         })
     }
 

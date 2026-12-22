@@ -20,7 +20,8 @@ use serde_json::{json, Value};
 
 pub use avoid::{is_local_operation, local_operation};
 pub use backup::{confirm_backup_command, original_saved_text};
-pub use message::complete_saved_restart;
+pub use message::{complete_restart_receipt, complete_saved_restart, RestartBody, RestartDialog};
+pub use peer::sudo_reply_target;
 pub use plugin_document::{
     is_package_component, package_document_stem, read_package_document, read_plugin_document,
     send_package_document, send_plugin_document, send_titled_package_document,
@@ -64,7 +65,7 @@ const COMMANDS: &[(&str, &str, &str, bool)] = &[
     (
         "pfp",
         "Use a replied-to image as your profile photo.",
-        "(reply to an image)",
+        "",
         false,
     ),
     (
@@ -75,62 +76,62 @@ const COMMANDS: &[(&str, &str, &str, bool)] = &[
     ),
     (
         "profile",
-        "Show the profile of a user, group, or channel.",
-        "[username | ID | reply]",
+        "Show a profile by username, ID or reply. With no target, show your own profile.",
+        "[username | ID]",
         false,
     ),
     (
         "block",
-        "Block a Telegram user.",
-        "[username | ID | reply]",
+        "Block a user by username, ID or reply. In a private chat the other user is the default.",
+        "[username | ID]",
         true,
     ),
     (
         "unblock",
-        "Unblock a Telegram user.",
-        "<username | ID | reply>",
+        "Unblock a user by username, ID or reply. In a private chat the other user is the default.",
+        "[username | ID]",
         true,
     ),
     (
         "log",
         "Send text or forward a reply to your Saved Messages and remove the command.",
-        "[text | reply]",
+        "[text]",
         false,
     ),
     (
         "uslog",
         "Send text or forward a reply to your Saved Messages.",
-        "[text | reply]",
+        "[text]",
         false,
     ),
     (
         "re",
         "Forward a replied-to message in its topic.",
-        "[0..100] (reply)",
+        "[count]",
         false,
     ),
     (
         "del",
         "Delete the command and optionally its replied-to message.",
-        "[reply]",
+        "",
         true,
     ),
     (
         "prune",
         "Delete messages in the replied-to range within this topic.",
-        "(reply to start of range)",
+        "",
         true,
     ),
     (
         "selfprune",
-        "Delete your recent messages by count or replied-to range.",
-        "<count | reply>",
+        "Delete your recent messages. Give a count or reply to the first message in the range.",
+        "[count]",
         true,
     ),
     (
         "yourprune",
         "Delete recent messages by the replied-to sender.",
-        "<count> (reply to sender)",
+        "<count>",
         true,
     ),
     (
@@ -162,8 +163,13 @@ pub fn registrations_for(language: &Catalog) -> Vec<Value> {
             };
             let description = language.text(&format!("{stem}_des"), description);
             let parameters = match name {
-                "selfprune" | "yourprune" => language.text("sp_parameters", parameters).to_owned(),
-                "re" => language.text("re_parameters", parameters).to_owned(),
+                "profile" | "block" | "unblock" => {
+                    language.text("user_target_parameters", parameters).to_owned()
+                }
+                "log" | "uslog" => language.text("log_parameters", parameters).to_owned(),
+                "selfprune" | "yourprune" | "re" => language
+                    .text(&format!("{name}_parameters"), parameters)
+                    .to_owned(),
                 "rmpfp" if language.is_configured() => {
                     format!("[{} | all]", language.text("int", "count"))
                 }

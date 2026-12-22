@@ -5,6 +5,7 @@ pub(crate) mod backup;
 mod framework;
 #[cfg(test)]
 mod status_tests;
+mod sudo;
 mod system;
 mod update;
 mod web_lifecycle;
@@ -698,6 +699,16 @@ struct ActiveCallbacks<'a> {
     generation: &'a Generation,
 }
 
+fn apt_spelling(matched: &str, child: bool) -> &str {
+    if child {
+        matched
+            .rsplit_once(' ')
+            .map_or(matched, |(parent, _)| parent)
+    } else {
+        matched
+    }
+}
+
 #[async_trait]
 impl Invoke for ActiveCallbacks<'_> {
     async fn invoke(
@@ -712,6 +723,12 @@ impl Invoke for ActiveCallbacks<'_> {
         let handler = registration["handler"]
             .as_str()
             .context("missing handler")?;
+        if plugin == BUILTINS && sudo::targets_peer(handler) {
+            return self
+                .runtime
+                .run_sudo(self.packet_id, handler, arguments, None)
+                .await;
+        }
         if plugin == MANAGEMENT && handler == "update" {
             self.runtime.run_update(self.packet_id, None).await?;
             return Ok(CallbackResult::handled(vec![]));
@@ -724,10 +741,10 @@ impl Invoke for ActiveCallbacks<'_> {
         }
         if plugin == MANAGEMENT && apt::handles(handler) {
             let prefix = registration["matched_prefix"].as_str().unwrap_or(",");
-            let spelling = registration["matched_command"]
-                .as_str()
-                .and_then(|v| v.rsplit_once(' ').map(|(p, _)| p))
-                .unwrap_or("apt");
+            let spelling = apt_spelling(
+                registration["matched_command"].as_str().unwrap_or("apt"),
+                registration["parent"].is_string(),
+            );
             let parts = apt::arguments(handler, arguments);
             self.runtime
                 .run_apt(

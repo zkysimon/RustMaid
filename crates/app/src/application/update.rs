@@ -18,7 +18,8 @@ use crate::{
 pub(super) fn registration() -> Value {
     json!({"plugin":MANAGEMENT,"handler":"update","dialect":"pm","command":"update",
         "kind":"message","sudo":false,"need_admin":true,"builtin":true,
-        "permission":"system.update","description":"Update RustMaid and restart with the verified release."})
+        "permission":"system.update","parameters":"[true|debug]",
+        "description":"Update RustMaid and restart with the verified release."})
 }
 
 #[derive(Default)]

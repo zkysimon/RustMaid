@@ -499,7 +499,13 @@ async fn help_status_source_and_literal_export_reach_the_original_topic() -> Res
     let language = runtime.builtins.services().language()?;
     runtime.start_plugins().await?;
     let forum = -1_000_000_000_042;
-    for command in ["help", "status", "source list", "export"] {
+    for command in [
+        "help",
+        "status",
+        "source list",
+        "export",
+        "upload missing-package",
+    ] {
         runtime
             .dispatch(Event {
                 chat_id: forum,
@@ -509,7 +515,7 @@ async fn help_status_source_and_literal_export_reach_the_original_topic() -> Res
     }
     runtime.close_plugins().await?;
     let actions = rpc.0.lock().unwrap();
-    let [help, status, sources, export] = actions.as_slice() else {
+    let [help, status, sources, export, missing] = actions.as_slice() else {
         bail!("expected one edit for each apt command");
     };
     for action in actions.iter() {
@@ -519,6 +525,10 @@ async fn help_status_source_and_literal_export_reach_the_original_topic() -> Res
         );
         assert_eq!(action.extra["topic_id"], 2);
     }
+    assert_eq!(
+        missing.text,
+        language.text("apt_not_exist", "That plugin is not installed.")
+    );
     assert_eq!(
         spans(help, "bold"),
         [language.text("apt_name", "RustMaid Plugins Manager")]
@@ -607,6 +617,14 @@ async fn paginated_catalog_uses_each_public_name_once_and_preserves_the_command_
     assert!(spans(&second, "text_link").is_empty());
 
     let search = ev.formatted_response(manager.search("^ITEM16").await?);
+    assert_eq!(
+        manager.search("[").await?.as_str(),
+        "Invalid regular expression in the plugin search."
+    );
+    assert_eq!(
+        manager.sources(&["del", "not a URL"]).await?.as_str(),
+        "Could not remove the plugin source."
+    );
     assert_eq!(spans(&search, "code"), [NAME, "1.0"]);
     assert!(search.text.ends_with(DESCRIPTION));
     assert_eq!(search.extra["entities"].as_array().unwrap().len(), 2);

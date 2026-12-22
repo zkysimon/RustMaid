@@ -1,3 +1,6 @@
+mod sudo;
+pub use sudo::sudo_reply_target;
+
 use anyhow::{Context, Result};
 use grammers_session::types::{PeerId, PeerKind};
 use grammers_tl_types::{enums as e, functions as f, types as t};
@@ -220,22 +223,31 @@ impl Command<'_> {
     }
 
     pub(super) async fn dialog(&self, id: i64) -> Result<Dialog> {
+        if let Some(dialog) = self.known_dialog(id).await? {
+            return Ok(dialog);
+        }
+        self.find_dialog(id).await
+    }
+
+    // Use packet entities or ask about this peer alone. Permission changes
+    // must not enumerate other conversations to resolve a reply target.
+    async fn known_dialog(&self, id: i64) -> Result<Option<Dialog>> {
         let peer = PeerId::from_bot_api_dialog_id(id)
             .ok_or_else(|| profile_error("profile_e_nof", "Invalid Telegram peer ID."))?;
         if Some(id) == self.self_id() {
-            return Ok(Dialog {
+            return Ok(Some(Dialog {
                 id,
                 input: e::InputPeer::PeerSelf,
-            });
+            }));
         }
         if peer.kind() == PeerKind::Chat {
-            return Ok(Dialog {
+            return Ok(Some(Dialog {
                 id,
                 input: t::InputPeerChat {
                     chat_id: peer.bare_id().unwrap(),
                 }
                 .into(),
-            });
+            }));
         }
         let from_update = match peer.kind() {
             PeerKind::User => peer_from_entities(id, &self.entities("users")?, &[]),
@@ -243,7 +255,7 @@ impl Command<'_> {
             PeerKind::Chat => unreachable!(),
         };
         if let Some(input) = from_update {
-            return Ok(Dialog { id, input });
+            return Ok(Some(Dialog { id, input }));
         }
         // Telegram permits ambient authority for some peers (for example,
         // contacts). Accept only a returned entity matching the full marked ID.
@@ -258,7 +270,7 @@ impl Command<'_> {
         match result {
             Ok(e::messages::PeerDialogs::Dialogs(data)) => {
                 if let Some(input) = peer_from_entities(id, &data.users, &data.chats) {
-                    return Ok(Dialog { id, input });
+                    return Ok(Some(Dialog { id, input }));
                 }
             }
             Err(error) => {
@@ -276,7 +288,7 @@ impl Command<'_> {
                 }
             }
         }
-        self.find_dialog(id).await
+        Ok(None)
     }
 
     fn entities<T: grammers_tl_types::Deserializable>(&self, key: &str) -> Result<Vec<T>> {
@@ -367,24 +379,27 @@ impl Command<'_> {
     }
 
     pub(super) fn original_message(&self) -> Result<Option<t::Message>> {
+        self.packet_message(false)
+    }
+
+    fn packet_message(&self, edited: bool) -> Result<Option<t::Message>> {
         let Some(encoded) = self.raw_field("tl").as_str() else {
             return Ok(None);
         };
         let update: e::Update = rpc::decode(encoded)?;
-        let message = match update {
-            e::Update::NewMessage(u) => u.message,
-            e::Update::NewChannelMessage(u) => {
-                // A channel update cannot identify a private Saved Messages command.
-                if let e::Message::Message(m) = &u.message {
-                    anyhow::ensure!(
-                        matches!(m.peer_id, e::Peer::Channel(_)),
-                        "invalid peer in the original channel update"
-                    );
-                }
-                u.message
-            }
+        let (message, channel) = match (edited, update) {
+            (false, e::Update::NewMessage(u)) => (u.message, false),
+            (false, e::Update::NewChannelMessage(u)) => (u.message, true),
+            (true, e::Update::EditMessage(u)) => (u.message, false),
+            (true, e::Update::EditChannelMessage(u)) => (u.message, true),
             _ => return Ok(None),
         };
+        if let e::Message::Message(m) = &message {
+            anyhow::ensure!(
+                !channel || matches!(m.peer_id, e::Peer::Channel(_)),
+                "invalid peer in the original channel update"
+            );
+        }
         match message {
             e::Message::Message(m)
                 if i64::from(m.id) == self.event.id
@@ -469,8 +484,15 @@ impl Command<'_> {
     }
 
     pub(super) async fn message_page(&self, dialog: &Dialog, id: i32) -> Result<Page> {
-        let ids = vec![t::InputMessageId { id }.into()];
-        let result = match dialog.channel() {
+        self.message_ids(dialog.channel(), &[id]).await
+    }
+
+    async fn message_ids(&self, channel: Option<e::InputChannel>, ids: &[i32]) -> Result<Page> {
+        let ids = ids
+            .iter()
+            .map(|&id| t::InputMessageId { id }.into())
+            .collect();
+        let result = match channel {
             Some(channel) => {
                 self.rpc(&f::channels::GetMessages { channel, id: ids })
                     .await?

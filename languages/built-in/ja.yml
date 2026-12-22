@@ -67,7 +67,8 @@ int: integer
 rmpfp_p: Removed
 rmpfp_l: profile pictures。
 ## profile
-profile_des: Shows user profile in a large message。
+profile_des: "ユーザー名や ID、返信でプロフィールを表示します。対象を省略すると自分のプロフィールを表示します。"
+user_target_parameters: "[ユーザー名または ID]"
 profile_process: Generating user profile summary 。
 profile_e_no: The specified user does not exist。
 profile_e_nou: ユーザー名 specified does not exist。
@@ -94,12 +95,12 @@ profile_group: グループ
 profile_members: メンバー
 profile_type: Type
 ## block
-block_des: ブロック･ユーザーです
+block_des: "ユーザー名や ID、返信でユーザーをブロックします。個別チャットでは相手が対象になります。"
 block_process: Processing.
 block_success: Success block (参照)
 block_exist: is already blacklist.
 ## unblock
-unblock_des: Unblockan user.
+unblock_des: "ユーザー名や ID、返信でブロックを解除します。個別チャットでは相手が対象になります。"
 unblock_process: Processing.
 unblock_success: Success unblock (参照)
 unblock_exist: isn't in a blacklist.
@@ -155,12 +156,12 @@ parseqr_e_noqr: ターゲットそばにあるマイスターマイQR コード
 parseqr_log: 通常の Parsed QRコード
 #backup
 ## backup
-backup_des: バックグループ data files to locale, support database backup, safe and reliable.
+backup_des: "インスタンスのデータとプラグインをローカルにバックアップし、このチャットに完了メッセージを残します。"
 backup_process: Processing backup... It may take some time to complete。
 backup_success_channel: complete！Zipped backup backup has been sent to log channel。
 backup_success: Backup complete!
 ## recovery
-recovery_des: Restore data from local backup or replied backup file, and support full database reasily and quickly.
+recovery_des: "今回の起動中に作成した最新のローカルバックアップの完了メッセージに返信すると、復元して再起動します。"
 recovery_file_error: Unknown backup file. It may not be type of file backed up by PagerMaid.
 recovery_down: Downloading backup file to local... It is recommended to reduce the use of PagerMaid in the backup powerSave.process。
 recovery_process: Redstoring backup... It may take some time to complete。
@@ -198,7 +199,7 @@ handle_failure_error: Something went wrong oh woo woo - Please report this probl
 #clock
 ## time
 time_des: Display the time in a specific area. If the parameter is empty, the configuration value will be displayed by default.
-time_parameters: <area>
+time_parameters: "[地域またはタイムゾーン]"
 time_time: time
 time_config: Something went wrong oh woo woo - Please check your config file。
 #external
@@ -287,14 +288,15 @@ id_hint: The following is the information of the reply message in
 id_is_bot_yes: "Yes"
 id_da: dead number
 ## uslog
-uslog_des: メッセージを自分の「保存したメッセージ」に保存します。
+uslog_des: "テキストまたは返信先のメッセージを自分の「保存したメッセージ」に保存します。"
 uslog_success: ログル
 uslog_log_disable: Something went wrong, woo~ Loging has been disabled.
 ## log
-log_des: メッセージを自分の「保存したメッセージ」に保存し、コマンドを削除します。
+log_des: "テキストまたは返信先のメッセージを自分の「保存したメッセージ」に保存し、コマンドを削除します。"
+log_parameters: "[テキスト]"
 ## re
 re_des: Reread the reply message in the current conversation. (Need to reply to a message)
-re_parameters: <number of times>
+re_parameters: "[回数]"
 re_too_big: oh something went wrong... this number is too big to provoke
 re_arg_error: Oh, something went wrong...maybe the parameter contains symbols other than numbers
 re_forbidden: Oh, something went wrong...you do not have permission to forward messages from this group.
@@ -328,7 +330,7 @@ hitokoto_type_meme: trembling
 #plugin
 ## apt
 apt_des: Used to manage plugins installed to RustMaid.
-apt_parameters: "{list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting} <plugin name/file>"
+apt_parameters: "[list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting]"
 apt_name: "RustMaid Plugins Manager"
 apt_processing: Installing plugins...
 apt_no_py: Something went wrong ~ Failed to get the plug-in file from the attachment.
@@ -361,6 +363,7 @@ apt_loading_from_online_and_updating: "Reading cloud plug-in list...complete\nre
 apt_reading_list: "Reading cloud plug-in list...complete\nreading local plug-in version information...complete\n"
 apt_search_no_name: How can I Search without a plug-in name?
 apt_search_not_found: No related plugins were foundin the plugin repository.
+apt_search_invalid_pattern: "プラグイン検索の正規表現が正しくありません。"
 apt_search_result_hint: The following are the results of the plugin repository (足止め)
 apt_search_supporting: それを学べる時
 apt_search_not_supporting: Abandoned treatment
@@ -375,26 +378,29 @@ apt_plugin_des_short: descriptionの
 apt_source_des: "カスタムプラグインソースの追加/削除/表示。"
 apt_source_parameters: "add <URL> / del <URL>"
 apt_source_not_found: 現在、カスタムプラグインソースはありません。
-apt_source_header: "現在のカスタムプラグインソース:"
+apt_source_header: "プラグインの配布元"
 apt_source_add_success: 追加に成功しました。
 apt_source_del_success: 削除しました。
 apt_source_add_failed: 追加に失敗しました。このソースは既に存在します。
 apt_source_add_invalid: 追加に失敗しました。このソースは無効です。
 apt_source_del_failed: 削除に失敗しました。このソースは存在しません。
+apt_source_del_error: "プラグインの配布元を削除できませんでした。"
 #prune
 ## prune
 prune_des: Replying to a message with this command will delete all messages between the latest message and the message. Limit, 1000 messages based on message ID, more than 1000 messages may trigger the limit of deleting messages too quickly. (Non-group administrators only delete their messages)
 prune_hint1: Deleted in bulk
 prune_hint2: messages.
 ## selfprune
-sp_des: delete a specific number of messages sent by you in the current conversation. Limit, 1000 messages based on message ID, more than 1000 may trigger the limit of deleting messages too quickly. Non-administrators cannot delete the group message. (Reverse order) When the number is large enough, all messages can deleted.
+sp_des: "このトピックの自分のメッセージを指定件数だけ削除します。範囲で選ぶ場合は、先頭のメッセージに返信して件数を省略します。上限は 1000 件です。"
 sp_parameters: <quantity>
+selfprune_parameters: "[件数]"
+yourprune_parameters: "<件数>"
 sp_hint: self-sent
 ## yourprune
-yp_des: delete the current conversation you reply to a specific number of messages sent by the user. Limit, 1000 messages based on message ID, more than 1000 may trigger the limit of deleting messages too quickly. (Reverse order, need to delete message permission) When the number is large enough, all messages can be deleted.
+yp_des: "対象のユーザーのメッセージに返信し、このトピックで削除する件数を指定します。上限は 1000 件で、他のユーザーのメッセージを削除するには権限が必要です。"
 yp_hint: Reply to what the user sene
 ## del
-del_des: Delete the message you replied to in the current conversation. (Need to reply to a message)
+del_des: "コマンドのメッセージを削除します。返信として実行すると、返信先のメッセージも削除します。"
 del_notification: A message was deleted.
 del_BadRequestError: Something went wrong, woo~ I don
 ## send_prune_notify
@@ -575,7 +581,7 @@ chat_error: Something went wrong - Please try to manually add @PagerMaid_Modify
 chat_join_success: You have successfully joined
 #update
 ## update
-update_des: Check for updates from remote sources and install them to PagerMaid.
+update_des: "RustMaid の公式リリースを確認して更新します。"
 update_processing: Checking the remote source for update...
 update_platform_version: セリフなし
 update_git_version: Git version number

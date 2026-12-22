@@ -86,7 +86,7 @@ async fn recovery_checks_the_original_command_current_message_and_receipt() -> R
 
 #[tokio::test]
 async fn restart_edits_only_the_verified_saved_receipt() -> Result<()> {
-    const DONE: &str = "Starting.\n\n> Restarted.";
+    const DONE: &str = "Starting.\n\nRestarted.";
     let row = Receipt {
         target: Target::new(Some(42), 42, 213)?,
         notice: None,
@@ -95,17 +95,44 @@ async fn restart_edits_only_the_verified_saved_receipt() -> Result<()> {
     let message = saved_text(213, "Starting.");
     let api = host(vec![
         reply_read(213, message.clone(), vec![]),
-        mark_command(&packet(&message), DONE),
+        raw::<f::messages::EditMessage>(e::Updates::TooLong, |edit| {
+            assert_eq!((edit.peer, edit.id), (e::InputPeer::PeerSelf, 213));
+            assert_eq!(edit.message.as_deref(), Some(DONE));
+            assert_eq!(
+                edit.entities,
+                Some(vec![t::MessageEntityBlockquote {
+                    collapsed: false,
+                    offset: 11,
+                    length: 10,
+                }
+                .into()])
+            );
+            assert!(edit.media.is_none() && edit.rich_message.is_none());
+        }),
     ]);
     complete_saved_restart(42, &row, &api).await?;
     assert!(api.steps.lock().unwrap().is_empty());
-    let already_edited = t::Message {
-        message: DONE.into(),
-        ..message.clone()
-    };
-    let api = host(vec![reply_read(213, already_edited, vec![])]);
-    complete_saved_restart(42, &row, &api).await?;
-    assert!(api.steps.lock().unwrap().is_empty());
+    for (text, entities) in [
+        ("Starting.\n\n> Restarted.", None),
+        (
+            DONE,
+            Some(vec![t::MessageEntityBlockquote {
+                collapsed: false,
+                offset: 11,
+                length: 10,
+            }
+            .into()]),
+        ),
+    ] {
+        let already_edited = t::Message {
+            message: text.into(),
+            entities,
+            ..message.clone()
+        };
+        let api = host(vec![reply_read(213, already_edited, vec![])]);
+        complete_saved_restart(42, &row, &api).await?;
+        assert!(api.steps.lock().unwrap().is_empty());
+    }
 
     let mut forwarded = message.clone();
     forwarded.fwd_from = Some(t::MessageFwdHeader::from_bytes(&[0; 8])?.into());
@@ -119,6 +146,90 @@ async fn restart_edits_only_the_verified_saved_receipt() -> Result<()> {
     assert!(complete_saved_restart(77, &row, &host(vec![]))
         .await
         .is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_preserves_tl_entities_and_bounds_both_text_and_captions() -> Result<()> {
+    for caption in [false, true] {
+        let limit: usize = if caption { 1024 } else { 4096 };
+        // The first excluded emoji would straddle the UTF-16 cutoff.
+        let label = "完😀";
+        let head = format!("😀**<b>{}", "x".repeat(limit - 13));
+        let retained = head.encode_utf16().count() as i32;
+        assert_eq!(retained, limit as i32 - 6);
+        let body = format!("{head}😀z");
+        let mut message = saved_text(213, &body);
+        let emoji = e::MessageEntity::from(t::MessageEntityCustomEmoji {
+            offset: 0,
+            length: 2,
+            document_id: 765,
+        });
+        message.entities = Some(vec![
+            emoji.clone(),
+            t::MessageEntityMentionName {
+                offset: 2,
+                length: 2,
+                user_id: 17,
+            }
+            .into(),
+            t::MessageEntityUnderline {
+                offset: 4,
+                length: retained - 4 + 3,
+            }
+            .into(),
+            t::MessageEntityCustomEmoji {
+                offset: retained,
+                length: 2,
+                document_id: 766,
+            }
+            .into(),
+        ]);
+        if caption {
+            message.media = Some(t::MessageMediaPhoto::from_bytes(&[0; 4])?.into());
+        }
+        let expected: Vec<e::MessageEntity> = vec![
+            emoji,
+            t::InputMessageEntityMentionName {
+                offset: 2,
+                length: 2,
+                user_id: t::InputUserFromMessage {
+                    peer: e::InputPeer::PeerSelf,
+                    msg_id: 213,
+                    user_id: 17,
+                }
+                .into(),
+            }
+            .into(),
+            t::MessageEntityUnderline {
+                offset: 4,
+                length: retained - 4,
+            }
+            .into(),
+            t::MessageEntityBlockquote {
+                collapsed: false,
+                offset: retained + 2,
+                length: 3,
+            }
+            .into(),
+        ];
+        let api = host(vec![
+            reply_read(213, message, vec![]),
+            raw::<f::messages::EditMessage>(e::Updates::TooLong, move |edit| {
+                assert_eq!((edit.peer, edit.id), (e::InputPeer::PeerSelf, 213));
+                assert_eq!(edit.message, Some(format!("{head}\n\n{label}")));
+                assert_eq!(edit.entities, Some(expected));
+                assert!(edit.no_webpage && edit.media.is_none() && edit.rich_message.is_none());
+            }),
+        ]);
+        let row = Receipt {
+            target: Target::new(Some(42), 42, 213)?,
+            notice: None,
+            complete: label.into(),
+        };
+        complete_saved_restart(42, &row, &api).await?;
+        assert!(api.steps.lock().unwrap().is_empty());
+    }
     Ok(())
 }
 

@@ -10,8 +10,7 @@ use crate::{
 };
 use pagermaid_services::{
     diagnostics::{self, Error as DiagnosticError, Evaluation, Value},
-    restart::{Receipt, Target},
-    Services,
+    restart::Target,
 };
 use pyo3::{
     exceptions::{
@@ -19,7 +18,7 @@ use pyo3::{
         PyZeroDivisionError,
     },
     prelude::*,
-    types::{PyBool, PyDict, PyInt, PyModule, PyString, PyTuple},
+    types::{PyDict, PyInt, PyModule, PyString, PyTuple},
 };
 
 #[cfg(test)]
@@ -115,152 +114,8 @@ fn aexec<'py>(
     }
 }
 
-#[pyclass]
-struct MessageReceipt {
-    db: Services,
-    row: Receipt,
-    modify: bool,
-    from_self: Py<PyAny>,
-    glue: Py<PyAny>,
-    client: Py<PyAny>,
-}
-
-impl MessageReceipt {
-    fn fetch<'py>(&self, client: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-        let Target { cid, mid, .. } = self.row.target;
-        if self.modify {
-            let kw = PyDict::new(client.py());
-            kw.set_item("ids", mid)?;
-            client.call_method("get_messages", (cid,), Some(&kw))
-        } else {
-            client.call_method1("get_messages", (cid, mid))
-        }
-    }
-
-    fn edit<'py>(
-        &self,
-        client: &Bound<'py, PyAny>,
-        message: &Bound<'py, PyAny>,
-    ) -> PyResult<Option<Bound<'py, PyAny>>> {
-        let py = client.py();
-        let target = &self.row.target;
-        if message.is_none()
-            || !message.getattr("id")?.eq(target.mid)?
-            || !chat(message, self.modify)?.eq(target.cid)?
-            || !self.from_self.bind(py).call1((message,))?.is_truthy()?
-        {
-            return Err(PyValueError::new_err(
-                "restart message is unavailable or belongs to another sender",
-            ));
-        }
-        let text = optional(message, if self.modify { "raw_text" } else { "text" })?;
-        let caption = if self.modify {
-            optional(message, "media")?.is_some()
-        } else {
-            text.is_none()
-        };
-        let body = match text {
-            Some(text) => Some(text),
-            None => optional(message, if self.modify { "text" } else { "caption" })?,
-        };
-        let body = body
-            .map(|s| s.extract::<String>())
-            .transpose()?
-            .unwrap_or_default();
-        let Some(result) = self.row.completed_body(&body, caption) else {
-            return Ok(None);
-        };
-        // A direct SDK edit cannot fall back to a reply or turn the message into a file.
-        let kw = PyDict::new(py);
-        let method = if self.modify {
-            kw.set_item("parse_mode", py.None())?;
-            "edit_message"
-        } else {
-            kw.set_item(
-                "parse_mode",
-                py.import("pyrogram.enums")?
-                    .getattr("ParseMode")?
-                    .getattr("DISABLED")?,
-            )?;
-            if caption {
-                "edit_message_caption"
-            } else {
-                "edit_message_text"
-            }
-        };
-        Ok(Some(client.call_method(
-            method,
-            (target.cid, target.mid, result),
-            Some(&kw),
-        )?))
-    }
-
-    fn confirm(&self) -> PyResult<()> {
-        self.db
-            .confirm_restart(&self.row.target, false)
-            .map_err(service_error)
-    }
-}
-
-#[pymethods]
-impl MessageReceipt {
-    fn deliver<'py>(
-        slf: &Bound<'py, Self>,
-        _previous: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let py = slf.py();
-        let receipt = slf.borrow();
-        let read = receipt.fetch(receipt.client.bind(py))?;
-        receipt
-            .glue
-            .bind(py)
-            .call_method1("then", (read, slf.getattr("on_message")?))
-    }
-
-    fn on_message<'py>(
-        slf: &Bound<'py, Self>,
-        message: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let py = slf.py();
-        let receipt = slf.borrow();
-        match receipt.edit(receipt.client.bind(py), message)? {
-            Some(edit) => receipt.glue.bind(py).call_method1(
-                "then",
-                (edit, slf.getattr("on_edited")?, slf.getattr("edit_failed")?),
-            ),
-            None => {
-                receipt.confirm()?;
-                Ok(py.None().into_bound(py))
-            }
-        }
-    }
-
-    fn edit_failed(&self, error: &Bound<'_, PyAny>) -> PyResult<()> {
-        let (errors, name) = if self.modify {
-            ("telethon.errors", "MessageNotModifiedError")
-        } else {
-            ("pyrogram.errors", "MessageNotModified")
-        };
-        if error.is_instance(&error.py().import(errors)?.getattr(name)?)? {
-            return self.confirm();
-        }
-        Err(PyErr::from_value(error.clone()))
-    }
-
-    fn on_edited(&self, acknowledgement: &Bound<'_, PyAny>) -> PyResult<()> {
-        let target = &self.row.target;
-        if !acknowledgement.is_truthy()?
-            || (!acknowledgement.is_instance_of::<PyBool>()
-                && (!acknowledgement.getattr("id")?.eq(target.mid)?
-                    || !chat(acknowledgement, self.modify)?.eq(target.cid)?))
-        {
-            return Err(PyValueError::new_err(
-                "SDK did not confirm the restart edit",
-            ));
-        }
-        self.confirm()
-    }
-}
+mod receipt;
+use receipt::MessageReceipt;
 
 fn completion(module: &Bound<'_, PyModule>) -> PyResult<String> {
     module
@@ -372,7 +227,10 @@ impl ExitMessages {
                 MessageReceipt {
                     db: db.clone(),
                     row,
+                    account,
                     modify,
+                    dialog: Default::default(),
+                    prepared: Default::default(),
                     from_self: module.getattr("from_self")?.unbind(),
                     glue: glue.clone().unbind(),
                     client: job.client.clone_ref(py),
@@ -437,6 +295,11 @@ fn process_exit<'py>(
     }
     if !start.is_truthy()? {
         return Ok(py.None().into_bound(py));
+    }
+    if !client.is(&module.getattr("_bot")?) {
+        return Err(PyPermissionError::new_err(
+            "restart delivery requires the managed SDK client",
+        ));
     }
     let job = Bound::new(
         py,
