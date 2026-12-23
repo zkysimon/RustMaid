@@ -49,10 +49,6 @@ class Managed:
 
 
 class Pyro(Managed, Client):
-    # A predecessor may have installed pyromod constructors on the SDK classes.
-    # The new managed client gets its listeners from its own facade installation.
-    __init__ = Client.__init__
-
     async def get_session(self, dc_id=None, is_media=False, is_cdn=False, business_connection_id=None,
                           export_authorization=True, server_address=None, port=None, temporary=False):
         origin = self.session
@@ -64,8 +60,6 @@ class Pyro(Managed, Client):
 
 
 class Modify(Managed, TelegramClient):
-    __init__ = TelegramClient.__init__
-
     async def _start(self, **login):
         # TelegramClient.start has validated its arguments. Only the parent may authorize.
         return _started(await self._pagermaid_start.begin(), login["phone"], login["bot_token"])

@@ -86,6 +86,12 @@ fn main() -> Result<()> {
                 pyo3::ffi::c_str!("pagermaid_legacy_sdk.py"),
                 pyo3::ffi::c_str!("_pagermaid_legacy_sdk"),
             )?;
+            // Capture the SDK constructors before the first plugin can install
+            // pyromod patches. Each generation attaches its own listeners.
+            for (managed, base) in [("Pyro", "Client"), ("Modify", "TelegramClient")] {
+                sdk.getattr(managed)?
+                    .setattr("__init__", sdk.getattr(base)?.getattr("__init__")?)?;
+            }
             let serve = sdk.getattr("serve")?.unbind();
             if std::env::var("PAGERMAID_LEGACY_GENERATIONS").as_deref() == Ok("1") {
                 py.allow_threads(|| protocol::generations::serve(root, input, &writer, serve))
