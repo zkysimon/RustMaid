@@ -2,8 +2,6 @@
 
 RustMaid 是用 Rust 编写的 Telegram 用户机器人。它登录的是你自己的 Telegram 账号，不是 BotFather 创建的机器人账号。你可以在聊天里用内置命令管理插件、查看运行状态，也可以安装 Wasm 插件来扩展功能。已有 PagerMaid 插件的用户可以用兼容版逐步迁移，不必先重写插件。
 
-主分支的预发行使用递增版本标签，例如 `v2.0.0-alpha.3`、`v2.0.0-alpha.4`。执行 `rustmaid --version` 可与发布页上的版本核对。[GitHub Releases](https://github.com/zkysimon/RustMaid/releases)
-
 ## 选哪个版本？
 
 | | Core 原生版 | Legacy 兼容版 |

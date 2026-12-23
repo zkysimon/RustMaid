@@ -93,11 +93,14 @@ class MainReleases(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(["git", *args], text=True).strip()
 
-    def commit(self, version=None):
+    def commit(self, version=None, file="product.rs", message="fixture"):
+        if file:
+            with Path(file).open("a") as stream:
+                stream.write("change\n")
         if version:
             Path("Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n')
         self.git("add", "--all")
-        self.git("commit", "-q", "--allow-empty", "-m", "fixture")
+        self.git("commit", "-q", "-m", message)
         return self.git("rev-parse", "HEAD")
 
     def test_numbering_is_a_function_of_the_commit(self):
@@ -119,6 +122,18 @@ class MainReleases(unittest.TestCase):
         beta = self.commit("2.0.0-beta.1")
         self.assertEqual(helper.main_version(beta), "2.0.0-beta.1")
         self.assertEqual(helper.main_version(first), "2.0.0-alpha.3")
+
+    def test_docs_and_skipped_maintenance_do_not_consume_a_release_number(self):
+        self.commit("2.0.0-alpha.3")
+        Path("docs").mkdir()
+        for file in ("README.md", "docs/example.py", "LICENSE", "logo.png", "settings.yml", "Cargo.lock"):
+            self.assertEqual(helper.main_version(self.commit(file=file)), "2.0.0-alpha.3")
+        self.assertEqual(helper.main_version(self.commit(file="ci.py", message="metadata [skip ci]")),
+                         "2.0.0-alpha.3")
+        Path("README.md").write_text("updated docs with code")
+        self.assertEqual(helper.main_version(self.commit()), "2.0.0-alpha.4")
+        self.commit("2.0.0-beta.1", file=None)
+        self.assertEqual(helper.main_version(self.commit()), "2.0.0-beta.1")
 
     def test_stable_tags_and_prerelease_metadata(self):
         sha = self.commit("2.0.0")

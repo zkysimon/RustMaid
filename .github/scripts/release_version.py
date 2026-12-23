@@ -1,6 +1,7 @@
 """Plan reproducible release numbers and check both archives against the plan."""
 import argparse
 import json
+from pathlib import Path
 import re
 import subprocess
 import tarfile
@@ -52,6 +53,16 @@ def numbered_version(base, distance):
     return version
 
 
+def code_paths():
+    workflow = Path(__file__).resolve().parents[1] / "workflows/build.yml"
+    _, marker, value = workflow.read_text(encoding="utf-8").partition("paths: &code_paths")
+    if not marker:
+        raise ValueError("missing code path filter in build.yml")
+    patterns, _ = json.JSONDecoder().raw_decode(value.lstrip())
+    return [":(top,glob,exclude)" + p[1:] if p.startswith("!") else ":(top,glob)" + p
+            for p in patterns]
+
+
 def main_version(commit):
     if git("rev-parse", "--is-shallow-repository") != "false":
         raise ValueError("main release numbering requires full first-parent history")
@@ -63,8 +74,14 @@ def main_version(commit):
         if workspace_version(revision) != base:
             break
         anchor = revision
-    distance = int(git("rev-list", "--first-parent", "--count", f"{anchor}..{commit}"))
-    return numbered_version(base, distance)
+    # Non-code edits and explicitly skipped maintenance do not consume a number.
+    parents = git("show", "-s", "--format=%P", anchor).split()
+    history = f"{parents[0]}..{commit}" if parents else commit
+    count = int(git("rev-list", "--first-parent", "--count", "--fixed-strings",
+                    "--invert-grep", "--grep=[skip ci]", history, "--", *code_paths()))
+    # The first code build uses the declared number, even when the manifest
+    # started the series in an earlier configuration-only commit.
+    return numbered_version(base, max(0, count - 1))
 
 
 def planned_version(commit, ref_type, ref_name):
