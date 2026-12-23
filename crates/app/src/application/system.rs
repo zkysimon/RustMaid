@@ -169,7 +169,7 @@ impl Runtime {
         let diagnostic = is_diagnostic(method);
         if diagnostic {
             ensure!(
-                pagermaid_user_commands::original_saved_text(&event, owner.id),
+                pagermaid_user_commands::original_saved_diagnostic(&event, owner.id),
                 "diagnostics require the owner's original message in Saved Messages"
             );
         }

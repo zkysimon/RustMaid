@@ -411,10 +411,19 @@ impl Command<'_> {
         }
     }
 
+    fn in_saved_subdialog(&self, message: &t::Message) -> bool {
+        // Telegram can mark a direct Saved Messages post with the owner's
+        // own peer. Require the same identity checks as the event decoder.
+        message.saved_peer_id.is_some()
+            && !self
+                .self_id()
+                .is_some_and(|owner| direct_saved_message(message, owner))
+    }
+
     pub(super) fn has_subdialog(&self) -> Result<bool> {
         if self
             .original_message()?
-            .is_some_and(|m| m.saved_peer_id.is_some())
+            .is_some_and(|m| self.in_saved_subdialog(&m))
         {
             return Ok(true);
         }
@@ -563,7 +572,7 @@ impl Command<'_> {
 
     pub(super) fn in_conversation(&self, message: &t::Message, topic: Option<i32>) -> bool {
         marked(&message.peer_id) == Some(self.event.chat_id)
-            && message.saved_peer_id.is_none()
+            && !self.in_saved_subdialog(message)
             && in_topic(message, topic)
     }
 

@@ -1,5 +1,7 @@
 use pagermaid_services::restart::{Receipt, Target};
-use pagermaid_user_commands::{complete_saved_restart, confirm_backup_command};
+use pagermaid_user_commands::{
+    complete_saved_restart, confirm_backup_command, confirm_update_command,
+};
 
 use super::*;
 
@@ -29,6 +31,81 @@ fn host(steps: Vec<Step>) -> Offline {
         language: Catalog::default(),
         steps: Mutex::new(steps.into()),
     }
+}
+
+#[tokio::test]
+async fn self_peer_marker_may_differ_on_reread_but_cannot_hide_a_different_origin() -> Result<()> {
+    let command = saved_text(213, ",update");
+    let mut marked = command.clone();
+    marked.saved_peer_id = Some(peer_user(42));
+    marked.media = Some(e::MessageMedia::Empty);
+    let saved = packet(&marked);
+    assert!(pagermaid_user_commands::original_saved_text(&saved, 42));
+    assert!(!pagermaid_user_commands::original_saved_diagnostic(&saved, 42));
+    for (original, current) in [(&command, &marked), (&marked, &command)] {
+        let api = host(vec![reply_read(213, current.clone(), vec![])]);
+        confirm_update_command(&packet(original), &api).await?;
+        assert!(api.steps.lock().unwrap().is_empty());
+    }
+
+    let mut foreign = marked.clone();
+    foreign.out = true;
+    foreign.saved_peer_id = Some(peer_user(77));
+    let mut delegated = marked.clone();
+    delegated.via_business_bot_id = Some(77);
+    let mut forwarded = marked.clone();
+    forwarded.fwd_from = Some(t::MessageFwdHeader::from_bytes(&[0; 8])?.into());
+    let mut caption = marked.clone();
+    caption.media = Some(t::MessageMediaPhoto::from_bytes(&[0; 4])?.into());
+    for other in [foreign, delegated, forwarded, caption] {
+        assert!(confirm_update_command(&packet(&other), &host(vec![]))
+            .await
+            .is_err());
+        let api = host(vec![reply_read(213, other, vec![])]);
+        assert!(confirm_update_command(&saved, &api).await.is_err());
+        assert!(api.steps.lock().unwrap().is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_accepts_owner_text_in_private_chats_groups_and_forum_topics() -> Result<()> {
+    for (chat_id, peer, topic) in [
+        (77, peer_user(77), None),
+        (-7, peer_chat(), None),
+        (FORUM, peer_forum(), None),
+        (FORUM, peer_forum(), Some(17)),
+    ] {
+        let mut message = msg(213, peer, 42, topic);
+        message.message = ",update".into();
+        let mut ev = packet(&message);
+        ev.chat_id = chat_id;
+        ev.topic_id = topic.map(i64::from);
+        let steps = if chat_id == FORUM {
+            let update = e::Update::from(t::UpdateNewChannelMessage {
+                message: message.clone().into(),
+                pts: 1,
+                pts_count: 1,
+            });
+            ev.raw.as_mut().unwrap()["tl"] = STANDARD.encode(update.to_bytes()).into();
+            vec![resolve_forum(), forum_reply(213, message)]
+        } else {
+            if chat_id == 77 {
+                let mut contact = user(77, "Contact");
+                contact.access_hash = Some(123);
+                let contact = e::User::from(contact);
+                ev.raw.as_mut().unwrap()["users"] = json!([STANDARD.encode(contact.to_bytes())]);
+            }
+            vec![reply_read(213, message, vec![])]
+        };
+        let api = host(steps);
+        confirm_update_command(&ev, &api).await?;
+        assert!(api.steps.lock().unwrap().is_empty());
+        ev.outgoing = false;
+        ev.sender_id = 77;
+        assert!(confirm_update_command(&ev, &host(vec![])).await.is_err());
+    }
+    Ok(())
 }
 
 #[tokio::test]

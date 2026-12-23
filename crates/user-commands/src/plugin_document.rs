@@ -81,7 +81,7 @@ pub fn original_package_reply(event: &Event, host: &dyn Host) -> Result<bool> {
         && event.sender_id == owner
         && cmd.original_message()?.is_some_and(|message| {
             message.edit_date.is_none()
-                && crate::backup::ordinary_owner_text(&message, owner, &event.text)
+                && crate::backup::check_owner_text(&message, owner, &event.text).is_ok()
         })
         && cmd.reply_id()?.is_some())
 }

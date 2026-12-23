@@ -2,59 +2,75 @@ use anyhow::{ensure, Context, Result};
 use grammers_tl_types::{enums as e, types as t};
 use pagermaid_model::{direct_saved_message, Event};
 
-use crate::{peer::marked, Command, Host};
+use crate::{
+    peer::{marked, Dialog},
+    Command, Host,
+};
 
-pub(super) fn ordinary_owner_text(m: &t::Message, owner: i64, text: &str) -> bool {
-    (m.out || direct_saved_message(m, owner))
-        && m.message == text
-        && !m.post
-        && !m.from_scheduled
-        && !m.offline
-        && m.saved_peer_id.is_none()
-        && m.fwd_from.is_none()
-        && m.via_bot_id.is_none()
-        && m.via_business_bot_id.is_none()
-        && m.guestchat_via_from.is_none()
-        && m.quick_reply_shortcut_id.is_none()
-        && m.media.is_none()
-        && match &m.from_id {
+pub(super) fn check_owner_text(m: &t::Message, owner: i64, text: &str) -> Result<()> {
+    ensure!(m.message == text, "command text differs from the original");
+    ensure!(!m.post, "channel post");
+    ensure!(
+        !m.from_scheduled && !m.offline,
+        "scheduled or automatic message"
+    );
+    ensure!(m.fwd_from.is_none(), "forwarded message");
+    ensure!(
+        m.via_bot_id.is_none()
+            && m.via_business_bot_id.is_none()
+            && m.guestchat_via_from.is_none()
+            && m.quick_reply_shortcut_id.is_none(),
+        "delegated message or quick reply"
+    );
+    ensure!(
+        matches!(m.media, None | Some(e::MessageMedia::Empty)),
+        "expected plain text without an attachment"
+    );
+    let saved = direct_saved_message(m, owner);
+    ensure!(m.saved_peer_id.is_none() || saved, "foreign saved dialog");
+    ensure!(m.out || saved, "message is not outgoing");
+    ensure!(
+        match &m.from_id {
             Some(peer) => marked(peer) == Some(owner),
             None => matches!(m.peer_id, e::Peer::User(_)),
-        }
+        },
+        "sender does not match the account owner"
+    );
+    Ok(())
 }
 
-/// Verify the origin of a diagnostic without fetching anything. The parent supplies
-/// the owner already checked against the pinned event and the account-bound transport.
-pub fn original_saved_text(event: &Event, owner: i64) -> bool {
+fn saved_text(event: &Event, owner: i64) -> Option<t::Message> {
     if event.kind != "message" || event.chat_id != owner || event.topic_id.is_some() {
-        return false;
+        return None;
     }
-    let Some(encoded) = event.raw.as_ref().and_then(|raw| raw["tl"].as_str()) else {
-        return false;
+    let encoded = event.raw.as_ref()?.get("tl")?.as_str()?;
+    let e::Update::NewMessage(update) = crate::rpc::decode(encoded).ok()? else {
+        return None;
     };
-    let Ok(e::Update::NewMessage(update)) = crate::rpc::decode(encoded) else {
-        return false;
+    let e::Message::Message(m) = update.message else {
+        return None;
     };
-    matches!(update.message, e::Message::Message(m)
-        if i64::from(m.id) == event.id
-            && matches!(&m.peer_id, e::Peer::User(user) if user.user_id == owner)
-            && m.edit_date.is_none()
-            && ordinary_owner_text(&m, owner, &event.text))
+    (i64::from(m.id) == event.id
+        && matches!(&m.peer_id, e::Peer::User(user) if user.user_id == owner)
+        && m.edit_date.is_none()
+        && check_owner_text(&m, owner, &event.text).is_ok())
+    .then_some(m)
 }
 
-/// Confirm a new command against its parent-held Telegram update and its current
-/// message. An old update after a restart cannot re-run a command already edited
-/// to a receipt. A recovery reply must still be the owner's exact receipt.
-pub async fn confirm_backup_command(
-    event: &Event,
-    host: &dyn Host,
-    receipt: Option<(i64, &str)>,
-) -> Result<bool> {
-    let cmd = Command {
-        event,
-        host,
-        lang: Default::default(),
-    };
+/// Verify the original owner text before selecting the account-bound transport.
+pub fn original_saved_text(event: &Event, owner: i64) -> bool {
+    saved_text(event, owner).is_some()
+}
+
+/// Diagnostics require the strict envelope even for self-addressed messages.
+pub fn original_saved_diagnostic(event: &Event, owner: i64) -> bool {
+    saved_text(event, owner).is_some_and(|m| m.saved_peer_id.is_none() && m.media.is_none())
+}
+
+/// Check both the parent-held update and its current message. An old update
+/// cannot re-run a command already edited to a receipt.
+async fn confirm_owner_command(cmd: &Command<'_>) -> Result<(i64, Dialog)> {
+    let event = cmd.event;
     let owner = cmd.self_id().context("missing Telegram account identity")?;
     ensure!(
         event.kind == "message"
@@ -66,16 +82,42 @@ pub async fn confirm_backup_command(
     let original = cmd
         .original_message()?
         .context("missing original Telegram message")?;
-    ensure!(
-        ordinary_owner_text(&original, owner, &event.text) && !cmd.has_subdialog()?,
-        "expected an ordinary owner command"
-    );
+    check_owner_text(&original, owner, &event.text).context("invalid original owner command")?;
     let dialog = cmd.dialog(event.chat_id).await?;
     let current = cmd.reply(&dialog, cmd.command_id()?).await?.message;
+    check_owner_text(&current, owner, &event.text).context("invalid re-read owner command")?;
     ensure!(
-        ordinary_owner_text(&current, owner, &event.text) && current.reply_to == original.reply_to,
-        "the original owner command changed or expired"
+        current.reply_to == original.reply_to,
+        "command reply target changed"
     );
+    Ok((owner, dialog))
+}
+
+/// The account owner can update from any conversation where the same message
+/// can be verified. There is no backup destination or receipt to select.
+pub async fn confirm_update_command(event: &Event, host: &dyn Host) -> Result<()> {
+    let cmd = Command {
+        event,
+        host,
+        lang: Default::default(),
+    };
+    confirm_owner_command(&cmd).await?;
+    Ok(())
+}
+
+/// A recovery reply must still select the owner's exact receipt.
+pub async fn confirm_backup_command(
+    event: &Event,
+    host: &dyn Host,
+    receipt: Option<(i64, &str)>,
+) -> Result<bool> {
+    let cmd = Command {
+        event,
+        host,
+        lang: Default::default(),
+    };
+    ensure!(!cmd.has_subdialog()?, "backup command belongs to a subdialog");
+    let (owner, dialog) = confirm_owner_command(&cmd).await?;
     if let Some((id, text)) = receipt {
         let Ok(Some(selected)) = cmd.reply_id() else {
             return Ok(false);
@@ -86,7 +128,7 @@ pub async fn confirm_backup_command(
         return Ok(cmd
             .reply(&dialog, selected)
             .await
-            .is_ok_and(|target| ordinary_owner_text(&target.message, owner, text)));
+            .is_ok_and(|target| check_owner_text(&target.message, owner, text).is_ok()));
     }
     Ok(true)
 }

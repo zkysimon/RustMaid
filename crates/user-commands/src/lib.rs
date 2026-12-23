@@ -19,7 +19,9 @@ use pagermaid_services::i18n::Catalog;
 use serde_json::{json, Value};
 
 pub use avoid::{is_local_operation, local_operation};
-pub use backup::{confirm_backup_command, original_saved_text};
+pub use backup::{
+    confirm_backup_command, confirm_update_command, original_saved_diagnostic, original_saved_text,
+};
 pub use message::{complete_restart_receipt, complete_saved_restart, RestartBody, RestartDialog};
 pub use peer::sudo_reply_target;
 pub use plugin_document::{

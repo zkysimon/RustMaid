@@ -185,7 +185,7 @@ impl Runtime {
         *result = Some(Err("RustMaid update was interrupted.".to_owned()));
         // Re-read the actual Telegram message through the active owner's lease.
         // This also rejects forwarded, delegated, edited or superseded commands.
-        pagermaid_user_commands::confirm_backup_command(&original, &owner, None).await?;
+        pagermaid_user_commands::confirm_update_command(&original, &owner).await?;
         let mut state = self.update.lock().await;
         ensure!(!*self.stop_web.borrow(), "RustMaid is stopping");
         let outcome: Result<()> = async {
@@ -406,6 +406,49 @@ mod tests {
             text: String::new(),
             extra: json!({"method":"update","packet_id":id,"params":{"force":force}}),
         }
+    }
+
+    #[tokio::test]
+    async fn direct_saved_update_accepts_the_owners_saved_peer_and_empty_media() -> Result<()> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use grammers_tl_types::{enums as e, types as t, Serializable};
+
+        let dir = tempfile::tempdir()?;
+        let instance = Arc::new(Instance::open(dir.path())?);
+        let log = Arc::new(Journal::open(&instance.root)?);
+        let account = Arc::new(Account::default());
+        let app = Runtime::open_with_journal(instance, None, account.clone(), Some(log))?;
+        app.start_plugins().await?;
+        let generation = app.generation().await?;
+        let (mut event, mut message) = fixture::packet(13, ",update", None);
+        message.out = false;
+        message.saved_peer_id = Some(message.peer_id.clone());
+        message.media = Some(e::MessageMedia::Empty);
+        let update = e::Update::from(t::UpdateNewMessage {
+            message: message.clone().into(),
+            pts: 1,
+            pts_count: 1,
+        });
+        event.raw.as_mut().unwrap()["tl"] = STANDARD.encode(update.to_bytes()).into();
+        account
+            .reads
+            .lock()
+            .unwrap()
+            .push_back(fixture::read(message)["value"].clone());
+        let packet = app.deliveries.pin(Arc::new(event), generation)?;
+        app.update_packet(packet.id, None, |_, force| {
+            assert!(!force);
+            Ok(Update::Current("build-fixture".into()))
+        })
+        .await?;
+        assert!(account.reads.lock().unwrap().is_empty());
+        assert_eq!(account.edits.lock().unwrap().len(), 2);
+        assert_eq!(
+            account.edits.lock().unwrap()[0],
+            "Checking RustMaid release."
+        );
+        drop(packet);
+        app.close_plugins().await
     }
 
     #[tokio::test]
