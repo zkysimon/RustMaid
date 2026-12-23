@@ -311,10 +311,9 @@ fn enabled(value: &str) -> bool {
 
 // Legacy web clients receive a numeric release code (1.5.14 -> 1514).
 fn release_code() -> Result<u32> {
-    let major: u32 = env!("CARGO_PKG_VERSION_MAJOR").parse()?;
-    let minor: u32 = env!("CARGO_PKG_VERSION_MINOR").parse()?;
-    let patch: u32 = env!("CARGO_PKG_VERSION_PATCH").parse()?;
-    Ok(major * 1000 + minor * 100 + patch)
+    let v = semver::Version::parse(pagermaid_model::VERSION)?;
+    let code = u128::from(v.major) * 1000 + u128::from(v.minor) * 100 + u128::from(v.patch);
+    Ok(u32::try_from(code)?)
 }
 
 pub async fn serve(root: &Path, runtime: Arc<Runtime>, login: Arc<dyn Login>) -> Result<()> {

@@ -46,22 +46,16 @@ for flavor in core legacy; do
 done
 
 public_tags=("$version" "$version-legacy")
-if [[ $TAG == build-* ]]; then
-    # Replaying an older release can restore its pinned tags without moving the channels backwards.
-    newest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
-        jq -rs '[.[][] | select(.draft == false and (.tag_name | test("^build-[0-9a-f]{12}$")))]
-              | max_by(.published_at) | .tag_name')
-    [[ $newest =~ ^build-[0-9a-f]{12}$ ]] || { echo 'Cannot identify the published main build' >&2; exit 1; }
-    if [[ $TAG == "$newest" ]]; then
-        for pair in "core:$version:latest" "legacy:$version-legacy:legacy"; do
-            IFS=: read -r flavor pin channel <<< "$pair"
-            docker buildx imagetools create -t "$IMAGE:$channel" "$IMAGE:$pin"
-            docker buildx imagetools inspect --raw "$IMAGE:$channel" > "$work/channel.json"
-            cmp "$work/$flavor.json" "$work/channel.json"
-            public_tags+=("$channel")
-            printf '%s\n' "- $IMAGE:$channel → $IMAGE:$pin" >> "$GITHUB_STEP_SUMMARY"
-        done
-    fi
+newest=$(python3 -B .github/docker/release.py newest-main)
+if [[ $TAG == "$newest" ]]; then
+    for pair in "core:$version:latest" "legacy:$version-legacy:legacy"; do
+        IFS=: read -r flavor pin channel <<< "$pair"
+        docker buildx imagetools create -t "$IMAGE:$channel" "$IMAGE:$pin"
+        docker buildx imagetools inspect --raw "$IMAGE:$channel" > "$work/channel.json"
+        cmp "$work/$flavor.json" "$work/channel.json"
+        public_tags+=("$channel")
+        printf '%s\n' "- $IMAGE:$channel → $IMAGE:$pin" >> "$GITHUB_STEP_SUMMARY"
+    done
 fi
 
 # A signed-in runner can see a private package. Check a fresh anonymous registry token separately.

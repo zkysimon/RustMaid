@@ -5,10 +5,10 @@
 | 使用场景 | Rust 原生核心和 Wasm 插件 | 原生核心及两套历史插件（PagerMaid-Pyro、PagerMaid-Modify） |
 | --- | --- | --- |
 | 跟随成功发布的 `main` | `latest`（默认） | `legacy` |
-| 固定到一次 `main` 构建 | `build-<12sha>` | `build-<12sha>-legacy` |
+| 固定到一次 `main` 预发布 | `v2.0.0-alpha.3` | `v2.0.0-alpha.3-legacy` |
 | 固定到一个已发布的 `v*` 版本 | `vX.Y.Z` | `vX.Y.Z-legacy` |
 
-`<12sha>` 是该次构建 Git 提交号的前 12 位。版本号含 `+` 时，镜像标签用 `_` 代替。兼容镜像包含匹配的 CPython、`pagermaid-legacy-host`、Pyrogram 和 Telethon。第三方插件特有的依赖仍按插件说明安装。
+较早发布的固定镜像使用 `build-<12sha>` 和 `build-<12sha>-legacy`，其中 `<12sha>` 是当时的提交号前 12 位。版本号含 `+` 时，镜像标签用 `_` 代替。兼容镜像包含匹配的 CPython、`pagermaid-legacy-host`、Pyrogram 和 Telethon。第三方插件特有的依赖仍按插件说明安装。
 
 ## 首次启动
 
@@ -36,7 +36,7 @@ docker compose logs -f rustmaid
 
 ## 在容器内更新应用
 
-使用官方 `latest`（Core）或 `legacy` 镜像，账号本人在 Telegram 发送 `-update`（若改过前缀则替换它）。RustMaid 从本仓库最新已发布的 Release（包括成功的 `build-…` 预发布）获取当前 Linux 架构的 Core；Legacy 还会验证同一提交的 worker 和配套 Python 依赖。更新器在下载、校验和试启动成功后才切换，运行中的账号就绪才确认；切换失败时保留或恢复之前的版本。不需要 root、Docker socket 或宿主机 Docker 权限。
+使用官方 `latest`（Core）或 `legacy` 镜像，账号本人在 Telegram 发送 `-update`（若改过前缀则替换它）。RustMaid 从本仓库最新已发布的 Release（包括 `main` 的版本号预发布）获取当前 Linux 架构的 Core；Legacy 还会验证同一提交的 worker 和配套 Python 依赖。更新器在下载、校验和试启动成功后才切换，运行中的账号就绪才确认；切换失败时保留或恢复之前的版本。不需要 root、Docker socket 或宿主机 Docker 权限。
 
 它更新**应用**，不是更新镜像或系统库。镜像里的 `/opt/rustmaid` 保持只读，已验证的版本放在实例的 `.rustmaid-releases/` 下，与数据和插件分开。实例挂载必须允许容器账号写入并执行程序，不能使用 `noexec`；不要放宽为所有人可写。保留完整实例挂载，以同一架构、同一个基础镜像和同一版本类型重建后继续使用已选版本；换成其他镜像提交或切换 Core / Legacy，则从该镜像自带的程序开始。旧镜像没有此功能：保持原服务名、环境变量和挂载，先在原 Compose 项目执行一次 `docker compose pull && docker compose up -d --no-build` 换到含此功能的镜像（固定标签需要先换到新版）。仅挂载 `data/` 和 `plugins/` 的旧部署应持久化整个实例目录，否则重建会丢失应用更新缓存。
 
@@ -57,7 +57,7 @@ export RUSTMAID_IMAGE_TAG=legacy
 docker compose pull && docker compose up -d --no-build
 ```
 
-回退到之前的固定版本时，粘贴上面记录的完整镜像标签。比如从兼容版回退到较早的兼容版时，选择对应的 `build-<12sha>-legacy` 或版本号加 `-legacy`。若数据格式发生变化，先停止服务，恢复该版本的停机备份后再启动。
+回退到之前的固定版本时，粘贴上面记录的完整镜像标签。比如从兼容版回退到较早的兼容版时，选择该次发布的版本标签加 `-legacy`。若数据格式发生变化，先停止服务，恢复该版本的停机备份后再启动。
 
 ```bash
 read -r -p '升级前的固定镜像标签：' previous_tag

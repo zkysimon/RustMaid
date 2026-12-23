@@ -15,7 +15,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  version:
+    name: Determine release version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Number this commit
+        id: plan
+        run: |
+          set -euo pipefail
+          python3 -B rust-tests/test-release-version.py
+          version=$(python3 -B .github/scripts/release_version.py plan "$GITHUB_SHA" "$GITHUB_REF_TYPE" "$GITHUB_REF_NAME")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
     name: ${{ matrix.target }} / CPython ${{ matrix.python }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
@@ -35,6 +54,7 @@ jobs:
             arch: arm64
             python: '3.10'
     env:
+      RUSTMAID_RELEASE_VERSION: ${{ needs.version.outputs.version }}
       BUILD_ARCH: ${{ matrix.arch }}
       BUILD_TARGET: ${{ matrix.target }}
       CACHE_SCOPE: ${{ github.event_name == 'pull_request' && 'pr' || 'trusted' }}
@@ -140,12 +160,10 @@ jobs:
           mkdir -p dist
           bash utils/package.sh core "dist/$CORE_ARCHIVE" "$core_binary"
           bash utils/package.sh legacy "dist/$LEGACY_ARCHIVE"
-          version=$(cargo metadata --locked --no-deps --format-version=1 | jq -er '.packages[] | select(.name == "rustmaid") | .version')
-          python3 -B rust-tests/test-release-version.py
           cd dist
           commit=$(git rev-parse --verify HEAD)
           target=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
-          title=$(python3 -B ../.github/scripts/release_version.py "$version" "$commit" "$target" "$GITHUB_REF_TYPE" "$GITHUB_REF_NAME" "$CORE_ARCHIVE" "$LEGACY_ARCHIVE")
+          title=$(python3 -B ../.github/scripts/release_version.py verify "$RUSTMAID_RELEASE_VERSION" "$commit" "$target" "$GITHUB_REF_TYPE" "$GITHUB_REF_NAME" "$CORE_ARCHIVE" "$LEGACY_ARCHIVE")
           echo "release_title=$title" >> "$GITHUB_OUTPUT"
           sha256sum -- "$CORE_ARCHIVE" "$LEGACY_ARCHIVE" > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
@@ -252,7 +270,7 @@ jobs:
 
   release:
     name: Publish verified archives
-    needs: build
+    needs: [version, build]
     if: >-
       needs.build.result == 'success' && github.event_name != 'pull_request' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
@@ -261,7 +279,7 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: publish-${{ github.ref_type == 'tag' && github.ref_name || needs.build.outputs.commit }}
+      group: publish-v${{ needs.version.outputs.version }}
       cancel-in-progress: false
 
     steps:
@@ -315,6 +333,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           BUILD_COMMIT: ${{ needs.build.outputs.commit }}
           RELEASE_TITLE: ${{ needs.build.outputs.release_title }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
         run: |
           import hashlib
           import json
@@ -330,11 +349,13 @@ jobs:
           if not re.fullmatch(r"[0-9a-f]{40}", commit):
               raise SystemExit("Missing checkout commit")
           version_tag = os.environ["GITHUB_REF_TYPE"] == "tag"
-          tag = os.environ["GITHUB_REF_NAME"] if version_tag else f"build-{commit[:12]}"
-          prerelease = not version_tag or "-" in tag
+          tag = "v" + os.environ["RELEASE_VERSION"]
+          if version_tag and tag != os.environ["GITHUB_REF_NAME"]:
+              raise SystemExit("Pushed tag differs from the verified version")
+          prerelease = "-" in tag.partition("+")[0]
           title = os.environ["RELEASE_TITLE"]
-          if not title.startswith("RustMaid v") or not title.isprintable() or len(title) > 160:
-              raise SystemExit("Missing verified package version in release title")
+          if title != f"RustMaid {tag}":
+              raise SystemExit("Verified package title differs from the release tag")
           notes = f"Built from commit `{commit}`."
           archives = Path("archives")
           manifest = (archives / "SHA256SUMS").read_bytes()

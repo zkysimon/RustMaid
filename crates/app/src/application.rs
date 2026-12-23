@@ -733,7 +733,7 @@ impl Runtime {
                 Ok(json!({"restart":true}))
             }
             "status" => Ok(
-                json!({"version":env!("CARGO_PKG_VERSION"),"health":self.health_details().await,
+                json!({"version":pagermaid_model::VERSION,"health":self.health_details().await,
                 "plugins":self.local_plugins().await?.len()}),
             ),
             "help" => Ok(Value::Array(

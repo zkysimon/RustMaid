@@ -162,7 +162,7 @@ pub(super) fn render(
     );
     let elapsed = uptime(language, seconds, Timestamp::now());
     let mut text = FormattedText::new();
-    let version = env!("CARGO_PKG_VERSION");
+    let version = pagermaid_model::VERSION;
     if language.is_configured() {
         text.styled(
             TextStyle::Bold,

@@ -157,7 +157,7 @@ impl AccountSession {
     /// Open a fresh pool on the retained session after closing the previous pool.
     pub async fn connect(&self) -> Result<Account> {
         let params = ConnectionParams {
-            app_version: format!("RustMaid {}", env!("CARGO_PKG_VERSION")),
+            app_version: format!("RustMaid {}", pagermaid_model::VERSION),
             retry_policy: Box::new(NoRetries),
             use_ipv6: self.config.use_ipv6,
             proxy_url: self.config.socks5_proxy.clone(),

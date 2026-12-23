@@ -2,16 +2,22 @@
 import importlib.util
 import io
 import json
+import os
+import subprocess
 from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 root = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("release_version", root / ".github/scripts/release_version.py")
 helper = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helper)
+docker_spec = importlib.util.spec_from_file_location("docker_release", root / ".github/docker/release.py")
+docker = importlib.util.module_from_spec(docker_spec)
+docker_spec.loader.exec_module(docker)
 SHA = "a" * 40
 VERSION = "2.0.0-alpha.2"
 TARGET = "x86_64-unknown-linux-gnu"
@@ -46,13 +52,10 @@ class Identity(unittest.TestCase):
     def title(self, version=VERSION, sha=SHA, typ="branch", ref="main", core=None, legacy=None):
         return helper.verified_title(version, sha, TARGET, typ, ref, core or self.core, legacy or self.legacy)
 
-    def test_same_commit_is_stable_different_builds_are_distinct(self):
-        title = self.title()
-        self.assertEqual(title, "RustMaid v2.0.0-alpha.2 (aaaaaaaaaaaa)")
-        self.assertEqual(title, self.title())
-        other = "b" * 40
-        self.assertNotEqual(title, self.title(sha=other, core=self.archive("core", commit=other),
-                                              legacy=self.archive("legacy", commit=other)))
+    def test_branch_title_is_the_verified_version(self):
+        self.assertEqual(self.title(), "RustMaid v" + VERSION)
+        with self.assertRaises(ValueError):
+            self.title(sha="b" * 40)
 
     def test_explicit_version_tag_must_match_manifest(self):
         self.assertEqual(self.title(typ="tag", ref="v" + VERSION), "RustMaid v" + VERSION)
@@ -74,6 +77,99 @@ class Identity(unittest.TestCase):
             result = self.title(version=version, core=self.archive("core", version=version),
                                 legacy=self.archive("legacy", version=version))
             self.assertIn("v" + version, result)
+
+
+class MainReleases(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(tmp.name)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Release tests")
+        self.git("config", "user.email", "release@example.invalid")
+        self.git("config", "commit.gpgSign", "false")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], text=True).strip()
+
+    def commit(self, version=None):
+        if version:
+            Path("Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n')
+        self.git("add", "--all")
+        self.git("commit", "-q", "--allow-empty", "-m", "fixture")
+        return self.git("rev-parse", "HEAD")
+
+    def test_numbering_is_a_function_of_the_commit(self):
+        first = self.commit("2.0.0-alpha.3")
+        with Path("Cargo.toml").open("a") as manifest:
+            manifest.write('edition = "2021"\n')
+        second = self.commit()
+        self.git("switch", "-q", "-c", "feature")
+        self.commit()
+        self.commit()
+        self.git("switch", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "Merge feature", "feature")
+        merge = self.git("rev-parse", "HEAD")
+        for sha, expected in [(first, "2.0.0-alpha.3"), (second, "2.0.0-alpha.4"), (merge, "2.0.0-alpha.5")]:
+            self.assertEqual(helper.planned_version(sha, "branch", "main"), expected)
+            self.assertEqual(helper.planned_version(sha, "tag", "v" + expected), expected)
+        with self.assertRaises(ValueError):
+            helper.planned_version(second, "tag", "v2.0.0-alpha.5")
+        beta = self.commit("2.0.0-beta.1")
+        self.assertEqual(helper.main_version(beta), "2.0.0-beta.1")
+        self.assertEqual(helper.main_version(first), "2.0.0-alpha.3")
+
+    def test_stable_tags_and_prerelease_metadata(self):
+        sha = self.commit("2.0.0")
+        self.assertEqual(helper.planned_version(sha, "tag", "v2.0.0"), "2.0.0")
+        self.assertEqual(helper.main_version(sha), "2.0.1-dev.1")
+        self.assertEqual(helper.numbered_version("2.0.0-rc+ci", 1), "2.0.0-rc.1+ci")
+        self.assertEqual(helper.numbered_version("2.0.0-rc.9", 1), "2.0.0-rc.10")
+
+    def test_completed_build_resolves_the_published_tag_for_its_commit(self):
+        first = self.commit("2.0.0-alpha.3")
+        second = self.commit()
+        for commit, tag in ((first, "build-" + first[:12]), (second, "v2.0.0-alpha.4")):
+            self.git("tag", tag, commit)
+            event = {"workflow_run": {"conclusion": "success", "path": ".github/workflows/build.yml",
+                                      "event": "push", "head_repository": {"full_name": "owner/RustMaid"},
+                                      "head_branch": "main", "head_sha": commit}}
+            Path("event.json").write_text(json.dumps(event))
+            output = Path("output")
+            output.write_text("")
+            responses = {f"releases/tags/{tag}": {"tag_name": tag, "draft": False, "html_url": tag},
+                         f"git/ref/tags/{tag}": {"object": {"type": "commit", "sha": commit}}}
+            with patch.dict(os.environ, GITHUB_EVENT_PATH="event.json", GITHUB_OUTPUT=str(output),
+                            GITHUB_REPOSITORY="owner/RustMaid"), patch.object(docker, "api", side_effect=responses.__getitem__):
+                docker.resolve()
+                self.assertEqual(output.read_text().splitlines(), [
+                    "tag=" + tag, "commit=" + commit, "image=ghcr.io/owner/rustmaid",
+                ])
+                responses[f"git/ref/tags/{tag}"]["object"]["sha"] = "f" * 40
+                with self.assertRaisesRegex(SystemExit, "different build"):
+                    docker.resolve()
+
+    def test_image_channels_follow_main_even_when_an_older_build_finishes_late(self):
+        old = self.commit("2.0.0-alpha.2")
+        legacy_tag = "build-" + old[:12]
+        first = self.commit("2.0.0-alpha.3")
+        second = self.commit()
+        self.git("switch", "-q", "-c", "maintenance", old)
+        maintenance = self.commit("1.9.9")
+        self.git("switch", "-q", "main")
+
+        def release(sha, tag, draft=False):
+            return {"target_commitish": sha, "tag_name": tag, "draft": draft}
+
+        rows = [release(old, legacy_tag), release(maintenance, "v1.9.9")]
+        self.assertIsNone(docker.newest_main_tag(rows[1:]))
+        self.assertEqual(docker.newest_main_tag(rows), legacy_tag)
+        rows.insert(0, release(first, "v2.0.0-alpha.3"))
+        rows.append(release(second, "v2.0.0-alpha.4", draft=True))
+        self.assertEqual(docker.newest_main_tag(rows), "v2.0.0-alpha.3")
+        rows[-1]["draft"] = False
+        self.assertEqual(docker.newest_main_tag(reversed(rows)), "v2.0.0-alpha.4")
 
 
 if __name__ == "__main__":

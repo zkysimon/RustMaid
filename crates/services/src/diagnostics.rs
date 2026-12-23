@@ -55,7 +55,7 @@ pub fn shell(input: &str) -> Result<String, Error> {
     let input = line(input, Error::Command)?;
     match input {
         "version" | "rustmaid --version" | "pagermaid --version" => {
-            Ok(format!("RustMaid {}", env!("CARGO_PKG_VERSION")))
+            Ok(format!("RustMaid {}", pagermaid_model::VERSION))
         }
         "echo" => Ok(String::new()),
         _ => {
@@ -327,7 +327,7 @@ mod tests {
     fn version_and_echo_are_literal() {
         assert_eq!(
             shell("pagermaid --version").unwrap(),
-            format!("RustMaid {}", env!("CARGO_PKG_VERSION"))
+            format!("RustMaid {}", pagermaid_model::VERSION)
         );
         assert_eq!(shell("echo hello   world").unwrap(), "hello world");
         assert_eq!(shell("echo '你好  世界'").unwrap(), "你好  世界");

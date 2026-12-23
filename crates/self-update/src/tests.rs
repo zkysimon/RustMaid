@@ -16,7 +16,7 @@ use super::*;
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const OTHER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TAG: &str = "build-0123456789ab";
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = pagermaid_model::VERSION;
 const API: &str = "/repos/zkysimon/RustMaid";
 const DOWNLOAD: &str = "/zkysimon/RustMaid/releases/download";
 type Files = BTreeMap<String, Vec<u8>>;

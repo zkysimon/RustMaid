@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "pagermaid-backup"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "flate2",
@@ -2454,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "pagermaid-catalog"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "cap-fs-ext",
@@ -2476,7 +2476,7 @@ dependencies = [
 
 [[package]]
 name = "pagermaid-compat-audit"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -2495,7 +2495,7 @@ dependencies = [
 
 [[package]]
 name = "pagermaid-legacy-client"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "pagermaid-model",
  "pagermaid-router",
@@ -2508,7 +2508,7 @@ dependencies = [
 
 [[package]]
 name = "pagermaid-legacy-facade"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "pagermaid-legacy-services",
  "pyo3",
@@ -2518,7 +2518,7 @@ dependencies = [
 
 [[package]]
 name = "pagermaid-legacy-host"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2537,7 +2537,7 @@ dependencies = [
 
 [[package]]
 name = "pagermaid-legacy-services"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "cap-fs-ext",
@@ -2566,7 +2566,7 @@ dependencies = [
 
 [[package]]
 name = "pagermaid-model"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "grammers-tl-types",
  "serde",
@@ -2585,7 +2585,7 @@ dependencies = [
 
 [[package]]
 name = "pagermaid-router"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "fancy-regex",
  "pagermaid-model",
@@ -2597,7 +2597,7 @@ dependencies = [
 
 [[package]]
 name = "pagermaid-services"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "fs2",
@@ -2618,7 +2618,7 @@ dependencies = [
 
 [[package]]
 name = "pagermaid-sqlite"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "libsql",
@@ -2629,7 +2629,7 @@ dependencies = [
 
 [[package]]
 name = "pagermaid-telegram"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "base64 0.22.1",
  "grammers-client",
@@ -2648,7 +2648,7 @@ dependencies = [
 
 [[package]]
 name = "pagermaid-user-commands"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2684,7 +2684,7 @@ dependencies = [
 
 [[package]]
 name = "pagermaid-web"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "async-trait",
  "axum",
@@ -3350,7 +3350,7 @@ dependencies = [
 
 [[package]]
 name = "rustmaid"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3387,12 +3387,13 @@ dependencies = [
 
 [[package]]
 name = "rustmaid-self-update"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "flate2",
  "libc",
  "pagermaid-backup",
+ "pagermaid-model",
  "reqwest",
  "rustix 1.1.6",
  "semver",

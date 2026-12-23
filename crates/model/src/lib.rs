@@ -3,6 +3,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Version carried by Linux release artifacts, including numbered main prereleases.
+pub const VERSION: &str = match option_env!("RUSTMAID_RELEASE_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 mod formatted;
 pub use formatted::{FormattedText, TextEntity, TextStyle};
 

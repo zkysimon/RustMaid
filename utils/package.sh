@@ -84,6 +84,7 @@ stage_native() {
             then error("missing locked crate metadata") else
                 $crates[] | "\(.id)\t\(.manifest_path)" end' "$work/metadata.json" >"$work/native-notices"
         version=$(jq -er --arg name "$name" '.packages[] | select(.source == null and .name == $name) | .version' "$work/metadata.json" | tr -d '\r')
+        version=${RUSTMAID_RELEASE_VERSION:-$version}
         [[ $("$prebuilt" --version | tr -d '\r') == "$name $version" ]] || {
             echo "$prebuilt does not report $name $version" >&2; exit 1;
         }

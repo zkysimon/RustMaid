@@ -19,7 +19,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyModule;
 
 #[derive(Parser)]
-#[command(version, about = "CPython bridge for PagerMaid legacy plugins")]
+#[command(version = pagermaid_model::VERSION, about = "CPython bridge for PagerMaid legacy plugins")]
 struct Args {
     /// Directory containing plugins/ and data/.
     #[arg(long)]

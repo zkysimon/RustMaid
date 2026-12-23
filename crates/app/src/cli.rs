@@ -11,7 +11,7 @@ fn instance_root_env() -> &'static str {
 }
 
 #[derive(Debug, Parser)]
-#[command(version, about = "Telegram userbot with installable packages")]
+#[command(version = pagermaid_model::VERSION, about = "Telegram userbot with installable packages")]
 pub struct Cli {
     /// Instance containing data/config.yml and plugins/.
     #[arg(long, env = instance_root_env(), default_value = ".", global = true)]

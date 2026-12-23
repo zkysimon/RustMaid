@@ -18,7 +18,7 @@ fn assert_local_status(action: &Action, language: &Catalog) -> Result<()> {
     let t = |key: &'static str, fallback: &'static str| language.text(key, fallback);
     let mut lines = action.text.lines();
     let heading = lines.next().context("missing status heading")?;
-    let version = env!("CARGO_PKG_VERSION");
+    let version = pagermaid_model::VERSION;
     let mut expected = Vec::new();
     if language.is_configured() {
         assert_eq!(heading, t("status_hint", "RustMaid running status"));

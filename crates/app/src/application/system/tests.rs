@@ -339,7 +339,7 @@ async fn saved_diagnostics_edit_from_the_original_route_once_even_after_a_lost_a
         (
             10,
             ",sh version",
-            format!("RustMaid {}", env!("CARGO_PKG_VERSION")),
+            format!("RustMaid {}", pagermaid_model::VERSION),
         ),
         (11, ",sh echo 'hello  world'", "hello  world".into()),
         (12, ",eval (6 + 2) * 3", "24".into()),

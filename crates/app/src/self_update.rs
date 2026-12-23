@@ -857,7 +857,7 @@ pub(crate) fn entry() -> Result<Cli> {
             "not a managed image release"
         );
         install.release(&install.running)?;
-        println!("rustmaid {}", env!("CARGO_PKG_VERSION"));
+        println!("rustmaid {}", pagermaid_model::VERSION);
         std::process::exit(0);
     }
     if args.get(1).is_some_and(|a| a == CHILD) {
