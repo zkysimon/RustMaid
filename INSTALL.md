@@ -16,7 +16,9 @@ docker compose pull && docker compose up -d --no-build
 
 ## 从二进制包启动
 
-在 GitHub Releases 中选择要部署的版本，按操作系统和处理器架构下载 core 归档。需要 Pyro 或 Modify 插件时，再下载同一版本和平台的 legacy 归档。发布页的 `SHA256SUMS` 列出每份安装包的校验值。Actions 只发布 Linux x64 和 ARM64 的预编译包；`main` 的两个目标都通过验证后才会公开预发行版。[Releases 下载](https://github.com/zkysimon/RustMaid/releases) · [构建记录](https://github.com/zkysimon/RustMaid/actions/workflows/build.yml)
+在 GitHub Releases 中按标题里的软件版本选择，`build-<12sha>` 是固定构建标签，不是软件版本号。指定发布标签 `v<版本>` 时必须与两个归档内的实际版本相同。旧版本的链接、校验和与 Docker 固定标签不变。
+
+按操作系统和处理器架构下载 core 归档。需要 Pyro 或 Modify 插件时，再下载同一版本和平台的 legacy 归档。发布页的 `SHA256SUMS` 列出每份安装包的校验值。Actions 只发布 Linux x64 和 ARM64 的预编译包；`main` 的两个目标都通过验证后才会公开预发行版。[Releases 下载](https://github.com/zkysimon/RustMaid/releases) · [构建记录](https://github.com/zkysimon/RustMaid/actions/workflows/build.yml)
 
 | 操作系统 | x64 归档标识 | ARM64 归档标识 | 兼容宿主所需 CPython |
 | --- | --- | --- | --- |
@@ -91,6 +93,8 @@ RUSTUP_TOOLCHAIN=1.100.1 bash utils/package.sh core ./rustmaid-core.tar.gz
 
 为相同版本、平台和架构的主程序安装兼容包。`BUILD-INFO.txt` 和 `legacy/BUILD-INFO.txt` 可用于核对两个二进制的版本与构建目标。工作进程 `bin/pagermaid-legacy-host`（Windows 为 `.exe`）使用 PyO3 0.24 嵌入 **启用 GIL 的 CPython 3.10 至 3.13**。构建时需要对应解释器及开发库，运行时需要相同主次版本、字长的解释器、标准库和动态库。Linux 的动态链接器要能找到 `libpython3.X.so`，Windows 的 DLL 搜索路径要包含对应的 `python3XY.dll`。例如 Debian 12 可用 `python3.11-dev` 和 `python3.11-venv` 构建，在目标机保留 `libpython3.11` 和 `python3.11-venv`。Windows 使用包含 `Include/`、`libs/` 和 `venv` 的标准 CPython 安装。在 Linux 源码编译 CPython 时启用 `--enable-shared`。插件自带的二进制扩展也必须匹配这一 ABI。
 
+新构建的 Legacy 归档会附带一个独立的 SDK 字节码 wheel，用于加速安装后每次完整重载。它不替换 Pyrogram 或 Telethon 的源码；CPython 会核对缓存标签、字节码版本和源内容，不适用时仍从源码加载。已部署的旧版本不会被原地改写；需要安装含缓存的兼容包后才会生效。Core 版不受影响，也不需要常驻第二个 Python 进程。
+
 在源码目录单独构建兼容包。构建机还需 Git、pip、venv，以及获取固定 SDK 提交和依赖所需的网络连接。可用 `PYO3_PYTHON` 指向本机解释器的绝对路径。
 
 ```sh
@@ -102,7 +106,7 @@ RUSTUP_TOOLCHAIN=1.100.1 PYO3_PYTHON=/usr/bin/python3.11 bash utils/package.sh l
 ```sh
 python3.11 -m venv "$instance/legacy-venv"
 export VIRTUAL_ENV="$instance/legacy-venv"
-"$VIRTUAL_ENV/bin/python" -m pip install --no-index --only-binary=:all: --require-hashes \
+"$VIRTUAL_ENV/bin/python" -m pip install --no-index --no-compile --only-binary=:all: --require-hashes \
     --find-links ./legacy/wheels -r ./legacy/requirements.txt
 export PYTHONHOME="$(python3.11 -I -c 'import sys; print(sys.base_prefix)')"
 ./bin/rustmaid --root "$instance" apt status
@@ -113,7 +117,7 @@ py -3.11 -m venv "$instance\legacy-venv"
 $env:VIRTUAL_ENV = "$instance\legacy-venv"
 $pythonHome = py -3.11 -c "import sys; print(sys.base_prefix)"
 $env:PATH = "$pythonHome;$env:PATH"
-& "$env:VIRTUAL_ENV\Scripts\python.exe" -m pip install --no-index --only-binary=:all: --require-hashes --find-links .\legacy\wheels -r .\legacy\requirements.txt
+& "$env:VIRTUAL_ENV\Scripts\python.exe" -m pip install --no-index --no-compile --only-binary=:all: --require-hashes --find-links .\legacy\wheels -r .\legacy\requirements.txt
 $env:PYTHONHOME = $pythonHome
 .\bin\rustmaid.exe --root $instance apt status
 ```

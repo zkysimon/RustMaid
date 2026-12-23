@@ -117,8 +117,10 @@ async fn cycle(
             .await
             .context("load plugin registrations")?;
         let pending = runtime.pending_restarts(owner).await?;
+        let updates = runtime.pending_updates(owner).await?;
         runtime.record("Account authorized; plugin dispatcher ready");
         runtime.confirm_release_ready().await?;
+        let updates = runtime.decide_updates(owner, &updates).await?;
         if let Some((owner, response)) = notice {
             if let Err(error) = account.invoke_as_owner(owner, response).await {
                 runtime.record(format!("Delivering recovery result: {error:#}"));
@@ -130,7 +132,8 @@ async fn cycle(
                 () = runtime.timers() => anyhow::bail!("native plugin timer runner exited"),
             }
         };
-        tokio::try_join!(dispatch, runtime.complete_restarts(owner, pending))?;
+        tokio::try_join!(dispatch, runtime.complete_restarts(owner, pending),
+            runtime.complete_updates(owner, updates))?;
         Ok(())
     };
     enum End {

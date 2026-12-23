@@ -177,6 +177,80 @@ fn single_arg<'py>(node: &Node<'py>) -> Option<Node<'py>> {
     one(&args, "args")
 }
 
+/// A bounded synchronous lexical file resource cannot outlive the handler:
+/// literal path/mode, builtin open/print, no escaping reference, no await
+/// inside the context. Clock values are inert primitive results.
+fn closed_write(stmt: &Node<'_>, clock: bool, event: &str) -> Option<()> {
+    if !kind(stmt, "With") {
+        return None;
+    }
+    let item = one(stmt, "items")?;
+    let call = item.getattr("context_expr").ok()?;
+    let func = call.getattr("func").ok()?;
+    let args = kids(&call, "args")?;
+    if !kind(&call, "Call")
+        || !kind(&func, "Name")
+        || attr(&func, "id").as_deref() != Some("open")
+        || args.len() != 2
+        || string(&args[0]).is_none()
+        || !matches!(string(&args[1]).as_deref(), Some("a" | "w" | "x"))
+        || !empty(&call, "keywords")
+    {
+        return None;
+    }
+    let target = item.getattr("optional_vars").ok()?;
+    let own = attr(&target, "id")?;
+    if !kind(&target, "Name")
+        || own == event
+        || matches!(own.as_str(), "open" | "print" | "monotonic_ns" | "listener")
+    {
+        return None;
+    }
+    let body = kids(stmt, "body")?;
+    if body.is_empty() || body.len() > 16 {
+        return None;
+    }
+    for row in body {
+        if !kind(&row, "Expr") {
+            return None;
+        }
+        let call = row.getattr("value").ok()?;
+        let func = call.getattr("func").ok()?;
+        if !kind(&call, "Call")
+            || !kind(&func, "Name")
+            || attr(&func, "id").as_deref() != Some("print")
+        {
+            return None;
+        }
+        let kw = one(&call, "keywords")?;
+        let value = kw.getattr("value").ok()?;
+        if attr(&kw, "arg").as_deref() != Some("file")
+            || !kind(&value, "Name")
+            || attr(&value, "id")? != own
+        {
+            return None;
+        }
+        let args = kids(&call, "args")?;
+        for value in args {
+            if literal(&value) {
+                continue;
+            }
+            if !clock
+                || !kind(&value, "Call")
+                || !empty(&value, "args")
+                || !empty(&value, "keywords")
+            {
+                return None;
+            }
+            let func = value.getattr("func").ok()?;
+            if !kind(&func, "Name") || attr(&func, "id").as_deref() != Some("monotonic_ns") {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
 fn passive(body: &[Node<'_>]) -> Option<Rows> {
     let body = if body.first().is_some_and(docstring) {
         &body[1..]
@@ -194,11 +268,32 @@ fn passive(body: &[Node<'_>]) -> Option<Rows> {
     if attr(&alias, "name").as_deref() != Some("listener") || !none(&alias, "asname") {
         return None;
     }
-    let mut names = HashSet::from(["listener".to_owned()]);
+    let mut names = HashSet::from([
+        "listener".to_owned(),
+        "open".to_owned(),
+        "print".to_owned(),
+        "monotonic_ns".to_owned(),
+    ]);
+    let mut start = 1;
+    let mut clock = false;
+    if let Some(import) = body.get(1) {
+        if kind(import, "ImportFrom")
+            && attr(import, "module").as_deref() == Some("time")
+            && import.getattr("level").ok()?.extract::<u32>().ok()? == 0
+        {
+            let alias = one(import, "names")?;
+            if attr(&alias, "name").as_deref() != Some("monotonic_ns") || !none(&alias, "asname") {
+                return None;
+            }
+            start = 2;
+            clock = true;
+        }
+    }
     let mut rows = Vec::new();
     let mut commands = HashSet::new();
-    for node in &body[1..] {
+    for node in &body[start..] {
         if !kind(node, "AsyncFunctionDef")
+            || attr(node, "name")?.starts_with("__")
             || !names.insert(attr(node, "name")?)
             || !none(node, "returns")
             || !none(node, "type_comment")
@@ -211,6 +306,12 @@ fn passive(body: &[Node<'_>]) -> Option<Rows> {
             return None;
         }
         let event = attr(&arg, "arg")?;
+        if matches!(
+            event.as_str(),
+            "open" | "print" | "monotonic_ns" | "listener"
+        ) {
+            return None;
+        }
         let (command, edited) = decorator(node, false)?;
         append(&mut rows, &mut commands, command, edited)?;
         let statements = kids(node, "body")?;
@@ -222,7 +323,7 @@ fn passive(body: &[Node<'_>]) -> Option<Rows> {
         let [stmt] = statements else {
             return None;
         };
-        if kind(stmt, "Pass") {
+        if kind(stmt, "Pass") || closed_write(stmt, clock, &event).is_some() {
             continue;
         }
         if !kind(stmt, "Expr") {
@@ -424,6 +525,30 @@ pub(crate) fn classify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifetime_passive_bounded_resource_grammar() {
+        Python::with_gil(|py| {
+            let header="from pagermaid.listener import listener\nfrom time import monotonic_ns\n@listener(command='probe')\nasync def probe(message):\n";
+            let good=format!("{header} with open('calls','a') as file: print('probe',monotonic_ns(),file=file)\n");
+            assert!(classify(py, good.as_bytes(), false).unwrap().is_some());
+            for body in [
+                " with open(message.text,'a') as file: print('probe',file=file)\n",
+                " with open('calls','a') as file: return file\n",
+                " with open('calls','a') as file: await message.edit('result')\n",
+                " with open('calls','a') as file: print(lambda: file,file=file)\n",
+                " with open('calls','a') as file: print(file,file=file)\n",
+                " with open('calls','a') as print: print('probe',file=print)\n",
+                " with open('calls','a') as file: print('probe',file=message)\n",
+            ] {
+                let source = format!("{header}{body}");
+                assert!(
+                    classify(py, source.as_bytes(), false).unwrap().is_none(),
+                    "{body}"
+                );
+            }
+        });
+    }
 
     #[test]
     fn classify_both_tiers_without_executing_source() {

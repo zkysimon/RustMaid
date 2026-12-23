@@ -42,6 +42,8 @@ pub(crate) struct Startup {
     pub plugin_unload_v1: bool,
     #[serde(default)]
     pub plugin_reconcile_v1: bool,
+    #[serde(default)]
+    pub plugin_reconcile_all_v1: bool,
     #[serde(default, deserialize_with = "issues")]
     pub issues: Vec<StartupIssue>,
 }

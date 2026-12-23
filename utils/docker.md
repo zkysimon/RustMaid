@@ -111,6 +111,8 @@ docker compose -f docker-compose.gen.yml -f docker-compose.update.yml build rust
 
 ## 兼容插件的额外依赖
 
+镜像内置 venv 原本就由 pip 提前编译，无需再安装 SDK 缓存 wheel。使用 `-update` 换到带该 wheel 的新发布版后，由更新器统一校验并安装只读缓存。已有版本、会话和插件不会被重新编译。
+
 官方 legacy 镜像及 Debian、Alpine 源码兼容镜像的 SDK 位于只读的 `/opt/rustmaid/venv`。插件调用 `pip_install`、`pip install` 或 `python -m pip install` 时，worker 默认将额外的 Python 包安装在当前实例的 `.rustmaid-python/<gnu 或 musl>/<CPython 缓存标签>-<平台>/`。同一实例重建容器后可以继续导入这些包。嵌入解释器和使用同一 Python 的子进程优先导入发行层、部署 SDK 和标准库。
 
 worker 启动期限为 30 秒。缺包需要联网下载或编译时，可在停机期间沿用原服务的普通 UID 和实例挂载预装。以下示例使用默认实例根目录，将最后的包名替换为插件要求的包或 `-r 实例内的依赖文件`。服务使用自定义 `--root` 时，在 `compose run` 的选项中加上 `-w 容器内的实例根目录`。

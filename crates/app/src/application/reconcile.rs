@@ -224,6 +224,7 @@ impl Runtime {
         match receipt {
             Ok(true) => {
                 gate.extend(old_target);
+                previous.extensions.invalidate_global_proof();
                 *self.current.write().await = Some(replacement);
                 self.health.reloaded();
                 self.timer_changed.notify_one();

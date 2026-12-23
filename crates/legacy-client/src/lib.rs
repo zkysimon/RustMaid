@@ -164,7 +164,7 @@ struct Client {
     callbacks: Capacity,
     heartbeats: Capacity,
     lifecycle: Capacity,
-    reconcile_plan: tokio::sync::Mutex<Option<(String, u64)>>,
+    reconcile_plan: tokio::sync::Mutex<Option<(Option<String>, u64)>>,
     next_id: Mutex<u64>,
     timeouts: Timeouts,
 }
@@ -533,7 +533,7 @@ impl LegacyClient {
         match receipt {
             ReconcileReceipt::Unsupported => Ok(None),
             ReconcileReceipt::Planned { token, snapshot } => {
-                *pending = Some((owner.to_owned(), token));
+                *pending = Some((Some(owner.to_owned()), token));
                 Ok(Some(snapshot))
             }
             _ => Err(ClientError::Protocol(
@@ -553,7 +553,7 @@ impl LegacyClient {
         let Some((planned_owner, token)) = pending.take() else {
             return Ok(false);
         };
-        if planned_owner != owner {
+        if planned_owner.as_deref() != Some(owner) {
             return Ok(false);
         }
         let mut uncertain = UncertainUnload {
@@ -578,6 +578,75 @@ impl LegacyClient {
                 ReconcileReceipt::Committed { applied } => Ok(applied),
                 _ => Err(ClientError::Protocol(
                     "invalid plugin reconcile commit receipt".into(),
+                )),
+            });
+        if response.is_ok() {
+            uncertain.armed = false;
+        }
+        response
+    }
+
+    /// Prepare a pure, whole-table same-worker reconciliation. The caller
+    /// must hold the app mutation lock until its matching commit completes.
+    pub async fn plan_reconcile_all(&self) -> Result<Option<RegistrationSnapshot>, ClientError> {
+        if !self.0.startup.plugin_reconcile_all_v1 {
+            return Ok(None);
+        }
+        let mut pending = self.0.reconcile_plan.lock().await;
+        *pending = None;
+        let response = self
+            .request(
+                RequestTiming::PluginReconcile(
+                    Instant::now().checked_add(self.0.timeouts.startup),
+                    false,
+                ),
+                |id| wire::Outgoing::PluginReconcileAll { id, token: None },
+            )
+            .await?;
+        match reconcile_receipt(response)? {
+            ReconcileReceipt::Unsupported => Ok(None),
+            ReconcileReceipt::Planned { token, snapshot } => {
+                *pending = Some((None, token));
+                Ok(Some(snapshot))
+            }
+            _ => Err(ClientError::Protocol(
+                "invalid global reconcile plan receipt".into(),
+            )),
+        }
+    }
+
+    /// A global token cannot be used for an owner-specific commit (or vice
+    /// versa). False guarantees no mutation; an uncertain commit closes the
+    /// worker and is never retried against that process.
+    pub async fn commit_reconcile_all(&self) -> Result<bool, ClientError> {
+        if !self.0.startup.plugin_reconcile_all_v1 {
+            return Ok(false);
+        }
+        let mut pending = self.0.reconcile_plan.lock().await;
+        let Some((None, token)) = pending.take() else {
+            return Ok(false);
+        };
+        let mut uncertain = UncertainUnload {
+            stop: &self.0.stop,
+            armed: true,
+        };
+        let response = self
+            .request(
+                RequestTiming::PluginReconcile(
+                    Instant::now().checked_add(self.0.timeouts.startup),
+                    true,
+                ),
+                |id| wire::Outgoing::PluginReconcileAll {
+                    id,
+                    token: Some(token),
+                },
+            )
+            .await
+            .and_then(reconcile_receipt)
+            .and_then(|receipt| match receipt {
+                ReconcileReceipt::Committed { applied } => Ok(applied),
+                _ => Err(ClientError::Protocol(
+                    "invalid global reconcile commit receipt".into(),
                 )),
             });
         if response.is_ok() {

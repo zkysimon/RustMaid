@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 120
     outputs:
       commit: ${{ steps.checkout.outputs.commit }}
+      release_title: ${{ steps.package.outputs.release_title }}
     strategy:
       fail-fast: false
       matrix:
@@ -126,6 +127,7 @@ jobs:
         run: cargo test --locked --release -p rustmaid-self-update -p pagermaid-catalog
 
       - name: Package and check Wasm ping and both legacy registrations
+        id: package
         shell: bash
         env:
           PYO3_PYTHON: ${{ steps.python.outputs.python-path }}
@@ -138,18 +140,13 @@ jobs:
           mkdir -p dist
           bash utils/package.sh core "dist/$CORE_ARCHIVE" "$core_binary"
           bash utils/package.sh legacy "dist/$LEGACY_ARCHIVE"
+          version=$(cargo metadata --locked --no-deps --format-version=1 | jq -er '.packages[] | select(.name == "rustmaid") | .version')
+          python3 -B rust-tests/test-release-version.py
           cd dist
           commit=$(git rev-parse --verify HEAD)
           target=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
-          verify_release_info() {
-            tar -xOzf "$1" "$2" |
-              jq -e --arg commit "$commit" --arg target "$target" --arg flavor "$3" '
-                .schema == 1 and .repository == "zkysimon/RustMaid"
-                and .commit == $commit and .target == $target and .flavor == $flavor
-                and (.version | type == "string" and length > 0)' >/dev/null
-          }
-          verify_release_info "$CORE_ARCHIVE" ./RELEASE-INFO.json core
-          verify_release_info "$LEGACY_ARCHIVE" ./legacy/RELEASE-INFO.json legacy
+          title=$(python3 -B ../.github/scripts/release_version.py "$version" "$commit" "$target" "$GITHUB_REF_TYPE" "$GITHUB_REF_NAME" "$CORE_ARCHIVE" "$LEGACY_ARCHIVE")
+          echo "release_title=$title" >> "$GITHUB_OUTPUT"
           sha256sum -- "$CORE_ARCHIVE" "$LEGACY_ARCHIVE" > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
 
@@ -317,6 +314,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           BUILD_COMMIT: ${{ needs.build.outputs.commit }}
+          RELEASE_TITLE: ${{ needs.build.outputs.release_title }}
         run: |
           import hashlib
           import json
@@ -334,6 +332,9 @@ jobs:
           version_tag = os.environ["GITHUB_REF_TYPE"] == "tag"
           tag = os.environ["GITHUB_REF_NAME"] if version_tag else f"build-{commit[:12]}"
           prerelease = not version_tag or "-" in tag
+          title = os.environ["RELEASE_TITLE"]
+          if not title.startswith("RustMaid v") or not title.isprintable() or len(title) > 160:
+              raise SystemExit("Missing verified package version in release title")
           notes = f"Built from commit `{commit}`."
           archives = Path("archives")
           manifest = (archives / "SHA256SUMS").read_bytes()
@@ -385,7 +386,7 @@ jobs:
 
           release_id, tag_exists = lookup()
           if release_id is None:
-              release = api(f"{base}/releases", "-X", "POST", "-f", f"tag_name={tag}", "-f", f"name={tag}",
+              release = api(f"{base}/releases", "-X", "POST", "-f", f"tag_name={tag}", "-f", f"name={title}",
                             "-f", f"target_commitish={commit}", "-f", f"body={notes}", "-F", "draft=true",
                             "-F", f"prerelease={str(prerelease).lower()}")
               release_id = release["id"]

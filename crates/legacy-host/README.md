@@ -85,6 +85,25 @@ must serialize plans and commits behind its normal mutation lock; a lost
 commit receipt closes the uncertain worker. Older workers or unsupported
 plugin shapes still use the ordinary generation replacement path.
 
+### Optional whole-table reconciliation
+
+A worker advertising `"plugin_reconcile_all_v1":true` supports the parent-only
+`{"type":"plugin_reconcile_all","id":40}` plan request with the same
+`unsupported` or `planned` receipt shape as owner-specific reconciliation.
+A plan's complete table must contain new callback IDs for every active plugin.
+The parent validates it and commits only using
+`{"type":"plugin_reconcile_all","id":41,"token":40}`. The one-shot token is
+bound to this worker and this full-table scope; a single-owner token cannot
+commit a global plan or vice versa. An admitted old callback, lifecycle
+transition, additive publication, or another mutation invalidates the plan.
+
+The worker accepts only idle callback/lifecycle state and the facade's
+conservative lifetime-passive set; unsupported global replacements use the
+existing generation-replacement path. All old route IDs become inert on
+success. A declined commit makes no live change; a lost/malformed commit
+receipt retires the worker. No global reload capability is exposed to
+Python plugins or worker-to-parent RPCs.
+
 ## Plugin loading
 
 A Pyro or Modify plugin can import `load_all` and `reload_all` from `pagermaid.common.reload`. Both are zero-argument coroutines returning `None`.

@@ -96,6 +96,10 @@ enum Request {
         owner: String,
         token: Option<u64>,
     },
+    PluginReconcileAll {
+        id: u64,
+        token: Option<u64>,
+    },
     Dispatch {
         id: u64,
         plugin: String,
@@ -186,6 +190,13 @@ struct ReconcilePlan {
     staged: Py<PyAny>,
 }
 
+struct GlobalReconcilePlan {
+    token: u64,
+    baseline: Value,
+    candidate: Value,
+    staged: Py<PyAny>,
+}
+
 fn unaffected(snapshot: &Value, owner: &str) -> PyResult<Value> {
     let mut filtered = snapshot.clone();
     for key in ["registrations", "issues"] {
@@ -228,6 +239,7 @@ struct Running {
     retired_routes: HashSet<(String, String)>,
     unload_plan: Option<(String, Value)>,
     reconcile_plan: Option<ReconcilePlan>,
+    global_plan: Option<GlobalReconcilePlan>,
     registration_failed: bool,
     // None denotes a global lifecycle operation. Ordinary observations
     // only wake conversations, and a passive target has no conversation
@@ -553,6 +565,8 @@ impl Wire {
         }
         running.track(slf, id, task)?;
         if owner.is_some() {
+            // A global candidate cannot survive admission to any old callback.
+            running.global_plan = None;
             running.task_owners.insert(id, owner);
         }
         Ok(())
@@ -565,6 +579,7 @@ impl Wire {
         running.check_id(id)?;
         running.unload_plan = None;
         running.reconcile_plan = None;
+        running.global_plan = None;
         let method = match (phase, running.startup.is_some()) {
             (ReloadPhase::ReloadPre, true) => "reload_pre",
             (ReloadPhase::Reloaded, false) => "reloaded",
@@ -590,6 +605,7 @@ impl Wire {
             let running = wire.running()?;
             running.check_id(id)?;
             running.reconcile_plan = None;
+            running.global_plan = None;
             let previous_plan = running.unload_plan.take();
             // No Python code execution interleaves these checks and commit:
             // the control frame is processed synchronously on the worker loop.
@@ -662,6 +678,7 @@ impl Wire {
             let running = wire.running()?;
             running.check_id(id)?;
             running.unload_plan = None;
+            running.global_plan = None;
             let prior = running.reconcile_plan.take();
             let rejected = if token.is_none() {
                 json!({"phase":"unsupported"})
@@ -765,6 +782,110 @@ impl Wire {
         wire.output
             .emit(json!({"type":"result","id":id,"actions":[],"stop":false,"reconcile":receipt}))
     }
+    fn plugin_reconcile_all(slf: &Bound<'_, Self>, id: u64, token: Option<u64>) -> PyResult<()> {
+        let py = slf.py();
+        let mut wire = slf.borrow_mut();
+        let mut corrupt = false;
+        let outcome = {
+            let running = wire.running()?;
+            running.check_id(id)?;
+            running.unload_plan = None;
+            running.reconcile_plan = None;
+            let prior = running.global_plan.take();
+            let rejected = if token.is_none() {
+                json!({"phase":"unsupported"})
+            } else {
+                json!({"phase":"committed","applied":false})
+            };
+            (|| -> PyResult<Value> {
+                const MAX_RETIRED: usize = 65_536;
+                // All callbacks and lifecycle tasks must be idle. Ordinary
+                // conversation observations do not create callbacks for
+                // lifetime-passive eligible plugins.
+                if !running.task_owners.is_empty()
+                    || !running.pending.is_empty()
+                    || !running.can_mutate_owner(py, "__all__")?
+                {
+                    return Ok(rejected);
+                }
+                let runtime = running.runtime.bind(py);
+                let (baseline, old_routes) = registry(runtime)?;
+                if old_routes != running.routes
+                    || running.retired_routes.len() + old_routes.len() > MAX_RETIRED
+                {
+                    return Ok(rejected);
+                }
+                if let Some(token) = token {
+                    let Some(plan) = prior.filter(|p| p.token == token && p.baseline == baseline)
+                    else {
+                        return Ok(rejected);
+                    };
+                    let applied = pagermaid_legacy_facade::commit_reconcile_all(
+                        runtime,
+                        plan.staged.bind(py),
+                    )?;
+                    let (after, routes) = registry(runtime)?;
+                    if !applied {
+                        if after != baseline {
+                            return Err(PyRuntimeError::new_err(
+                                "declined global reconcile changed the worker",
+                            ));
+                        }
+                        return Ok(rejected);
+                    }
+                    if after != plan.candidate {
+                        return Err(PyRuntimeError::new_err(
+                            "global reconcile differs from prepared table",
+                        ));
+                    }
+                    running.retired_routes.extend(old_routes.into_keys());
+                    running.routes = routes;
+                    return Ok(json!({"phase":"committed","applied":true}));
+                }
+
+                let prepared = pagermaid_legacy_facade::prepare_reconcile_all(runtime);
+                if !registry(runtime).is_ok_and(|(snapshot, _)| snapshot == baseline) {
+                    corrupt = true;
+                    return Err(PyRuntimeError::new_err(
+                        "global reconcile preparation changed the worker",
+                    ));
+                }
+                let Some(staged) = prepared? else {
+                    return Ok(rejected);
+                };
+                let candidate =
+                    pagermaid_legacy_facade::reconcile_all_snapshot(runtime, staged.bind(py));
+                if !registry(runtime).is_ok_and(|(snapshot, _)| snapshot == baseline) {
+                    corrupt = true;
+                    return Err(PyRuntimeError::new_err(
+                        "global reconcile inspection changed the worker",
+                    ));
+                }
+                let candidate = candidate?;
+                let candidate_routes = snapshot_routes(&candidate)?;
+                if candidate_routes
+                    .keys()
+                    .any(|key| old_routes.contains_key(key) || running.retired_routes.contains(key))
+                {
+                    return Err(PyRuntimeError::new_err("global reconcile reused a handler"));
+                }
+                let result = json!({"phase":"planned","token":id,"snapshot":candidate});
+                running.global_plan = Some(GlobalReconcilePlan {
+                    token: id,
+                    baseline,
+                    candidate,
+                    staged,
+                });
+                Ok(result)
+            })()
+        };
+        if corrupt {
+            wire.eof(py)?;
+        }
+        let receipt = outcome?;
+        wire.output
+            .emit(json!({"type":"result","id":id,"actions":[],"stop":false,"reconcile":receipt}))
+    }
 }
 
 #[pymethods]
@@ -810,6 +931,7 @@ impl Wire {
             retired_routes: HashSet::new(),
             unload_plan: None,
             reconcile_plan: None,
+            global_plan: None,
             registration_failed: false,
             task_owners: HashMap::new(),
             tasks: HashMap::new(),
@@ -830,6 +952,7 @@ impl Wire {
         ready["reload_hooks"] = true.into();
         ready["plugin_unload_v1"] = true.into();
         ready["plugin_reconcile_v1"] = true.into();
+        ready["plugin_reconcile_all_v1"] = true.into();
         if ready["issues"].as_array().is_some_and(Vec::is_empty) {
             ready.as_object_mut().unwrap().remove("issues");
         }
@@ -865,6 +988,9 @@ impl Wire {
             }
             Request::PluginReconcile { id, owner, token } => {
                 (id, Self::plugin_reconcile(slf, id, owner, token))
+            }
+            Request::PluginReconcileAll { id, token } => {
+                (id, Self::plugin_reconcile_all(slf, id, token))
             }
             Request::Ping { id } => {
                 return slf
@@ -1066,6 +1192,7 @@ impl Wire {
         // identical rows. A receipt must arrive before another plan.
         running.unload_plan = None;
         running.reconcile_plan = None;
+        running.global_plan = None;
         if routes
             .keys()
             .any(|key| running.retired_routes.contains(key))

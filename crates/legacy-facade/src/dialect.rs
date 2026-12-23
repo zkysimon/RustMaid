@@ -103,10 +103,21 @@ impl Evidence {
     }
 }
 
+/// Keep identical CPython syntax/encoding preflight for explicitly selected
+/// entrypoints and those that still need dialect and helper classification.
+pub(crate) fn parse<'py>(
+    py: Python<'py>,
+    source: &[u8],
+    path: &Path,
+) -> PyResult<Bound<'py, PyAny>> {
+    py.import("ast")?
+        .call_method1("parse", (PyBytes::new(py, source), path))
+}
+
 /// Classify actual imports and declarations, including those made through aliases.
 pub(crate) fn inspect(py: Python<'_>, source: &[u8], path: &Path) -> PyResult<Evidence> {
     let ast = py.import("ast")?;
-    let tree = ast.call_method1("parse", (PyBytes::new(py, source), path))?;
+    let tree = parse(py, source, path)?;
     let mut evidence = Evidence::default();
     let mut decorators = BTreeSet::from(["listener".to_owned(), "raw_listener".to_owned()]);
     let mut calls = BTreeSet::new();

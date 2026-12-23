@@ -487,6 +487,8 @@ pub(crate) struct Plan {
     _lock: File,
     next: Selection,
     pub(crate) tag: String,
+    /// Manifest of the verified candidate; never infer this from a human-readable tag.
+    pub(crate) target_commit: String,
 }
 
 impl Plan {
@@ -733,6 +735,7 @@ where
         _lock: lock,
         next,
         tag,
+        target_commit: release.commit,
     }))
 }
 
@@ -804,6 +807,19 @@ pub(crate) async fn changed() -> Result<Switch> {
 pub(crate) async fn needs_legacy_worker() -> Result<bool> {
     let install = LIVE.get().context("missing running release")?;
     tokio::task::spawn_blocking(move || install.has_legacy(&install.running)).await?
+}
+
+/// A chat success is valid only for the release the live child is actually
+/// running after its trial was confirmed. Disabled/unmanaged runs cannot attest.
+pub(crate) async fn confirmed_running_commit() -> Result<Option<String>> {
+    let Some(install) = LIVE.get() else { return Ok(None) };
+    if awaiting_confirmation() { return Ok(None); }
+    tokio::task::spawn_blocking(move || {
+        let selection = install.selection()?;
+        if selection.pending.is_some() || selection.stable != install.running { return Ok(None); }
+        let commit = install.release(&install.running)?.1.commit;
+        Ok(valid_commit(&commit).then_some(commit))
+    }).await?
 }
 
 pub(crate) async fn ready() -> Result<()> {

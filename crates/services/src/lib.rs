@@ -17,6 +17,7 @@ mod mirrors;
 mod permissions;
 mod plugin;
 pub mod restart;
+pub mod update_receipt;
 mod storage;
 mod sysinfo;
 

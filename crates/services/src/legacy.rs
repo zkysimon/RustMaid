@@ -53,6 +53,7 @@ pub(crate) fn migrate(db: &mut Connection, dir: &Path) -> Result<()> {
         tx.execute("INSERT INTO pm_services_schema VALUES (1)", [])?;
     }
     tx.execute_batch(crate::restart::SCHEMA)?;
+    tx.execute_batch(crate::update_receipt::SCHEMA)?;
     tx.commit()?;
     Ok(())
 }

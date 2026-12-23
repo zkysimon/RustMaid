@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet}, path::Path, time::Duration};
 
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::{header, redirect, Client, Response, Url};
@@ -139,6 +139,7 @@ pub(crate) struct Release {
     pub(crate) tag: String,
     draft: bool,
     target_commitish: String,
+    published_at: Option<String>,
     assets: Vec<Asset>,
 }
 
@@ -182,6 +183,30 @@ impl Asset {
         }
         Ok(())
     }
+}
+
+// GitHub's release API reports UTC timestamps in YYYY-MM-DDTHH:MM:SSZ.
+// Validate calendar values before using their canonical lexical order. Missing
+// or malformed timestamps on eligible entries make the feed unorderable.
+fn valid_publication(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T'
+        || b[13] != b':' || b[16] != b':' || b[19] != b'Z'
+        || !b.iter().enumerate().all(|(i,c)| matches!(i,4|7|10|13|16|19) || c.is_ascii_digit())
+    {
+        return false;
+    }
+    let n = |a,b| s[a..b].parse::<u32>().unwrap();
+    let (year,month,day) = (n(0,4),n(5,7),n(8,10));
+    let days = match month {
+        1|3|5|7|8|10|12 => 31,
+        4|6|9|11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => 0,
+    };
+    year != 0 && (1..=days).contains(&day) && n(11,13) < 24
+        && n(14,16) < 60 && n(17,19) < 60
 }
 
 pub(crate) struct Github {
@@ -290,23 +315,61 @@ impl Github {
     }
 
     pub(crate) async fn latest(&self) -> Result<Release> {
-        // /latest omits the successful main builds, which the publisher marks as prereleases.
+        // /latest omits main prereleases. Preserve eligibility for historical
+        // build tags and explicit version releases, but GitHub list order does
+        // not guarantee publication order. Inspect the bounded complete feed.
+        let mut best: Option<Release> = None;
+        let mut seen = BTreeSet::new();
         for page in 1..=20 {
             let releases: Vec<Release> = self
                 .json(&format!("releases?per_page=30&page={page}"))
                 .await?;
+            ensure!(releases.len() <= 30, "invalid GitHub release page");
             let last = releases.len() < 30;
-            if let Some(release) = releases
-                .into_iter()
-                .find(|r| !r.draft && supported_tag(&r.tag))
-            {
-                return Ok(release);
+            for release in releases.into_iter().filter(|r| !r.draft && supported_tag(&r.tag)) {
+                ensure!(seen.insert(release.tag.clone()), "duplicate tag in GitHub release listing");
+                ensure!(release.published_at.as_deref().is_some_and(valid_publication),
+                    "eligible GitHub release lacks a valid publication timestamp");
+                // A tag breaks equal-time ties deterministically, independently
+                // of server order. Content/commit/asset validation remains later.
+                if best.as_ref().is_none_or(|old| {
+                    (&release.published_at,&release.tag) > (&old.published_at,&old.tag)
+                }) {
+                    best = Some(release);
+                }
             }
             if last {
-                break;
+                return best.context("no published build or version release from RustMaid");
             }
         }
-        bail!("no published build or version release from {REPOSITORY}")
+        bail!("GitHub release listing exceeded the bounded scan; refusing to guess")
+    }
+
+    /// Refuse automatic downgrade or branch switches. The compare route uses
+    /// verified exact commit IDs and a single page because only ancestry is
+    /// needed; it is never a source of downloadable URLs.
+    pub(crate) async fn ensure_forward(&self, running: &str, candidate: &str) -> Result<()> {
+        ensure!(hex(running,40) && hex(candidate,40), "invalid release comparison commits");
+        if running == candidate { return Ok(()); }
+        #[derive(Deserialize)]
+        struct Commit { sha: String }
+        #[derive(Deserialize)]
+        struct Comparison {
+            status: String,
+            ahead_by: u64,
+            behind_by: u64,
+            base_commit: Commit,
+            merge_base_commit: Commit,
+        }
+        let comparison: Comparison = self.json(
+            &format!("compare/{running}...{candidate}?per_page=1&page=1")
+        ).await?;
+        ensure!(
+            comparison.status == "ahead" && comparison.ahead_by > 0 && comparison.behind_by == 0
+                && comparison.base_commit.sha == running && comparison.merge_base_commit.sha == running,
+            "published release does not descend from the running commit; refusing automatic downgrade or branch switch"
+        );
+        Ok(())
     }
 
     pub(crate) async fn commit(&self, release: &Release) -> Result<String> {

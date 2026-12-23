@@ -441,3 +441,35 @@ catalog, synthetic plugins and fake Telegram events. `plugin-unload.py`
 exercises a pending unrelated publish during removal and
 `plugin-unload-fallback.py` checks a late Telethon listener and timer.
 The benchmarks measure commands after initial startup, not Internet latency.
+
+### Full reload without replacing the interpreter
+
+The standalone `-reload` still means **reload all installed plugins**, not update
+the application or just refresh its visible list of commands. If the complete
+healthy Python inventory contains only supported flat, bounded modules and the
+worker supports the transaction, RustMaid stages *every* candidate in new module
+scopes, validates the whole routing table, and swaps it together. Even unchanged
+handlers get fresh identities. A stale callback never starts running the new
+plugin by mistake.
+
+The optimization is not a sandbox and not a generic Python hot-reload promise.
+User startup/shutdown hooks, schedulers or raw callbacks, in-flight operations,
+opaque ownership, changed configuration/provenance, mixed native packages or
+an older worker can require the existing complete generation replacement. In
+that case RustMaid keeps the ordinary pre/activation/post lifecycle; it does
+not skip hooks to make a benchmark look faster. Faulty candidates are not
+reported as successful reloads. Neither path restarts the Telegram application.
+
+To measure the real command locally against an older binary, run
+`rust-tests/bench/global-reload.py` with each pinned app/worker pair and the same
+SDK installation. It checks all 4/28 commands after every reload, discards one
+warm-up, and reports all seven timed samples. The synthetic bounded listeners
+are **not** representative of plugins with background jobs.
+
+A full worker replacement still validates Python syntax and encoding before
+running plugin bodies. If every enabled entry in that batch is a single file
+whose backend is already explicitly recorded, it need not walk every syntax
+tree a second time to infer dialect and distinguish entrypoints from helper
+modules: both decisions are already fixed. A package or even one unpinned
+entry keeps the complete classification for the whole batch. This shortens a
+phase of the cold path without skipping user hooks or either SDK's checks.

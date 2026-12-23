@@ -160,6 +160,9 @@ print(sys.implementation.cache_tag, sysconfig.get_platform())' >"$docs/PYTHON-AB
     [[ -x $check_python ]] || check_python=$work/check-venv/Scripts/python.exe
     "$check_python" -I -m pip wheel --disable-pip-version-check --no-input --no-deps \
         --wheel-dir "$wheels" -r utils/legacy-requirements.txt
+    # Precompile only the pinned SDK source, as a separate deterministic wheel.
+    # The original wheels and their source/RECORD remain unchanged.
+    "$check_python" -I -B utils/build-sdk-bytecode.py "$wheels"
     cp -- utils/legacy-requirements.txt "$docs/sources.txt"
     cp -- utils/legacy-notices.md "$docs/SDK-NOTICES.md"
     for wheel in "$wheels"/*.whl; do
@@ -169,10 +172,25 @@ print(sys.implementation.cache_tag, sysconfig.get_platform())' >"$docs/PYTHON-AB
         digest=$(sha256sum <"$wheel")
         printf '%s==%s --hash=sha256:%s\n' "$name" "${rest%%-*}" "${digest%% *}"
     done >"$docs/requirements.txt"
-    "$check_python" -I -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
+    "$check_python" -I -m pip install --disable-pip-version-check --no-index --no-compile --only-binary=:all: \
         --require-hashes --find-links "$wheels" -r "$docs/requirements.txt"
     "$check_python" -I -m pip check
     "$check_python" -I -B -c 'import amis, fastapi, starlette'
+    # Assert pip installed usable caches before publishing the wheelhouse.
+    # The ordinary loader still checks source hashes and ABI magic at runtime.
+    "$check_python" -I -B -c '
+import importlib.machinery
+from pathlib import Path
+import sysconfig
+site = Path(sysconfig.get_path("purelib"))
+original = importlib.machinery.SourceFileLoader.source_to_code
+def no_sdk_compile(loader, data, path, *args, **kwargs):
+    if any(Path(path).is_relative_to(site / name) for name in ("pyrogram", "telethon")):
+        raise RuntimeError("Bundled SDK cache not used: " + path)
+    return original(loader, data, path, *args, **kwargs)
+importlib.machinery.SourceFileLoader.source_to_code = no_sdk_compile
+import pyrogram, telethon
+'
     mkdir -p "$work/check/data" "$work/check/plugins"
     # Check the scoped compatibility modules and register both handlers at startup.
     cat >"$work/check/plugins/probe_pyro.py" <<'PYRO'

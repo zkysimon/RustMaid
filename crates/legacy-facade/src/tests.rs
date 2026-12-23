@@ -2268,3 +2268,100 @@ fn reconcile_pristine_replacement_uses_fresh_real_callback() {
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires pinned real SDKs"]
+fn global_hot_reconciles_complete_passive_registry() {
+    run(|py| {
+        let root = tempfile::tempdir()?;
+        let plugins = root.path().join("plugins");
+        fs::create_dir(&plugins)?;
+        fs::create_dir(root.path().join("data"))?;
+        fs::write(
+            root.path().join("data/plugin_dialects.json"),
+            r#"{"a":"pyro","b":"modify","c":"pyro"}"#,
+        )?;
+        let path = serde_json::to_string(&root.path().join("calls").to_string_lossy()).unwrap();
+        let source = |id: &str| {
+            format!("from pagermaid.listener import listener\nfrom time import monotonic_ns\n@listener(command='{id}')\nasync def probe(message):\n with open({path},'a') as out: print('{id}',monotonic_ns(),file=out)\n")
+        };
+        for id in ["a", "b"] {
+            fs::write(plugins.join(format!("{id}.py")), source(id))?;
+        }
+        let clients = clients(py)?;
+        let runtime = install(py, root.path(), &clients.bridge)?.into_bound(py);
+        clients.drive(runtime.call_method0("startup")?)?;
+        let a = row(&runtime, "a", "message", Some("a"))?;
+        let b = row(&runtime, "b", "message", Some("b"))?;
+        let sched = runtime.getattr("shared")?.get_item("scheduler")?;
+        let msg = pyro_message(py, &clients, "-a")?;
+        msg.setattr("_pagermaid_match", ("-", "a"))?;
+        dispatch(&runtime, &clients, &a, &msg)?;
+        let before = runtime.call_method0("_wire_registrations")?;
+        let plan = crate::prepare_reconcile_all(&runtime)?.expect("all passive");
+        assert!(runtime.call_method0("_wire_registrations")?.eq(&before)?);
+        fs::write(plugins.join("a.py"), source("changed"))?;
+        assert!(!crate::commit_reconcile_all(&runtime, plan.bind(py))?);
+        drop(plan);
+        assert!(runtime.call_method0("_wire_registrations")?.eq(&before)?);
+        fs::remove_file(plugins.join("a.py"))?;
+        fs::write(plugins.join("c.py"), source("c"))?;
+        let plan = crate::prepare_reconcile_all(&runtime)?.expect("add/remove candidate");
+        assert!(crate::commit_reconcile_all(&runtime, plan.bind(py))?);
+        assert!(row(&runtime, "a", "message", Some("a")).is_err());
+        assert!(row(&runtime, "c", "message", Some("c")).is_ok());
+        let b2 = row(&runtime, "b", "message", Some("b"))?;
+        assert!(b.get_item("handler")?.ne(b2.get_item("handler")?)?);
+        assert!(dispatch(&runtime, &clients, &a, py.None().bind(py))?.eq("skipped")?);
+        assert!(runtime.getattr("shared")?.get_item("scheduler")?.is(&sched));
+        fs::write(plugins.join("c.py"),"import asyncio\nfrom pagermaid.listener import listener\n@listener(command='c')\nasync def c(message): await asyncio.sleep(0)\n")?;
+        assert!(crate::prepare_reconcile_all(&runtime)?.is_none());
+        assert!(row(&runtime, "c", "message", Some("c")).is_ok());
+        clients.drive(runtime.call_method0("shutdown")?)?;
+        clients.event_loop.call_method0("close")?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires pinned real SDKs"]
+fn fully_pinned_flat_imports_preserve_helpers_and_preflight_failures() {
+    run(|py| {
+        for pinned in [true, false] {
+            let root = tempfile::tempdir()?;
+            let plugins = root.path().join("plugins");
+            fs::create_dir(&plugins)?;
+            fs::create_dir(root.path().join("data"))?;
+            let overrides = if pinned {
+                r#"{"a":"modify","helper":"modify","bad":"modify","encoding":"modify","consumer":"modify"}"#
+            } else {
+                r#"{"a":"modify","bad":"modify","encoding":"modify","consumer":"modify"}"#
+            };
+            fs::write(root.path().join("data/plugin_dialects.json"), overrides)?;
+            fs::write(plugins.join("helper.py"), "value = 'fixture'\n")?;
+            fs::write(plugins.join("a.py"), "from plugins.helper import value\nfrom pagermaid.listener import listener\nassert value == 'fixture'\n@listener(command='a')\nasync def a(message): pass\n")?;
+            fs::write(plugins.join("bad.py"), "def invalid(\n")?;
+            fs::write(plugins.join("encoding.py"), b"# coding: ascii\n# \xff\n")?;
+            fs::write(plugins.join("consumer.py"), "from plugins.bad import invalid\nfrom pagermaid.listener import listener\n@listener(command='consumer')\nasync def f(message): pass\n")?;
+            let clients = clients(py)?;
+            let runtime = install(py, root.path(), &clients.bridge)?.into_bound(py);
+            let facade = runtime.downcast::<crate::registration::Facade>()?.borrow();
+            assert_eq!(facade.scopes.bind(py).contains("helper")?, pinned);
+            let issues = facade.state.issues(py)?;
+            let mut names = issues
+                .iter()
+                .map(|row| row.get_item("plugin")?.extract::<String>())
+                .collect::<PyResult<Vec<_>>>()?;
+            names.sort();
+            assert_eq!(names, ["bad", "consumer", "encoding"]);
+            assert!(row(&runtime, "a", "message", Some("a"))?
+                .get_item("dialect")?
+                .eq("modify")?);
+            assert!(row(&runtime, "consumer", "message", Some("consumer")).is_err());
+            drop(facade);
+            clients.drive(runtime.call_method0("shutdown")?)?;
+            clients.event_loop.call_method0("close")?;
+        }
+        Ok(())
+    });
+}

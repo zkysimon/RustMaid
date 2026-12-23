@@ -25,6 +25,7 @@ pub use backup::{
     confirm_backup_command, confirm_update_command, original_saved_diagnostic, original_saved_text,
 };
 pub use message::{complete_restart_receipt, complete_saved_restart, RestartBody, RestartDialog};
+pub use message::{complete_update_receipt, verify_update_notice, UpdateDisposition};
 pub use peer::{sudo_peer_label, sudo_reply_target};
 pub use plugin_document::{
     is_package_component, original_package_reply, package_document_stem, read_package_document,

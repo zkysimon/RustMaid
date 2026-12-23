@@ -128,9 +128,22 @@ async fn prepare_from(
     )?;
     let release = github.latest().await?;
     let commit = github.commit(&release).await?;
-    if !force && running.is_some_and(|info| info.commit == commit) {
+    if !force && running.as_ref().is_some_and(|info| info.commit == commit) {
         // Identity only. No cache is selected, activated, executed or reused.
         return Ok(Prepared::Current { tag: release.tag });
+    }
+    // Even if a paired environment needs repair, retain the verified core
+    // identity as our downgrade guard. For a source/unpackaged executable
+    // without release metadata (or an empty commit) keep the historical path.
+    let running_core = if let Some(info) = running {
+        Some(info)
+    } else if with_legacy {
+        running_info(current, current.parent() == Some(versions.as_path()), target, false)?
+    } else {
+        None
+    };
+    if let Some(info) = running_core.filter(|info| !info.commit.is_empty()) {
+        github.ensure_forward(&info.commit, &commit).await?;
     }
     let manifest = github.manifest(&release).await?;
     let directory = fs::store(base, "versions")?.join(&commit);

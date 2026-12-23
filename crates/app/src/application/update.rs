@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
 use pagermaid_model::Action;
+use pagermaid_services::update_receipt::UpdateReceipt;
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, Notify};
 
@@ -117,7 +118,7 @@ impl Runtime {
                 .await
         };
         result.map_err(|error| {
-            self.record(format!("RustMaid update command: {error:#}"));
+            self.record(format!("RustMaid update command: {}", self_update::public_error(&error)));
             anyhow!(self_update::public_error(&error))
         })
     }
@@ -186,75 +187,122 @@ impl Runtime {
         // Re-read the actual Telegram message through the active owner's lease.
         // This also rejects forwarded, delegated, edited or superseded commands.
         pagermaid_user_commands::confirm_update_command(&original, &owner).await?;
-        let mut state = self.update.lock().await;
-        ensure!(!*self.stop_web.borrow(), "RustMaid is stopping");
+        let services = self.builtins.services().clone();
+        let db = services.clone();
+        let language = tokio::task::spawn_blocking(move || db.language()).await??;
+        let notice = language.text("app_update_working", "Updating…");
+        let success = language.text("app_update_complete", "Update complete.");
+        let failure = language.text("app_update_failed", "Update failed.");
+        let current = language.text("app_update_current", "Already up to date.");
+        let busy = language.text("app_update_busy", "An update is already in progress.");
+        let mut shown = false;
         let outcome: Result<()> = async {
-            if let Some((plan, _)) = &state.pending {
-                self.transport
-                    .invoke_as_owner(
-                        owner.id,
-                        original.response(format!(
-                            "RustMaid {} is ready to restart.",
-                            self_update::display_tag(&plan.tag)
-                        )),
-                    )
-                    .await?;
-                return Ok(());
-            }
-            self.transport
-                .invoke_as_owner(owner.id, original.response("Checking RustMaid release."))
-                .await?;
-            if let Some(accepted) = accepted {
-                let _ = accepted.send(());
-            }
-            let explicit = self.explicit_worker.clone();
-            let update =
-                tokio::task::spawn_blocking(move || prepare(explicit.as_deref(), force)).await??;
-            ensure!(
-                !*self.stop_web.borrow(),
-                "RustMaid stopped during update preparation"
-            );
-            let reply = match &update {
-                Update::InProgress => "RustMaid update is already in progress.".to_owned(),
-                Update::Current(tag) => {
-                    format!("RustMaid {} is current.", self_update::display_tag(tag))
+            let state = self.update.try_lock();
+            let mut state = match state {
+                Ok(state) if state.pending.is_none() => state,
+                _ => {
+                    self.transport.invoke_as_owner(owner.id, original.response(busy)).await?;
+                    return Ok(());
                 }
-                Update::Ready(plan) => format!(
-                    "RustMaid {} verified. Restarting.",
-                    self_update::display_tag(&plan.tag)
-                ),
             };
-            // The account may have changed during the download. Require its
-            // original owner again before handing the plan to the supervisor.
-            self.transport
-                .invoke_as_owner(owner.id, original.response(reply))
-                .await?;
-            if let Update::Ready(plan) = update {
-                state.pending = Some((plan, Some(owner.id)));
-                let _ = packet.restart.set(self.update_request.clone());
+            ensure!(!*self.stop_web.borrow(), "RustMaid is stopping");
+            self.transport.invoke_as_owner(owner.id, original.response(notice)).await?;
+            shown = true;
+            if let Some(accepted) = accepted { let _ = accepted.send(()); }
+            let explicit = self.explicit_worker.clone();
+            let update = tokio::task::spawn_blocking(move || prepare(explicit.as_deref(), force)).await??;
+            ensure!(!*self.stop_web.borrow(), "RustMaid stopped during update preparation");
+            // Re-authorize after downloading without editing the command a second
+            // time or overwriting text the owner has since changed.
+            pagermaid_user_commands::verify_update_notice(owner.id, &original, notice, &owner).await?;
+            match update {
+                Update::Current(_) | Update::InProgress => {
+                    let text = if matches!(update, Update::Current(_)) { current } else { busy };
+                    self.transport.invoke_as_owner(owner.id, original.response(text)).await?;
+                }
+                Update::Ready(plan) => {
+                    let row = UpdateReceipt {
+                        owner: owner.id, chat_id: original.chat_id,
+                        message_id: original.id.try_into()?,
+                        topic_id: original.topic_id.map(i32::try_from).transpose()?,
+                        expected_commit: plan.target_commit.clone(), notice: notice.into(),
+                        success: success.into(), failure: failure.into(),
+                    };
+                    let db = services.clone();
+                    ensure!(tokio::task::spawn_blocking(move || db.remember_update_receipt(&row)).await??,
+                        "conflicting release update receipt");
+                    // Nothing changes until the receipt and original owner are confirmed.
+                    state.pending = Some((plan, Some(owner.id)));
+                    let _ = packet.restart.set(self.update_request.clone());
+                }
             }
             Ok(())
-        }
-        .await;
+        }.await;
         match outcome {
             Ok(()) => {
                 *result = Some(Ok(()));
                 Ok(())
             }
             Err(error) => {
-                self.record(format!("RustMaid release update: {error:#}"));
-                let message = self_update::public_error(&error);
-                *result = Some(Err(message.into()));
-                if let Err(err) = self
-                    .transport
-                    .invoke_as_owner(owner.id, original.response(message))
-                    .await
-                {
-                    self.record(format!("Delivering update status: {err:#}"));
+                self.record(format!("RustMaid release update: {}", self_update::public_error(&error)));
+                *result = Some(Err(failure.to_owned()));
+                // Never overwrite a message that changed during a failed fetch, or
+                // retry an unacknowledged initial edit blindly.
+                if shown && pagermaid_user_commands::verify_update_notice(owner.id, &original, notice, &owner).await.is_ok()
+                    && self.transport.invoke_as_owner(owner.id, original.response(failure)).await.is_err() {
+                    self.record("Could not deliver the update failure receipt");
                 }
-                Err(anyhow!(message))
+                Err(anyhow!(failure.to_owned()))
             }
         }
+    }
+
+    /// Use only the snapshot from before dispatch and a supervisor-confirmed
+    /// running commit. A rolled-back child reports failure, never success.
+    pub(crate) async fn pending_updates(&self, owner: i64) -> Result<Vec<UpdateReceipt>> {
+        let db = self.builtins.services().clone();
+        tokio::task::spawn_blocking(move || db.pending_update_receipts(owner)).await?
+    }
+
+    pub(super) async fn finish_update_receipt(
+        &self, owner: i64, row: &UpdateReceipt, running_commit: &str,
+    ) -> Result<()> {
+        let host = Owner { id: owner, account: self.transport.as_ref() };
+        pagermaid_user_commands::complete_update_receipt(owner, row, running_commit, &host,
+            |error| error.downcast_ref::<pagermaid_telegram::TransportError>()
+                .and_then(|e| e.rpc_error()).is_some_and(|r| r.name == "MESSAGE_NOT_MODIFIED")).await?;
+        // Both Delivered and Superseded are terminal; errors retain the exact row.
+        let db = self.builtins.services().clone();
+        let row = row.clone();
+        tokio::task::spawn_blocking(move || db.confirm_update_receipt(&row)).await??;
+        Ok(())
+    }
+
+    pub(crate) async fn decide_updates(&self, owner: i64, pending: &[UpdateReceipt]) -> Result<Vec<(UpdateReceipt,String)>> {
+        if pending.is_empty() { return Ok(Vec::new()); }
+        let running = self_update::confirmed_running_commit().await.unwrap_or_else(|_| {
+            self.record("Could not verify the running release for update receipts");
+            None
+        });
+        let db = self.builtins.services().clone();
+        tokio::task::spawn_blocking(move || db.settle_update_receipts(owner, running.as_deref())).await?
+    }
+
+    pub(crate) async fn complete_updates(&self, owner: i64, mut rows: Vec<(UpdateReceipt,String)>) -> Result<()> {
+        let mut delay = std::time::Duration::from_secs(5);
+        while !rows.is_empty() {
+            let mut retry = Vec::new();
+            for (row, commit) in rows {
+                if self.finish_update_receipt(owner, &row, &commit).await.is_err() { retry.push((row,commit)); }
+            }
+            rows = retry;
+            if !rows.is_empty() {
+                self.record("Release update confirmation is pending");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_secs(300));
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn admin_update(&self, params: Value) -> Result<Value> {
@@ -303,6 +351,8 @@ mod fixture;
 mod tests {
     use super::*;
     use crate::{application::framework::WorkerEndpoint, instance::Instance, journal::Journal};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use grammers_tl_types::{enums as e, functions as f, types as t, Deserializable, Serializable};
     use std::{
         collections::VecDeque,
         sync::{
@@ -317,6 +367,22 @@ mod tests {
         edits: StdMutex<Vec<String>>,
     }
 
+    impl Account {
+        fn expect_read(&self, message: t::Message) {
+            self.reads.lock().unwrap().push_back(fixture::read(message));
+        }
+
+        fn expect_text(&self, text: &str, mut message: t::Message) {
+            message.message = text.into();
+            self.expect_read(message);
+        }
+
+        fn expect_command_and_notice(&self, message: t::Message, notice: &str) {
+            self.expect_read(message.clone());
+            self.expect_text(notice, message);
+        }
+    }
+
     #[async_trait]
     impl Transport for Account {
         async fn invoke(&self, _: Action) -> Result<Value> {
@@ -325,12 +391,17 @@ mod tests {
         async fn invoke_as_owner(&self, owner: i64, action: Action) -> Result<Value> {
             ensure!(owner == 42, "account changed");
             if action.op == "raw" {
-                return self
-                    .reads
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .context("unexpected command re-read");
+                let encoded = action.extra["tl"].as_str().context("missing fixture RPC")?;
+                let bytes = STANDARD.decode(encoded)?;
+                if let Ok(edit) = f::messages::EditMessage::from_boxed_bytes(&bytes) {
+                    assert_eq!(edit.peer, e::InputPeer::PeerSelf);
+                    assert!(edit.id > 0 && edit.media.is_none());
+                    self.edits.lock().unwrap().push(edit.message.context("missing final update text")?);
+                    return Ok(json!({"tl": STANDARD.encode(e::Updates::TooLong.to_bytes())}));
+                }
+                let expected = self.reads.lock().unwrap().pop_front().context("unexpected command re-read")?;
+                assert_eq!(action.extra["tl"], expected["expect"]["extra"]["tl"]);
+                return Ok(expected["value"].clone());
             }
             assert_eq!(action.op, "edit");
             assert_eq!(action.chat_id, 42);
@@ -430,11 +501,9 @@ mod tests {
             pts_count: 1,
         });
         event.raw.as_mut().unwrap()["tl"] = STANDARD.encode(update.to_bytes()).into();
-        account
-            .reads
-            .lock()
-            .unwrap()
-            .push_back(fixture::read(message)["value"].clone());
+        let language = app.builtins.services().language()?;
+        let notice = language.text("app_update_working", "Updating…");
+        account.expect_command_and_notice(message, notice);
         let packet = app.deliveries.pin(Arc::new(event), generation)?;
         app.update_packet(packet.id, None, |_, force| {
             assert!(!force);
@@ -443,10 +512,8 @@ mod tests {
         .await?;
         assert!(account.reads.lock().unwrap().is_empty());
         assert_eq!(account.edits.lock().unwrap().len(), 2);
-        assert_eq!(
-            account.edits.lock().unwrap()[0],
-            "Checking RustMaid release."
-        );
+        assert_eq!(account.edits.lock().unwrap().as_slice(),
+            [notice, language.text("app_update_current","Already up to date.")]);
         drop(packet);
         app.close_plugins().await
     }
@@ -524,6 +591,9 @@ mod tests {
         drop(delivery);
         assert!(account.edits.lock().unwrap().is_empty());
 
+        let language = app.builtins.services().language()?;
+        let notice = language.text("app_update_working", "Updating…");
+        let current = language.text("app_update_current", "Already up to date.");
         let checks = Arc::new(AtomicUsize::new(0));
         for (id, text, force) in [
             (14, "!!update", false),
@@ -534,11 +604,7 @@ mod tests {
         ] {
             let (event, message) = fixture::packet(id, text, None);
             let delivery = app.deliveries.pin(Arc::new(event), generation.clone())?;
-            account
-                .reads
-                .lock()
-                .unwrap()
-                .push_back(fixture::read(message)["value"].clone());
+            account.expect_command_and_notice(message, notice);
             let checks = checks.clone();
             app.update_packet(
                 delivery.id,
@@ -563,7 +629,7 @@ mod tests {
                 .is_err());
         }
         assert_eq!(checks.load(Ordering::Relaxed), 5);
-        assert_eq!(account.edits.lock().unwrap().len(), 10);
+        assert_eq!(account.edits.lock().unwrap().as_slice(), [notice, current].repeat(5));
         assert!(account.reads.lock().unwrap().is_empty());
         assert!(!dir.path().join(".rustmaid-updates").exists());
         app.close_plugins().await
@@ -577,22 +643,26 @@ mod tests {
         let journal = Arc::new(Journal::open(&instance.root)?);
         let account = Arc::new(Account::default());
         let app = Runtime::open_with_journal(instance, None, account.clone(), Some(journal))?;
+        app.builtins.services().set_config("application_language",&json!("zh-cn"))?;
         app.start_plugins().await?;
+        let language = app.builtins.services().language()?;
+        assert_eq!(language.text("app_update_working",""),"正在更新…");
         let generation = app.generation().await?;
         let (event, message) = fixture::packet(22, "-update", None);
         let delivery = app.deliveries.pin(Arc::new(event), generation.clone())?;
         let (_install, plan) =
             tokio::task::spawn_blocking(crate::self_update::tests::plan_for_delivery).await??;
-        account
-            .reads
-            .lock()
-            .unwrap()
-            .push_back(fixture::read(message)["value"].clone());
+        account.expect_command_and_notice(message.clone(), "正在更新…");
         app.update_packet(delivery.id, None, |_, _| Ok(Update::Ready(plan)))
             .await?;
         app.run_update(delivery.id, Some((&generation.worker_updates, false)))
             .await?;
-        assert_eq!(account.edits.lock().unwrap().len(), 2);
+        assert_eq!(account.edits.lock().unwrap().as_slice(), ["正在更新…"]);
+        let rows = app.pending_updates(42).await?;
+        assert_eq!(rows.len(),1);
+        let row = rows[0].clone();
+        assert_eq!((row.owner,row.chat_id,row.message_id,row.topic_id),(42,42,22,None));
+        assert_eq!((&*row.notice,&*row.success,&*row.failure),("正在更新…","更新完成","更新失败"));
         assert!(
             tokio::time::timeout(Duration::from_millis(10), app.updating())
                 .await
@@ -611,12 +681,62 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), app.updating()).await?;
         assert_eq!(owner, Some(42));
         assert_eq!(selected.tag, web_receipt["version"]);
+        assert_eq!(selected.target_commit, row.expected_commit);
         drop(selected);
         assert!(
             tokio::time::timeout(Duration::from_millis(10), app.updating())
                 .await
                 .is_err()
         );
+        // Model a second persisted receipt from a deployment that later rolls
+        // back, while the first is the actual staged plan above.
+        let unfulfilled = UpdateReceipt { message_id: 23, expected_commit:"f".repeat(40), ..row.clone() };
+        assert!(app.builtins.services().remember_update_receipt(&unfulfilled)?);
+        app.close_plugins().await?;
+        drop(app);
+        let instance=Arc::new(Instance::open(dir.path())?);
+        let journal=Arc::new(Journal::open(&instance.root)?);
+        let restarted=Runtime::open_with_journal(instance,None,account.clone(),Some(journal))?;
+        assert_eq!(restarted.pending_updates(42).await?,vec![row.clone(),unfulfilled.clone()]);
+        account.expect_text(&row.notice,message.clone());
+        restarted.finish_update_receipt(42,&row,&row.expected_commit).await?;
+        // Already delivered final text is acknowledged without another edit.
+        account.expect_text(&row.success,message.clone());
+        restarted.finish_update_receipt(42,&row,&row.expected_commit).await?;
+        let (_,failed_message)=fixture::packet(23,"-update",None);
+        account.expect_text(&unfulfilled.notice,failed_message);
+        restarted.finish_update_receipt(42,&unfulfilled,&row.expected_commit).await?;
+        assert_eq!(account.edits.lock().unwrap().as_slice(),["正在更新…","更新完成","更新失败"]);
+        assert!(account.reads.lock().unwrap().is_empty());
+        assert!(restarted.pending_updates(42).await?.is_empty());
+        restarted.close_plugins().await
+    }
+
+    #[tokio::test]
+    async fn changed_notice_during_preparation_does_not_schedule_restart_or_overwrite() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let instance = Arc::new(Instance::open(dir.path())?);
+        let journal = Arc::new(Journal::open(&instance.root)?);
+        let account = Arc::new(Account::default());
+        let app = Runtime::open_with_journal(instance, None, account.clone(), Some(journal))?;
+        app.start_plugins().await?;
+        let generation = app.generation().await?;
+        let (event, message) = fixture::packet(30, "-update", None);
+        let pin = app.deliveries.pin(Arc::new(event), generation)?;
+        account.expect_read(message.clone());
+        account.expect_text("user changed this", message.clone());
+        // Both the pre-handoff verification and failure cleanup re-read the
+        // edited message. Neither may overwrite the owner's newer text.
+        account.expect_text("user changed this", message);
+        let (_install, plan) =
+            tokio::task::spawn_blocking(crate::self_update::tests::plan_for_delivery).await??;
+        assert!(app.update_packet(pin.id,None,|_,_|Ok(Update::Ready(plan))).await.is_err());
+        assert_eq!(account.edits.lock().unwrap().len(),1);
+        assert!(account.reads.lock().unwrap().is_empty());
+        assert!(app.pending_updates(42).await?.is_empty());
+        assert!(app.update.lock().await.pending.is_none());
+        drop(pin);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(10),app.updating()).await.is_err());
         app.close_plugins().await
     }
 
@@ -642,14 +762,11 @@ mod tests {
         let instance = Arc::new(Instance::open(dir.path())?);
         let journal = Arc::new(Journal::open(&instance.root)?);
         let app = Runtime::open_with_journal(instance, None, account.clone(), Some(journal))?;
+        app.builtins.services().set_config("application_language",&json!("zh-cn"))?;
         app.start_plugins().await?;
         let generation = app.generation().await?;
         let pin = app.deliveries.pin(Arc::new(event), generation.clone())?;
-        account
-            .reads
-            .lock()
-            .unwrap()
-            .push_back(fixture::read(message)["value"].clone());
+        account.expect_command_and_notice(message, "正在更新…");
         let error = app
             .update_packet(pin.id, None, |_, _| {
                 anyhow::bail!("fixture-private-path?redirect=secret")
@@ -664,16 +781,15 @@ mod tests {
             .iter()
             .any(|m| m.contains("fixture-private")));
         assert!(app.run_update(pin.id, None).await.is_err());
-        assert_eq!(account.edits.lock().unwrap().len(), 2);
+        assert_eq!(account.edits.lock().unwrap().as_slice(),["正在更新…","更新失败"]);
         let (retry, message) = fixture::packet(21, "-update", None);
         let retry = app.deliveries.pin(Arc::new(retry), generation)?;
-        account
-            .reads
-            .lock()
-            .unwrap()
-            .push_back(fixture::read(message)["value"].clone());
+        account.expect_command_and_notice(message, "正在更新…");
         app.update_packet(retry.id, None, |_, _| Ok(Update::Current("fixture".into())))
             .await?;
+        assert_eq!(account.edits.lock().unwrap().as_slice(),["正在更新…","更新失败","正在更新…","已是最新版本"]);
+        assert!(app.pending_updates(42).await?.is_empty());
+        assert!(account.reads.lock().unwrap().is_empty());
         drop(retry);
         drop(pin);
         app.close_plugins().await

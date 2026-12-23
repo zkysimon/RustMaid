@@ -790,9 +790,30 @@ pub(crate) struct Loader {
     journal: Py<Journal>,
     pub bridge: Py<PyAny>,
     predicate: Option<Py<PyAny>>,
+    global_config: Vec<Option<Vec<u8>>>,
 }
 
 impl Loader {
+    fn global_config_at(root: &Path) -> PyResult<Vec<Option<Vec<u8>>>> {
+        [
+            "data/config.yml",
+            "config.yml",
+            "data/plugin_dialects.json",
+            "data/plugin_origins.json",
+        ]
+        .iter()
+        .map(|file| match fs::read(root.join(file)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        })
+        .collect()
+    }
+
+    fn global_config_unchanged(&self) -> PyResult<bool> {
+        Ok(self.global_config == Self::global_config_at(&self.root)?)
+    }
+
     fn new(
         py: Python<'_>,
         root: PathBuf,
@@ -801,6 +822,7 @@ impl Loader {
     ) -> PyResult<Self> {
         Ok(Self {
             directory: root.join("plugins"),
+            global_config: Self::global_config_at(&root)?,
             generation: GENERATION.fetch_add(1, Ordering::Relaxed),
             next_scope: AtomicU64::new(0),
             journal: Py::new(py, Journal::new(state))?,
@@ -954,6 +976,13 @@ fn import_entries(facade: &Bound<'_, Facade>, files: Vec<(String, PathBuf)>) -> 
     let shared = runtime.shared.bind(py);
     let loader = runtime.loader()?;
     let overrides = dialect::settings(&loader.root)?;
+    // An entirely pinned flat batch cannot exclude any member as a helper:
+    // every owner is explicitly declared and its dialect already determined.
+    // Still parse every source before importing any, preserving syntax and
+    // encoding diagnostics. Runtime scoped dependency tracking is unchanged.
+    let all_explicit_flat = files.iter().all(|(id, path)| {
+        overrides.contains_key(id) && path.file_name().is_some_and(|n| n != "__init__.py")
+    });
     let names: Vec<_> = files.iter().map(|(id, _)| id.clone()).collect();
     state.begin(names.iter().cloned())?;
     let mut scopes = Vec::new();
@@ -964,11 +993,15 @@ fn import_entries(facade: &Bound<'_, Facade>, files: Vec<(String, PathBuf)>) -> 
         for (id, path) in files {
             let analysis = (|| -> PyResult<_> {
                 let source = fs::read(&path)?;
+                if all_explicit_flat {
+                    dialect::parse(py, &source, &path)?;
+                    return Ok((source, None));
+                }
                 let mut evidence = dialect::inspect(py, &source, &path)?;
                 if path.file_name().is_some_and(|n| n == "__init__.py") {
                     dialect::inspect_package(py, &path, &mut evidence)?;
                 }
-                Ok((source, evidence))
+                Ok((source, Some(evidence)))
             })();
             let (source, evidence) = match analysis {
                 Ok(input) => input,
@@ -983,12 +1016,16 @@ fn import_entries(facade: &Bound<'_, Facade>, files: Vec<(String, PathBuf)>) -> 
                 }
                 Err(error) => return Err(error),
             };
-            let dialect = overrides
-                .get(&id)
-                .copied()
-                .unwrap_or_else(|| evidence.dialect());
-            referenced.extend(evidence.dependencies.into_iter().filter(|name| name != &id));
-            let declared = evidence.declares || overrides.contains_key(&id);
+            let (dialect, declared) = if let Some(evidence) = evidence {
+                let dialect = overrides
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_else(|| evidence.dialect());
+                referenced.extend(evidence.dependencies.into_iter().filter(|name| name != &id));
+                (dialect, evidence.declares || overrides.contains_key(&id))
+            } else {
+                (*overrides.get(&id).expect("entire batch pinned"), true)
+            };
             inputs.push((id, path, source, dialect, declared));
         }
         for (id, path, source, dialect, declared) in inputs {
@@ -1924,6 +1961,364 @@ pub(crate) fn commit_reconcile(
             } else if dict.contains(&plan.id)? {
                 dict.del_item(&plan.id)?;
             }
+        }
+    }
+    Ok(true)
+}
+
+/// A complete candidate registry; private modules are not visible until commit.
+#[pyclass]
+pub(crate) struct GlobalReconcilePlan {
+    runtime: Py<Facade>,
+    old: Vec<(String, Py<Scope>)>,
+    candidates: Vec<(String, Py<Scope>)>,
+    before: serde_json::Value,
+    after: serde_json::Value,
+    committed: bool,
+}
+
+impl Drop for GlobalReconcilePlan {
+    fn drop(&mut self) {
+        if !self.committed {
+            Python::with_gil(|py| {
+                for (_, candidate) in &self.candidates {
+                    let scope = candidate.borrow(py);
+                    scope
+                        .owner
+                        .borrow(py)
+                        .retired
+                        .store(true, Ordering::Relaxed);
+                    scope.owner.borrow_mut(py).staging.take();
+                    let _ = scope.cleanup(py);
+                }
+            });
+        }
+    }
+}
+
+type AllInput<'py> = (
+    Vec<(String, Bound<'py, Scope>)>,
+    Vec<(
+        String,
+        PathBuf,
+        Vec<u8>,
+        Bound<'py, Scope>,
+        Vec<(String, String)>,
+    )>,
+);
+
+fn all_inputs<'py>(runtime: &Bound<'py, Facade>) -> PyResult<Option<AllInput<'py>>> {
+    let py = runtime.py();
+    let live = runtime.borrow();
+    if live.state.loading()
+        || live.state.issue_count() != 0
+        || live
+            .lifecycle_lock
+            .bind(py)
+            .call_method0("locked")?
+            .is_truthy()?
+        || live.dispatcher.pending_cutoff().is_some()
+    {
+        return Ok(None);
+    }
+    // Even a lifetime-passive plugin can coexist with manually registered
+    // framework hooks. Only the framework's built-in restart hooks (which a
+    // normal reload doesn't execute) and empty lifecycle sets are supported.
+    let shared = live.shared.bind(py);
+    let scheduler = shared
+        .get_item("scheduler")?
+        .ok_or_else(|| missing("scheduler"))?;
+    let jobs = scheduler.call_method0("get_jobs")?;
+    let mut old = Vec::new();
+    let mut expected = BTreeMap::new();
+    let mut templates = BTreeMap::new();
+    for (name, item) in live.scopes.bind(py).iter() {
+        let name: String = name.extract()?;
+        let scope = item.downcast_into::<Scope>()?;
+        {
+            let item = scope.borrow();
+            let owner = item.owner.borrow(py);
+            if live.state.escaped(&name)
+                || live.state.retired(&name)
+                || item
+                    .entry_path
+                    .file_name()
+                    .is_some_and(|n| n == "__init__.py")
+                || item.loaded.bind(py).len() != 2
+                || !item.imported_roots.bind(py).is_empty()
+            {
+                return Ok(None);
+            }
+            let Some(profile) = crate::unload_profile::classify(py, &item.source, false)? else {
+                return Ok(None);
+            };
+            let static_module = item.views.bind(py).get_item("pagermaid.static")?.unwrap();
+            let hooks = static_module.getattr("hook_functions")?;
+            // Keep only the framework's own context-cleanup cron, identified
+            // by both its ID and real callable, never a plugin's look-alike.
+            for job in jobs.try_iter()? {
+                let job = job?;
+                if !job.getattr("id")?.eq("reload.clear_read_context")?
+                    || !job
+                        .getattr("func")?
+                        .is(&static_module.getattr("_clear_read_context")?)
+                {
+                    return Ok(None);
+                }
+            }
+            if jobs.len()? != 1 {
+                return Ok(None);
+            }
+            for phase in [
+                "command_pre",
+                "command_post",
+                "process_error",
+                "load_plugins_finished",
+                "reload_pre",
+            ] {
+                if hooks.get_item(phase)?.len()? != 0 {
+                    return Ok(None);
+                }
+            }
+            let framework = static_module.getattr("_restart_hooks")?;
+            for (phase, index) in [("startup", 1), ("shutdown", 2)] {
+                let set = hooks.get_item(phase)?;
+                if set.len()? != 1 || !set.contains(framework.get_item(index)?)? {
+                    return Ok(None);
+                }
+            }
+            expected.insert(name.clone(), profile);
+            templates.insert(owner.dialect.name(), scope.clone());
+        }
+        old.push((name, scope));
+    }
+    if old.is_empty() || !live.globally_passive_routes(py, &expected)? {
+        return Ok(None);
+    }
+    let loader = live.loader()?;
+    if !loader.global_config_unchanged()? {
+        return Ok(None);
+    }
+    let files = entries(&loader.directory)?;
+    let settings = dialect::settings(&loader.root)?;
+    let mut next = Vec::new();
+    let mut dialects = HashSet::new();
+    for (id, path) in files {
+        if path.file_name().is_some_and(|n| n == "__init__.py")
+            || fs::metadata(&path)?.len() > 64 * 1024
+        {
+            return Ok(None);
+        }
+        let source = fs::read(&path)?;
+        if source.len() > 64 * 1024 {
+            return Ok(None);
+        }
+        py.import("builtins")?
+            .call_method1("compile", (PyBytes::new(py, &source), &path, "exec"))?;
+        let Some(profile) = crate::unload_profile::classify(py, &source, false)? else {
+            return Ok(None);
+        };
+        let dialect = settings
+            .get(&id)
+            .copied()
+            .unwrap_or(dialect::inspect(py, &source, &path)?.dialect());
+        let Some(template) = templates.get(dialect.name()) else {
+            return Ok(None);
+        };
+        dialects.insert(dialect.name());
+        next.push((id, path, source, template.clone(), profile));
+    }
+    // Releasing/initializing a shared dialect changes framework hooks and SDK
+    // bindings. Let the cold path own those topology changes.
+    if dialects.len() != templates.len() {
+        return Ok(None);
+    }
+    Ok(Some((old, next)))
+}
+
+pub(crate) fn prepare_reconcile_all(runtime: &Bound<'_, Facade>) -> PyResult<Option<Py<PyAny>>> {
+    let py = runtime.py();
+    let Some((old, inputs)) = all_inputs(runtime)? else {
+        return Ok(None);
+    };
+    let before = snapshot(&runtime.borrow(), py)?;
+    let mut plan = GlobalReconcilePlan {
+        runtime: runtime.clone().unbind(),
+        old: old
+            .into_iter()
+            .map(|(id, scope)| (id, scope.unbind()))
+            .collect(),
+        candidates: Vec::new(),
+        before: before.clone(),
+        after: before,
+        committed: false,
+    };
+    let mut all_rows = Vec::new();
+    for (id, path, source, template, profile) in inputs {
+        let candidate = stage_scope(runtime, &template, &id, path, source)?;
+        // Own candidate before any fallible import: Drop cleans failed/abandoned plans.
+        plan.candidates.push((id, candidate.clone().unbind()));
+        let scope = candidate.borrow();
+        scope.import_entry(py)?;
+        if scope.loaded.bind(py).len() != 2 || !scope.imported_roots.bind(py).is_empty() {
+            return Ok(None);
+        }
+        let owner = scope.owner.borrow(py);
+        let staged = owner.staging.as_ref().expect("candidate registry");
+        let encoded: String = py
+            .import("json")?
+            .call_method1("dumps", (staged.entries.bind(py),))?
+            .extract()?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&encoded)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        let seen: HashSet<_> = rows
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    r["command"].as_str()?.to_owned(),
+                    r["kind"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        if seen != profile.into_iter().collect() || seen.len() != rows.len() {
+            return Ok(None);
+        }
+        all_rows.extend(rows);
+    }
+    plan.after["registrations"] = serde_json::Value::Array(all_rows);
+    Ok(Some(Py::new(py, plan)?.into_any()))
+}
+
+pub(crate) fn reconcile_all_snapshot(
+    runtime: &Bound<'_, Facade>,
+    plan: &Bound<'_, GlobalReconcilePlan>,
+) -> PyResult<serde_json::Value> {
+    let plan = plan.borrow();
+    if plan.committed || !plan.runtime.bind(runtime.py()).is(runtime) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "stale global reconcile receipt",
+        ));
+    }
+    Ok(plan.after.clone())
+}
+
+pub(crate) fn commit_reconcile_all(
+    runtime: &Bound<'_, Facade>,
+    plan: &Bound<'_, GlobalReconcilePlan>,
+) -> PyResult<bool> {
+    let py = runtime.py();
+    let mut plan = plan.borrow_mut();
+    if plan.committed
+        || !plan.runtime.bind(py).is(runtime)
+        || snapshot(&runtime.borrow(), py)? != plan.before
+    {
+        return Ok(false);
+    }
+    let Some((old, inputs)) = all_inputs(runtime)? else {
+        return Ok(false);
+    };
+    if old.len() != plan.old.len() || inputs.len() != plan.candidates.len() {
+        return Ok(false);
+    }
+    for ((id, scope), (prior_id, prior)) in old.iter().zip(&plan.old) {
+        if id != prior_id || !scope.is(prior.bind(py)) {
+            return Ok(false);
+        }
+    }
+    let system = py
+        .import("sys")?
+        .getattr("modules")?
+        .downcast_into::<PyDict>()?;
+    for ((id, path, source, template, _), (candidate_id, candidate)) in
+        inputs.iter().zip(&plan.candidates)
+    {
+        let scope = candidate.borrow(py);
+        if id != candidate_id
+            || *path != scope.entry_path
+            || *source != scope.source
+            || template.borrow().owner.borrow(py).dialect != scope.owner.borrow(py).dialect
+        {
+            return Ok(false);
+        }
+        for (key, _) in scope.sys_modules.bind(py).iter() {
+            if system.contains(key)? {
+                return Ok(false);
+            }
+        }
+    }
+    let live = runtime.borrow();
+    // Refresh legitimate shared plugin-manager listings from a scratch copy
+    // before the irreversible commit. Preserve manager object identities.
+    let mut management = Vec::new();
+    for dialect in ["pyro", "modify"] {
+        if let Some(views) = live
+            .shared
+            .bind(py)
+            .get_item(format!("_management_views_{dialect}"))?
+        {
+            let manager = views
+                .get_item("pagermaid.common.plugin")?
+                .getattr("plugin_manager")?;
+            let scratch = py.import("copy")?.call_method1("copy", (&manager,))?;
+            for name in ["version_map", "_loaded_versions"] {
+                scratch.setattr(
+                    name,
+                    manager.getattr(name)?.downcast_into::<PyDict>()?.copy()?,
+                )?;
+            }
+            scratch.call_method0("load_local_plugins")?;
+            management.push((manager, scratch));
+        }
+    }
+    // A fault after this barrier poisons the worker; never return a false
+    // receipt after changing any live callback or manager state.
+    plan.committed = true;
+    for row in live.entries.bind(py) {
+        live.callbacks.bind(py).set_item(
+            (row.get_item("plugin")?, row.get_item("handler")?),
+            py.None(),
+        )?;
+    }
+    live.entries.bind(py).call_method0("clear")?;
+    for (id, scope) in &old {
+        live.state.retire(id);
+        cleanup_unloaded(scope.as_any())?;
+    }
+    let active = live.active_plugins(py)?;
+    active.call_method0("clear")?;
+    for (id, candidate) in &plan.candidates {
+        let mut scope = candidate.borrow_mut(py);
+        let capture = scope
+            .owner
+            .borrow_mut(py)
+            .staging
+            .take()
+            .expect("candidate registry");
+        for (key, value) in capture.callbacks.bind(py).iter() {
+            live.callbacks.bind(py).set_item(key, value)?;
+        }
+        for row in capture.entries.bind(py) {
+            live.entries.bind(py).append(row)?;
+        }
+        for (key, value) in scope.sys_modules.bind(py).iter() {
+            system.set_item(key, value)?;
+        }
+        scope.sys_modules = system.clone().unbind();
+        scope.state = live.state.clone();
+        scope.staged = false;
+        scope.owners = live.scopes.clone_ref(py);
+        live.scopes.bind(py).set_item(id, candidate.bind(py))?;
+        live.state.activate_fresh(id);
+        active.append(id)?;
+    }
+    for (manager, scratch) in management {
+        let old = manager.getattr("plugins")?;
+        old.call_method0("clear")?;
+        old.call_method1("extend", (scratch.getattr("plugins")?,))?;
+        for name in ["version_map", "_loaded_versions"] {
+            let old = manager.getattr(name)?;
+            old.call_method0("clear")?;
+            old.call_method1("update", (scratch.getattr(name)?,))?;
         }
     }
     Ok(true)

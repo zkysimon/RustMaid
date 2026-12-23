@@ -49,6 +49,7 @@ pub struct Extensions {
     issues: Vec<Value>,
     timer_cursor: AtomicUsize,
     stopping: Arc<AtomicBool>,
+    pub(crate) global_proof: std::sync::Mutex<Option<[u8; 32]>>,
 }
 
 fn check_owner(id: &str) -> Result<()> {
@@ -233,6 +234,7 @@ impl Extensions {
                 issues: Vec::new(),
                 timer_cursor: AtomicUsize::new(0),
                 stopping: Arc::new(AtomicBool::new(false)),
+                global_proof: Default::default(),
             };
             let mut legacy_names = BTreeSet::new();
             for package in packages::discover(&root.join("plugins"))?
@@ -316,6 +318,44 @@ impl Extensions {
             .entry(owner.to_owned())
             .or_default()
             .clone())
+    }
+
+    pub(crate) async fn plan_reconcile_all(
+        &self,
+    ) -> Result<Option<pagermaid_legacy_client::RegistrationSnapshot>> {
+        Ok(self
+            .legacy
+            .as_ref()
+            .context("legacy worker is inactive")?
+            .client
+            .plan_reconcile_all()
+            .await?)
+    }
+
+    pub(crate) async fn commit_reconcile_all(&self) -> Result<bool> {
+        Ok(self
+            .legacy
+            .as_ref()
+            .context("legacy worker is inactive")?
+            .client
+            .commit_reconcile_all()
+            .await?)
+    }
+
+    /// Retire a reconciled worker whose host-side proof changed during its
+    /// commit receipt. Its old and candidate routes must never be published.
+    pub(crate) async fn close_legacy_after_reconcile(&self) -> Result<()> {
+        self.legacy
+            .as_ref()
+            .context("legacy worker is inactive")?
+            .client
+            .shutdown()
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) fn invalidate_global_proof(&self) {
+        *self.global_proof.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub(crate) async fn plan_reconcile(

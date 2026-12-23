@@ -52,6 +52,10 @@ pub fn run(root: &Path) {
             if mode.starts_with("reconcile-") {
                 ready["plugin_reconcile_v1"] = json!(true);
             }
+            if mode.starts_with("global-") {
+                ready["plugin_reconcile_all_v1"] = json!(true);
+                ready["plugin_reconcile_v1"] = json!(true);
+            }
             if mode == "slow-pre" {
                 ready["reload_hooks"] = json!(true);
             }
@@ -62,6 +66,49 @@ pub fn run(root: &Path) {
             }
             send(ready);
             match mode {
+                "global-agree" | "global-reject" | "global-error" | "global-unsupported"
+                | "global-malformed" | "global-abandon" | "global-scope" => {
+                    let plan = line(&mut input);
+                    assert_eq!(plan, json!({"type":"plugin_reconcile_all","id":plan["id"]}));
+                    match mode {
+                        "global-error" => send(
+                            json!({"type":"error","id":plan["id"],"error":"invalid candidate"}),
+                        ),
+                        "global-unsupported" => send(
+                            json!({"type":"result","id":plan["id"],"actions":[],"stop":false,
+                            "reconcile":{"phase":"unsupported"}}),
+                        ),
+                        _ => {
+                            send(
+                                json!({"type":"result","id":plan["id"],"actions":[],"stop":false,
+                                "reconcile":{"phase":"planned","token":plan["id"],
+                                "snapshot":{"registrations":[],"issues":[]}}}),
+                            );
+                            if mode != "global-scope" {
+                                let commit = line(&mut input);
+                                assert_eq!(
+                                    commit,
+                                    json!({"type":"plugin_reconcile_all","id":commit["id"],"token":plan["id"]})
+                                );
+                                if mode == "global-abandon" {
+                                    fs::write(root.join("commit_received"), []).unwrap();
+                                    let mut tail = String::new();
+                                    assert_eq!(input.read_line(&mut tail).unwrap(), 0);
+                                    return;
+                                }
+                                let mut response = json!({"type":"result","id":commit["id"],"actions":[],"stop":false});
+                                if mode != "global-malformed" {
+                                    response["reconcile"] =
+                                        json!({"phase":"committed","applied":mode=="global-agree"});
+                                }
+                                send(response);
+                            }
+                        }
+                    }
+                    if mode != "global-malformed" {
+                        complete(&request(&mut input, "after"), None);
+                    }
+                }
                 "reconcile-agree"
                 | "reconcile-reject"
                 | "reconcile-unsupported"

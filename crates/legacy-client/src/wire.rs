@@ -46,6 +46,11 @@ pub(crate) enum Outgoing<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         token: Option<u64>,
     },
+    PluginReconcileAll {
+        id: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token: Option<u64>,
+    },
     Ping {
         id: u64,
     },

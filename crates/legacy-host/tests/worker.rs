@@ -883,3 +883,101 @@ fn targeted_reconcile_installs_updates_reloads_and_rejects_stale_plans() {
         worker.close();
     }
 }
+
+#[test]
+#[ignore = "requires the pinned SDKs and legacy services"]
+fn global_reconcile_fences_stale_plans_and_replaces_both_dialects() {
+    let root = tempfile::tempdir().unwrap();
+    let plugins = root.path().join("plugins");
+    fs::create_dir(&plugins).unwrap();
+    fs::create_dir(root.path().join("data")).unwrap();
+    fs::write(
+        root.path().join("data/plugin_dialects.json"),
+        json!({"first":"modify","second":"pyro","extra":"pyro"}).to_string(),
+    )
+    .unwrap();
+    let source = |command: &str| {
+        format!(
+        "from pagermaid.listener import listener\n@listener(command={command:?})\nasync def cmd(message): pass\n")
+    };
+    fs::write(plugins.join("first.py"), source("before")).unwrap();
+    fs::write(plugins.join("second.py"), source("keep")).unwrap();
+    let mut worker = Worker::start(root.path());
+    let ready = worker.ready();
+    assert_eq!(ready["plugin_reconcile_all_v1"], true, "{ready}");
+    assert!(ready.get("issues").is_none(), "{ready}");
+    let find = |snapshot: &Value, owner: &str| -> Value {
+        snapshot["registrations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["plugin"] == owner && row["kind"] == "message")
+            .unwrap()
+            .clone()
+    };
+    let original = find(&ready, "first");
+    let original2 = find(&ready, "second");
+    let invoke = |id, row: &Value| {
+        json!({"type":"dispatch","id":id,
+        "plugin":row["plugin"],"handler":row["handler"],
+        "matched_prefix":",","matched_command":row["command"],"event":{
+            "id":id,"chat_id":-123,"sender_id":42,"outgoing":true,"kind":"message",
+            "text":format!(",{}", row["command"].as_str().unwrap())
+        }})
+    };
+    let plan = |id| json!({"type":"plugin_reconcile_all","id":id});
+    let commit = |id, token| json!({"type":"plugin_reconcile_all","id":id,"token":token});
+    let committed = |id, applied| {
+        json!({"type":"result","id":id,"actions":[],"stop":false,
+        "reconcile":{"phase":"committed","applied":applied}})
+    };
+    worker.send(invoke(1, &original));
+    assert_eq!(worker.receive()["type"], "result");
+    fs::write(plugins.join("first.py"), "def broken(").unwrap();
+    worker.send(plan(99));
+    let failure = worker.receive();
+    assert_eq!(failure["type"], "error", "{failure}");
+    worker.send(invoke(100, &original));
+    let surviving = worker.receive();
+    assert_eq!(surviving["type"], "result", "{surviving}");
+    assert_ne!(surviving["propagation"], "skipped");
+    fs::write(plugins.join("first.py"), source("after")).unwrap();
+    fs::write(plugins.join("extra.py"), source("extra")).unwrap();
+    worker.send(plan(2));
+    let prepared = worker.receive();
+    assert_eq!(prepared["reconcile"]["phase"], "planned", "{prepared}");
+    worker.send(commit(3, 123));
+    assert_eq!(worker.receive(), committed(3, false));
+    worker.send(plan(4));
+    let prepared = worker.receive();
+    assert_eq!(prepared["reconcile"]["phase"], "planned", "{prepared}");
+    // Admission to an old callback invalidates this exact global plan,
+    // even when the callback has completed by the time commit arrives.
+    worker.send(invoke(5, &original2));
+    assert_eq!(worker.receive()["type"], "result");
+    worker.send(commit(6, 4));
+    assert_eq!(worker.receive(), committed(6, false));
+    worker.send(plan(7));
+    let prepared = worker.receive();
+    let table = &prepared["reconcile"]["snapshot"];
+    let first = find(table, "first");
+    let second = find(table, "second");
+    let extra = find(table, "extra");
+    assert_ne!(first["handler"], original["handler"]);
+    assert_ne!(second["handler"], original2["handler"]);
+    assert_eq!(first["command"], "after");
+    assert_eq!(second["command"], "keep");
+    worker.send(commit(8, 7));
+    assert_eq!(worker.receive(), committed(8, true));
+    for (id, row) in [(9, &original), (10, &original2)] {
+        worker.send(invoke(id, row));
+        assert_eq!(worker.receive()["propagation"], "skipped");
+    }
+    for (id, row) in [(11, &first), (12, &second), (13, &extra)] {
+        worker.send(invoke(id, row));
+        let result = worker.receive();
+        assert_eq!(result["type"], "result", "{result}");
+        assert_ne!(result["propagation"], "skipped", "{result}");
+    }
+    worker.close();
+}

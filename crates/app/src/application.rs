@@ -5,6 +5,7 @@ pub(crate) mod backup;
 mod framework;
 mod progress;
 mod reconcile;
+mod global_reload;
 use reconcile::Activation;
 #[cfg(test)]
 mod status_tests;
@@ -86,6 +87,27 @@ fn check_repair_issues(
         );
     }
     Ok(())
+}
+
+fn builtin_rows(language: &pagermaid_services::i18n::Catalog) -> Vec<Value> {
+    let mut registrations = Builtins::registrations_for(language);
+    registrations.extend(crate::user_commands::registrations_for(language));
+    let mut apt_rows = apt::registrations();
+    for row in &mut apt_rows {
+        if row["handler"] == "reload" && row["parent"].is_null() {
+            row["description"] = language
+                .text(
+                    "reload_des",
+                    "Reload all plugins, or reload one installed plugin.",
+                )
+                .into();
+        }
+    }
+    registrations.extend(apt_rows);
+    registrations.extend(backup::registrations());
+    registrations.push(update::registration());
+    registrations.extend(system::registrations(language));
+    registrations
 }
 
 struct Generation {
@@ -307,6 +329,7 @@ impl Runtime {
         } else {
             WorkerStartup::Initial
         };
+        let proof_before = global_reload::proof(self.root(), false).await;
         let partial = !matches!(mode, Loading::Strict);
         let worker = if self.instance.has_legacy_plugins()? {
             match self.instance.worker(self.explicit_worker.as_deref()) {
@@ -344,23 +367,7 @@ impl Runtime {
         // during reload, and custom YAML is decoded only once per generation.
         let services = self.builtins.services().clone();
         let language = tokio::task::spawn_blocking(move || services.language()).await??;
-        let mut registrations = Builtins::registrations_for(&language);
-        registrations.extend(crate::user_commands::registrations_for(&language));
-        let mut apt_rows = apt::registrations();
-        for row in &mut apt_rows {
-            if row["handler"] == "reload" && row["parent"].is_null() {
-                row["description"] = language
-                    .text(
-                        "reload_des",
-                        "Reload all plugins, or reload one installed plugin.",
-                    )
-                    .into();
-            }
-        }
-        registrations.extend(apt_rows);
-        registrations.extend(backup::registrations());
-        registrations.push(update::registration());
-        registrations.extend(system::registrations(&language));
+        let mut registrations = builtin_rows(&language);
         for registration in extensions.registrations() {
             let name = registration["plugin"]
                 .as_str()
@@ -389,6 +396,10 @@ impl Runtime {
                 .reload_phase(ReloadPhase::Reloaded)
                 .await
                 .context("activate replacement legacy plugins")?;
+        }
+        let proof_after = global_reload::proof(self.root(), false).await;
+        if proof_before.is_some() && proof_before == proof_after {
+            *next.extensions.global_proof.lock().unwrap_or_else(|e|e.into_inner()) = proof_after;
         }
         // Each packet retains one generation. In-flight callbacks finish with their original bindings.
         let previous = self.current.write().await.replace(next);

@@ -620,7 +620,7 @@ impl Apt<'_> {
     ) -> Result<Option<FormattedText>> {
         let result = match (handler, args) {
             ("reload", []) => {
-                self.runtime.load_locked().await?;
+                self.runtime.reload_all_command_locked().await?;
                 self.text("reload_all_success", "Reloaded {count} handlers.")
                     .replace("{count}", &self.runtime.registered().await.len().to_string())
                     .into()

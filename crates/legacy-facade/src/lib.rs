@@ -75,5 +75,24 @@ pub fn commit_reconcile(runtime: &Bound<'_, PyAny>, plan: &Bound<'_, PyAny>) -> 
     )
 }
 
+pub fn prepare_reconcile_all(runtime: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>> {
+    imports::prepare_reconcile_all(runtime.downcast::<registration::Facade>()?)
+}
+pub fn reconcile_all_snapshot(
+    runtime: &Bound<'_, PyAny>,
+    plan: &Bound<'_, PyAny>,
+) -> PyResult<serde_json::Value> {
+    imports::reconcile_all_snapshot(
+        runtime.downcast::<registration::Facade>()?,
+        plan.downcast::<imports::GlobalReconcilePlan>()?,
+    )
+}
+pub fn commit_reconcile_all(runtime: &Bound<'_, PyAny>, plan: &Bound<'_, PyAny>) -> PyResult<bool> {
+    imports::commit_reconcile_all(
+        runtime.downcast::<registration::Facade>()?,
+        plan.downcast::<imports::GlobalReconcilePlan>()?,
+    )
+}
+
 #[cfg(test)]
 mod tests;

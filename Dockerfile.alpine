@@ -52,9 +52,14 @@ USER root
 RUN apk add --no-cache python3 py3-pip tzdata
 COPY --from=build-legacy /release/ /opt/rustmaid/
 ENV VIRTUAL_ENV=/opt/rustmaid/venv
+# pip already compiles the read-only base image venv. Avoid two wheels
+# claiming the same cache paths there; keep every original dependency hash.
+# The complete lock and its checked caches remain in /opt for managed updates.
 RUN python3 -m venv "$VIRTUAL_ENV" \
+    && grep -v '^rustmaid_sdk_bytecode==' /opt/rustmaid/legacy/requirements.txt > /tmp/rustmaid-venv.lock \
     && "$VIRTUAL_ENV/bin/python" -m pip install --no-cache-dir --no-index --only-binary=:all: --require-hashes \
-       --find-links=/opt/rustmaid/legacy/wheels -r /opt/rustmaid/legacy/requirements.txt \
+       --find-links=/opt/rustmaid/legacy/wheels -r /tmp/rustmaid-venv.lock \
+    && rm -f /tmp/rustmaid-venv.lock \
     && /opt/rustmaid/bin/pagermaid-legacy-host --version
 ENV PATH="/opt/rustmaid/venv/bin:${PATH}" \
     RUSTMAID_LEGACY_DEPS=.rustmaid-python/musl

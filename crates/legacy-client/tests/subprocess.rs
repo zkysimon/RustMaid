@@ -57,6 +57,11 @@ fn main() {
                 plugin_reconcile(),
             )
             .await;
+            case(
+                "global reconcile receipt fencing and cancellation",
+                plugin_reconcile_all(),
+            )
+            .await;
             case("duplex dispatch, RPC and fragmented frames", duplex()).await;
             case(
                 "matched alias and conversation observation",
@@ -254,6 +259,71 @@ async fn plugin_reconcile() {
             mode,
             "reconcile-wrong-token" | "reconcile-commit-malformed" | "reconcile-abandon"
         ) {
+            assert!(client.dispatch("plugin", "after", &event(1)).await.is_ok());
+        }
+        client.shutdown().await.unwrap();
+    }
+}
+
+async fn plugin_reconcile_all() {
+    let old_root = root("ready-file");
+    std::fs::write(
+        old_root.path().join("ready.json"),
+        b"{\"type\":\"ready\",\"registrations\":[]}\n",
+    )
+    .unwrap();
+    let old = start(&old_root, limits(), unused).await.unwrap();
+    assert!(old.plan_reconcile_all().await.unwrap().is_none());
+    assert!(!old.commit_reconcile_all().await.unwrap());
+    old.shutdown().await.unwrap();
+    for mode in [
+        "global-agree",
+        "global-reject",
+        "global-error",
+        "global-unsupported",
+        "global-malformed",
+        "global-abandon",
+        "global-scope",
+    ] {
+        let setup = root(mode);
+        let client = start(&setup, limits(), unused).await.unwrap();
+        let planned = client.plan_reconcile_all().await;
+        match mode {
+            "global-error" => {
+                assert!(matches!(planned, Err(ClientError::Remote(_))));
+                assert!(!client.commit_reconcile_all().await.unwrap());
+            }
+            "global-unsupported" => {
+                assert!(planned.unwrap().is_none());
+                assert!(!client.commit_reconcile_all().await.unwrap());
+            }
+            _ => {
+                assert!(planned.unwrap().unwrap().registrations.is_empty());
+                if mode == "global-scope" {
+                    assert!(!client.commit_reconcile("plugin").await.unwrap());
+                    assert!(!client.commit_reconcile_all().await.unwrap());
+                } else if mode == "global-abandon" {
+                    let clone = client.clone();
+                    let commit = tokio::spawn(async move { clone.commit_reconcile_all().await });
+                    while !setup.path().join("commit_received").exists() {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                    commit.abort();
+                    assert!(commit.await.unwrap_err().is_cancelled());
+                    assert!(client.is_closed());
+                } else {
+                    let receipt = client.commit_reconcile_all().await;
+                    if mode == "global-malformed" {
+                        assert!(receipt.is_err());
+                        assert!(client.is_closed());
+                    } else {
+                        assert_eq!(receipt.unwrap(), mode == "global-agree");
+                        assert!(!client.commit_reconcile_all().await.unwrap());
+                    }
+                }
+            }
+        }
+        if !matches!(mode, "global-abandon" | "global-malformed") {
             assert!(client.dispatch("plugin", "after", &event(1)).await.is_ok());
         }
         client.shutdown().await.unwrap();

@@ -162,7 +162,7 @@ fn routes(tag: &str, assets: Files, digests: bool) -> Routes {
     let versions = json!([
         {"tag_name":"v-draft","draft":true,"assets":[],"target_commitish":"main"},
         {"tag_name":"unrelated","draft":false,"assets":[],"target_commitish":"main"},
-        {"tag_name":tag,"draft":false,"prerelease":true,"target_commitish":"main","assets":list}
+        {"tag_name":tag,"draft":false,"prerelease":true,"published_at":"2026-12-23T11:05:00Z","target_commitish":"main","assets":list}
     ]);
     routes.insert(
         format!("{API}/releases?per_page=30&page=1"),
@@ -306,6 +306,96 @@ async fn prepare_reuse_force_and_recheck_all_cached_bytes() {
             .count(),
         1
     );
+}
+
+fn release_row(tag:&str,stamp:&str,pre:bool)->Value {
+    json!({"tag_name":tag,"draft":false,"prerelease":pre,
+        "target_commitish":"main","published_at":stamp,"assets":[]})
+}
+
+#[tokio::test]
+async fn publication_order_beats_api_order_and_reaches_next_page() -> Result<()> {
+    let first = format!("{API}/releases?per_page=30&page=1");
+    let second = format!("{API}/releases?per_page=30&page=2");
+    let mut page = vec![
+        release_row("build-cccccccccccc","2026-12-23T01:22:00Z",true),
+        release_row("build-c19f4f3fc377","2026-12-23T11:05:00Z",true),
+        release_row("build-b1181dd46daa","2026-12-23T02:05:00Z",true),
+        release_row("v9.0.0","2026-12-22T00:00:00Z",false),
+    ];
+    // A full page must not be mistaken for the end of the feed.
+    for i in 0..26 {
+        page.push(release_row(&format!("unrelated-{i}"),"2026-12-31T00:00:00Z",false));
+    }
+    let newer = release_row("v2.0.0","2026-12-23T12:00:00Z",false);
+    let tie = release_row("build-eeeeeeeeeeee","2026-12-23T12:00:00Z",true);
+    for tail in [vec![tie.clone(),newer.clone()],vec![newer.clone(),tie.clone()]] {
+        let routes = Routes::from([(first.clone(),serde_json::to_vec(&page)?),
+            (second.clone(),serde_json::to_vec(&tail)?)]);
+        let server = Server::new(routes).await;
+        assert_eq!(server.github.latest().await?.tag,"v2.0.0");
+    }
+    page.truncate(4);
+    let server = Server::new(Routes::from([(first,serde_json::to_vec(&page)?)] )).await;
+    assert_eq!(server.github.latest().await?.tag,"build-c19f4f3fc377");
+    Ok(())
+}
+
+#[tokio::test]
+async fn ambiguous_or_truncated_release_feed_refuses_to_guess() -> Result<()> {
+    let first = format!("{API}/releases?per_page=30&page=1");
+    let good = release_row(TAG,"2026-12-23T11:05:00Z",true);
+    for malformed in [Value::Null, json!("2026-02-30T11:05:00Z"), json!("invalid")] {
+        let bad = json!({"tag_name":"v2.0.0","draft":false,"published_at":malformed,
+            "target_commitish":"main","assets":[]});
+        let server = Server::new(Routes::from([(first.clone(),serde_json::to_vec(&[good.clone(),bad])?)])).await;
+        assert!(server.github.latest().await.err().unwrap().to_string().contains("publication"));
+    }
+    let server = Server::new(Routes::from([(first.clone(),serde_json::to_vec(&[good.clone(),good.clone()])?)])).await;
+    assert!(server.github.latest().await.err().unwrap().to_string().contains("duplicate"));
+    let mut routes = Routes::new();
+    for page in 1..=20 {
+        let rows = (0..30).map(|n| release_row(&format!("v{page}.{n}"),"2026-12-23T11:05:00Z",false)).collect::<Vec<_>>();
+        routes.insert(format!("{API}/releases?per_page=30&page={page}"),serde_json::to_vec(&rows)?);
+    }
+    let server = Server::new(routes).await;
+    assert!(server.github.latest().await.err().unwrap().to_string().contains("bounded scan"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn verified_release_ancestry_prevents_downgrade_even_with_force() -> Result<()> {
+    let target = Target::host()?;
+    let (_work,base) = install();
+    stdfs::write(base.join("RELEASE-INFO.json"), info(target,false,OTHER))?;
+    let cmp = format!("{API}/compare/{OTHER}...{COMMIT}?per_page=1&page=1");
+    let path = format!("{API}/releases?per_page=30&page=1");
+    let tagref = format!("{API}/git/ref/tags/{TAG}");
+    let mut responses = Routes::from([
+        (path,serde_json::to_vec(&[release_row(TAG,"2026-12-23T11:05:00Z",true)])?),
+        (tagref,serde_json::to_vec(&json!({"ref":format!("refs/tags/{TAG}"),"object":{"type":"commit","sha":COMMIT}}))?),
+    ]);
+    for (status,ahead,behind,merge) in [
+        ("behind",0,1,COMMIT),("diverged",1,1,COMMIT),("ahead",1,0,COMMIT),
+    ] {
+        responses.insert(cmp.clone(),serde_json::to_vec(&json!({"status":status,"ahead_by":ahead,"behind_by":behind,
+            "base_commit":{"sha":OTHER},"merge_base_commit":{"sha":merge}}))?);
+        let server = Server::new(responses.clone()).await;
+        for force in [false,true] {
+            let error = prepare_from(&server.github,&base,&base,target,false,force).await.unwrap_err();
+            assert!(format!("{error:#}").contains("refusing automatic downgrade"), "{error:#}");
+        }
+    }
+    responses.insert(cmp,serde_json::to_vec(&json!({"status":"ahead","ahead_by":1,"behind_by":0,
+        "base_commit":{"sha":OTHER},"merge_base_commit":{"sha":OTHER}}))?);
+    let server = Server::new(responses).await;
+    server.github.ensure_forward(OTHER,COMMIT).await?;
+    server.github.ensure_forward(OTHER,OTHER).await?;
+    // The correct future release reaches manifest integrity validation, not
+    // an earlier release or an archive supplied by an unverified feed row.
+    let error = prepare_from(&server.github,&base,&base,target,false,false).await.unwrap_err();
+    assert!(format!("{error:#}").contains("missing SHA256SUMS"),"{error:#}");
+    Ok(())
 }
 
 #[tokio::test]
@@ -694,7 +784,78 @@ async fn packaged_server(
         )
         .unwrap(),
     );
+    for previous in [COMMIT, OTHER].into_iter().filter(|p| *p != commit) {
+        responses.insert(
+            format!("{API}/compare/{previous}...{commit}?per_page=1&page=1"),
+            serde_json::to_vec(&json!({"status":"ahead","ahead_by":1,"behind_by":0,
+                "base_commit":{"sha":previous},"merge_base_commit":{"sha":previous}})).unwrap(),
+        );
+    }
     Server::new(responses).await
+}
+
+// Independent CPython reader for PEP 552 source hashes. No SDK imports,
+// marshalled payload execution or pip/site startup are needed to check them.
+fn verify_sdk_bytecode(site: &Path) -> Result<PathBuf> {
+    let python = std::env::var_os("PYO3_PYTHON")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("VIRTUAL_ENV").map(|root| {
+                PathBuf::from(root).join(if cfg!(windows) {
+                    "Scripts/python.exe"
+                } else {
+                    "bin/python"
+                })
+            })
+        })
+        .or_else(|| {
+            std::env::var_os("PYTHONHOME").map(|root| {
+                PathBuf::from(root).join(if cfg!(windows) {
+                    "python.exe"
+                } else {
+                    "bin/python3.10"
+                })
+            })
+        })
+        .unwrap_or_else(|| {
+            PathBuf::from(if cfg!(windows) {
+                "python.exe"
+            } else {
+                "python3.10"
+            })
+        });
+    let output = std::process::Command::new(python)
+        .args([
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            r#"
+import importlib.util, pathlib, struct, sys
+root = pathlib.Path(sys.argv[1])
+for project in ('pyrogram', 'telethon'):
+    sources = sorted((root / project).rglob('*.py'))
+    assert sources, project
+    expected = {pathlib.Path(importlib.util.cache_from_source(str(p))) for p in sources}
+    actual = set((root / project).rglob('*.pyc'))
+    assert actual == expected, (project, len(actual), len(expected))
+    for source in sources:
+        cache = pathlib.Path(importlib.util.cache_from_source(str(source)))
+        data = cache.read_bytes()
+        assert len(data) > 16 and data[:4] == importlib.util.MAGIC_NUMBER, cache
+        assert struct.unpack('<I', data[4:8])[0] == 3, cache
+        assert data[8:16] == importlib.util.source_hash(source.read_bytes()), cache
+print(next((root / 'pyrogram').rglob('*.pyc')))
+"#,
+        ])
+        .arg(site)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "check packaged bytecode: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(PathBuf::from(std::str::from_utf8(&output.stdout)?.trim()))
 }
 
 /// Offline integration with actual host binaries and the matching wheelhouse.
@@ -716,6 +877,7 @@ async fn real_packaged_legacy_release() -> Result<()> {
     }
     legacy.retain(|name, _| !name.starts_with("legacy/wheels/"));
     let mut lock = String::new();
+    let mut companion = None;
     for entry in stdfs::read_dir(wheelhouse).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().unwrap();
@@ -723,11 +885,17 @@ async fn real_packaged_legacy_release() -> Result<()> {
             continue;
         };
         let bytes = stdfs::read(entry.path()).unwrap();
-        lock.push_str(&format!(
-            "{package}=={version} --hash=sha256:{}\n",
-            sha(&bytes)
-        ));
-        legacy.insert(format!("legacy/wheels/{name}"), bytes);
+        let pin = format!("{package}=={version} --hash=sha256:{}\n", sha(&bytes));
+        let path = format!("legacy/wheels/{name}");
+        if package == "rustmaid_sdk_bytecode" || package == "rustmaid-sdk-bytecode" {
+            ensure!(
+                companion.replace((path, bytes, pin)).is_none(),
+                "duplicate bytecode companion"
+            );
+        } else {
+            lock.push_str(&pin);
+            legacy.insert(path, bytes);
+        }
     }
     let (_work, base) = install();
     // Production derives a canonical root from current_exe (verbatim disk path on Windows).
@@ -752,6 +920,18 @@ async fn real_packaged_legacy_release() -> Result<()> {
     let receipt = stdfs::read(layer.join("layer.json")).unwrap();
     assert!(layer.join("site-packages/pyrogram").is_dir());
     assert!(layer.join("site-packages/telethon").is_dir());
+    if companion.is_some() {
+        for module in ["pyrogram", "telethon"] {
+            assert!(
+                !layer
+                    .join("site-packages")
+                    .join(module)
+                    .join("__pycache__")
+                    .exists(),
+                "old managed release gained unexpected bytecode"
+            );
+        }
+    }
     let worker = directory.join(target.binary(true));
     assert_eq!(
         legacy_site_packages(&worker, target.abi())?,
@@ -795,6 +975,14 @@ async fn real_packaged_legacy_release() -> Result<()> {
     *lock = std::str::from_utf8(lock)?
         .replace(&old_hash, &new_hash)
         .into_bytes();
+    let has_companion = companion.is_some();
+    if let Some((path, bytes, pin)) = companion {
+        legacy.insert(path, bytes);
+        legacy
+            .get_mut("legacy/requirements.txt")
+            .unwrap()
+            .extend_from_slice(pin.as_bytes());
+    }
     let next_server = packaged_server(target, "v2", OTHER, &mut core, &mut legacy).await;
     let Prepared::Ready {
         directory: next, ..
@@ -808,8 +996,27 @@ async fn real_packaged_legacy_release() -> Result<()> {
         .join("site-packages");
     assert_eq!(
         legacy_site_packages(&next.join(target.binary(true)), target.abi())?,
-        Some(next_site)
+        Some(next_site.clone())
     );
+    let cache = if has_companion {
+        let cache = verify_sdk_bytecode(&next_site)?;
+        let receipt_path = next_site.parent().unwrap().join("layer.json");
+        let second_receipt = stdfs::read(&receipt_path)?;
+        let second_time = stdfs::metadata(&receipt_path)?.modified()?;
+        assert_eq!(
+            prepare_from(&next_server.github, &base, &next, target, true, true).await?,
+            Prepared::Ready {
+                tag: "v2".into(),
+                commit: OTHER.into(),
+                directory: next.clone()
+            }
+        );
+        assert_eq!(stdfs::read(&receipt_path)?, second_receipt);
+        assert_eq!(stdfs::metadata(&receipt_path)?.modified()?, second_time);
+        Some(cache)
+    } else {
+        None
+    };
     assert_eq!(stdfs::read(layer.join("layer.json"))?, receipt);
     assert_eq!(
         legacy_site_packages(&worker, target.abi())?,
@@ -817,6 +1024,18 @@ async fn real_packaged_legacy_release() -> Result<()> {
     );
     drop(next_server);
 
+    // The old release remains selectable after activating the new revision;
+    // bytecode tampering is covered by the existing complete receipt.
+    if let Some(cache) = cache {
+        let genuine = stdfs::read(&cache)?;
+        let mut changed = genuine.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        stdfs::write(&cache, changed)?;
+        assert!(legacy_site_packages(&next.join(target.binary(true)), target.abi()).is_err());
+        assert!(legacy_site_packages(&worker, target.abi())?.is_some());
+        stdfs::write(&cache, genuine)?;
+        assert!(legacy_site_packages(&next.join(target.binary(true)), target.abi())?.is_some());
+    }
     // Publish a real wheel under a false version with a matching filename, pin
     // and archive hash. pip must reject its incompatible internal Version.
     let sdk_version = archive::wheel(sdk_path.rsplit('/').next().unwrap())

@@ -135,6 +135,7 @@ impl Generation {
             );
             registrations.push(row);
         }
+        self.extensions.invalidate_global_proof();
         Ok(Arc::new(Self {
             worker_updates: self.worker_updates.clone(),
             active_packets: self.active_packets.clone(),

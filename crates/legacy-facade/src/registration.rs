@@ -156,6 +156,51 @@ impl Facade {
         Ok(Some((target, rows)))
     }
 
+    pub(crate) fn globally_passive_routes(
+        &self,
+        py: Python<'_>,
+        expected: &std::collections::BTreeMap<String, Vec<(String, String)>>,
+    ) -> PyResult<bool> {
+        let mut observed = HashSet::new();
+        for row in self.entries.bind(py) {
+            let id: String = row.get_item("plugin")?.extract()?;
+            let (command, kind): (Option<String>, String) = (
+                row.get_item("command")?.extract()?,
+                row.get_item("kind")?.extract()?,
+            );
+            let Some(command) = command else {
+                return Ok(false);
+            };
+            let Some(profile) = expected.get(&id) else {
+                return Ok(false);
+            };
+            if !profile.contains(&(command.clone(), kind.clone()))
+                || !observed.insert((id.clone(), command, kind))
+            {
+                return Ok(false);
+            }
+            let Some(route) = self
+                .callbacks
+                .bind(py)
+                .get_item((id.as_str(), row.get_item("handler")?))?
+            else {
+                return Ok(false);
+            };
+            if route.is_none() {
+                return Ok(false);
+            }
+            let route = route.downcast::<Route>()?.borrow();
+            if route.registered_by.is_some()
+                || route.raw_pyro
+                || route.options.is_none()
+                || (row.get_item("dialect")?.eq("pyro")? && route.checker.is_some())
+            {
+                return Ok(false);
+            }
+        }
+        Ok(observed.len() == expected.values().map(Vec::len).sum::<usize>())
+    }
+
     pub fn loader(&self) -> PyResult<&crate::imports::Loader> {
         self.loader
             .as_ref()
