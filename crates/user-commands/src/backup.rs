@@ -4,7 +4,7 @@ use pagermaid_model::{direct_saved_message, Event};
 
 use crate::{peer::marked, Command, Host};
 
-fn ordinary_owner_text(m: &t::Message, owner: i64, text: &str) -> bool {
+pub(super) fn ordinary_owner_text(m: &t::Message, owner: i64, text: &str) -> bool {
     (m.out || direct_saved_message(m, owner))
         && m.message == text
         && !m.post

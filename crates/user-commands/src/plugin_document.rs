@@ -64,8 +64,29 @@ fn document(message: &t::Message, python_only: bool) -> Option<(&t::Document, &s
         .then_some((doc, filename))
 }
 
-/// Read only the owner's message or its same-conversation reply. The parent uses
-/// these bounded bytes solely to compare against a configured catalog artifact.
+/// Only a new, explicit text reply can authorize installing a standalone file.
+/// A caption, edited command or synthetic reply ID may still select a verified
+/// package, but must never authorize running arbitrary document bytes.
+pub fn original_package_reply(event: &Event, host: &dyn Host) -> Result<bool> {
+    let cmd = Command {
+        event,
+        host,
+        lang: Default::default(),
+    };
+    let Some(owner) = cmd.self_id() else {
+        return Ok(false);
+    };
+    Ok(event.kind == "message"
+        && event.outgoing
+        && event.sender_id == owner
+        && cmd.original_message()?.is_some_and(|message| {
+            message.edit_date.is_none()
+                && crate::backup::ordinary_owner_text(&message, owner, &event.text)
+        })
+        && cmd.reply_id()?.is_some())
+}
+
+/// Read only the owner's message or its same-conversation reply.
 pub async fn read_package_document(
     event: &Event,
     host: &dyn Host,

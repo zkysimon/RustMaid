@@ -23,8 +23,8 @@ pub use backup::{confirm_backup_command, original_saved_text};
 pub use message::{complete_restart_receipt, complete_saved_restart, RestartBody, RestartDialog};
 pub use peer::sudo_reply_target;
 pub use plugin_document::{
-    is_package_component, package_document_stem, read_package_document, read_plugin_document,
-    send_package_document, send_plugin_document, send_titled_package_document,
+    is_package_component, original_package_reply, package_document_stem, read_package_document,
+    read_plugin_document, send_package_document, send_plugin_document, send_titled_package_document,
 };
 pub use system_log::LogChat;
 

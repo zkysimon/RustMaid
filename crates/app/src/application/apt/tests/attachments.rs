@@ -155,6 +155,7 @@ fn command_event(id: i32, group: bool) -> Event {
     if group {
         event.chat_id = -7;
         original.peer_id = t::PeerChat { chat_id: 7 }.into();
+        original.from_id = Some(t::PeerUser { user_id: 42 }.into());
         let update: e::Update = t::UpdateNewMessage {
             message: original.into(),
             pts: 1,
@@ -167,7 +168,7 @@ fn command_event(id: i32, group: bool) -> Event {
 }
 
 #[test]
-fn private_preview_requires_an_original_direct_new_saved_message() {
+fn private_transport_requires_an_original_direct_new_saved_message() {
     let (mut event, mut original) = fixture::packet(13, "-apt install", Some(10));
     assert_eq!(saved_attachment_owner(&event), Some(42));
     original.from_id = Some(t::PeerUser { user_id: 17 }.into());
@@ -185,6 +186,29 @@ fn private_preview_requires_an_original_direct_new_saved_message() {
     assert_eq!(saved_attachment_owner(&command_event(13, true)), None);
 }
 
+#[test]
+fn only_original_owner_replies_can_introduce_a_manual_plugin() -> Result<()> {
+    let rpc = Mock::default();
+    let host = crate::user_commands::Managed(&rpc);
+    let allowed = |event: &Event| pagermaid_user_commands::original_package_reply(event, &host);
+    for group in [true, false] {
+        let mut event = command_event(13, group);
+        assert!(allowed(&event)?);
+        event.sender_id = 77;
+        assert!(!allowed(&event)?);
+        event.sender_id = 42;
+        event.kind = "edited".to_owned();
+        assert!(!allowed(&event)?);
+    }
+    let (mut event, _) = fixture::packet(13, "-apt install", None);
+    event.raw.as_mut().unwrap()["reply_to_message_id"] = json!(10);
+    assert!(!allowed(&event)?);
+    let mut event = command_event(13, false);
+    event.text = "-apt install other".to_owned();
+    assert!(!allowed(&event)?);
+    Ok(())
+}
+
 async fn setup() -> Result<(tempfile::TempDir, String, tokio::task::JoinHandle<()>)> {
     let dir = tempfile::tempdir()?;
     let (base, server) = serve(|path| {
@@ -200,18 +224,121 @@ async fn setup() -> Result<(tempfile::TempDir, String, tokio::task::JoinHandle<(
 }
 
 #[tokio::test]
-async fn unapproved_attachment_dispatch_previews_only_in_saved_messages_and_never_installs(
-) -> Result<()> {
+async fn owner_reply_installs_the_checked_file_without_a_local_source() -> Result<()> {
+    for (group, bytes, expected) in [
+        (false, MODIFY, Dialect::Modify),
+        (true, PYRO, Dialect::Pyro),
+        (true, UNKNOWN, Dialect::Pyro),
+    ] {
+        let (dir, _base, server) = setup().await?;
+        let rpc = Arc::new(DocumentHost::new("private.py", bytes, group));
+        let runtime = Runtime::open(Instance::open(dir.path())?, None, rpc)?;
+        let event = command_event(13, group);
+        let apt = Apt {
+            runtime: &runtime,
+            catalog: Catalog::new(dir.path())?,
+            lang: Language::default(),
+            event: &event,
+            prefix: "-",
+            spelling: "apt",
+        };
+        let reply = apt.install_document().await?;
+        assert!(reply.as_str().contains("installed"));
+        assert!(!dir.path().join("packages").exists());
+        let (plugin, installed) = apt.catalog.installed_file("private").await?;
+        assert_eq!(installed, bytes);
+        assert_eq!(plugin.dialect, Some(expected));
+        assert!(plugin.status && plugin.origin.unwrap().url.is_none());
+        assert!(pagermaid_catalog::local_versions(dir.path())?.is_empty());
+        apt.install_snapshot("private.py", b"pass\n".to_vec()).await?;
+        assert_eq!(fs::read(dir.path().join("plugins/private.py"))?, b"pass\n");
+        apt.change_local("private", "apt.remove").await?;
+        assert!(!dir.path().join("plugins/private.py").exists());
+        server.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reply_replaces_a_disabled_distribution_without_touching_the_original() -> Result<()> {
     let (dir, _base, server) = setup().await?;
-    for (group, bytes, expect_preview) in [
-        (false, MODIFY, true),
-        (false, PYRO, true),
-        (false, UNKNOWN, true),
-        (false, BROKEN, true),
+    let root = dir.path();
+    let rpc = Arc::new(DocumentHost::new("private.py", PYRO, true));
+    let runtime = Runtime::open(Instance::open(root)?, None, rpc)?;
+    let event = command_event(13, true);
+    let apt = Apt {
+        runtime: &runtime,
+        catalog: Catalog::new(root)?,
+        lang: Language::default(),
+        event: &event,
+        prefix: "-",
+        spelling: "apt",
+    };
+    let source = root.join("packages/private.py");
+    fs::create_dir(root.join("packages"))?;
+    fs::write(&source, MODIFY)?;
+    let offer = local_apt::lookup(root, "private")?.unwrap();
+    local_apt::stage(root, &offer, false)?.accept();
+    apt.change_local("private", "apt.disable").await?;
+    assert!(local_apt::managed_names(root)?.contains("private"));
+    apt.install_document().await?;
+    assert_eq!(fs::read(&source)?, MODIFY);
+    assert_eq!(fs::read(root.join("plugins/private.py.disabled"))?, PYRO);
+    assert!(!root.join("plugins/private.py").exists());
+    assert!(!local_apt::managed_names(root)?.contains("private"));
+    let (plugin, _) = apt.catalog.installed_file("private").await?;
+    assert!(!plugin.status && !plugin.installed);
+    assert_eq!(plugin.dialect, Some(Dialect::Pyro));
+    assert!(available::update_candidates(root, &apt.catalog)
+        .await?
+        .is_empty());
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_reply_replacement_restores_the_local_file_and_receipt() -> Result<()> {
+    let (dir, _base, server) = setup().await?;
+    let root = dir.path();
+    let rpc = Arc::new(DocumentHost::new("private.py", BROKEN, false));
+    let worker = root.join("missing-worker");
+    let runtime = Runtime::open(Instance::open(root)?, Some(&worker), rpc.clone())?;
+    runtime.start_plugins().await?;
+    let source = root.join("private.py");
+    fs::write(&source, MODIFY)?;
+    let offer = local_apt::Offer::from_path(&source)?;
+    local_apt::stage(root, &offer, false)?.accept();
+    fs::remove_file(source)?;
+    runtime.dispatch(command_event(13, false)).await?;
+    assert_eq!(
+        rpc.actions.lock().unwrap()[0].text,
+        failure_notice("apt.install")
+    );
+    assert_eq!(fs::read(root.join("plugins/private.py"))?, MODIFY);
+    assert_eq!(
+        local_apt::installed_version(root, "private")?,
+        Some(offer.version)
+    );
+    assert!(!root.join("data/plugin_catalog_sources.json").exists());
+    assert!(!root.join("data/plugin_dialects.json").exists());
+    runtime.close_plugins().await?;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn attachment_dispatch_rejects_risky_code_and_rolls_back_failed_activation() -> Result<()> {
+    let (dir, _base, server) = setup().await?;
+    let missing = dir.path().join("missing-worker");
+    for (group, bytes, rejected) in [
+        (false, &b"exec(private_payload)\n"[..], true),
+        (true, b"import os\nos.system(private_payload)\n", true),
+        (true, b"def invalid(:", true),
+        (false, BROKEN, false),
         (true, MODIFY, false),
     ] {
         let rpc = Arc::new(DocumentHost::new("private.py", bytes, group));
-        let runtime = Runtime::open(Instance::open(dir.path())?, None, rpc.clone())?;
+        let runtime = Runtime::open(Instance::open(dir.path())?, Some(&missing), rpc.clone())?;
         runtime.start_plugins().await?;
         let mut non_owner = command_event(12, group);
         non_owner.sender_id = 77;
@@ -224,18 +351,19 @@ async fn unapproved_attachment_dispatch_previews_only_in_saved_messages_and_neve
             let [reply] = actions.as_slice() else {
                 bail!("expected one response")
             };
-            if expect_preview {
-                assert!(reply.text.contains(&format!("{:x}", Sha256::digest(bytes))));
-                assert!(reply.text.contains("packages/") && reply.text.contains("-apt install"));
+            if rejected {
+                assert!(reply.text.contains("high-risk"));
             } else {
-                assert!(reply.text.contains("Saved Messages") && !reply.text.contains("SHA-256"));
-                assert!(!reply.text.contains("Modify") && !reply.text.contains("private.py"));
+                assert_eq!(reply.text, failure_notice("apt.install"));
             }
+            assert!(!reply.text.contains("private_payload"));
+            assert!(!reply.text.contains("missing-worker"));
             assert!(!reply.text.contains("fixture private import failure"));
-            assert!(!reply.text.contains("Modify") && !reply.text.contains("Pyro"));
         }
         assert!(runtime.issues().await.is_empty());
         assert!(!dir.path().join("plugins/private.py").exists());
+        assert!(!dir.path().join("data/plugin_catalog_sources.json").exists());
+        assert!(!dir.path().join("data/plugin_dialects.json").exists());
         assert!(!dir.path().join("packages").exists());
         assert!(pagermaid_catalog::local_versions(dir.path())?.is_empty());
         runtime.close_plugins().await?;
@@ -275,26 +403,31 @@ async fn telegram_rejects_an_install_with_a_backend_prefix_before_changing_the_b
 
 #[tokio::test]
 #[ignore = "requires a real pagermaid-legacy-host and its pinned Python SDK environment"]
-async fn local_approval_preserves_document_identity_both_legacy_sdks_and_activation_rollback(
+async fn reply_install_preserves_document_identity_both_legacy_sdks_and_activation_rollback(
 ) -> Result<()> {
     let worker = PathBuf::from(
         std::env::var_os("PAGERMAID_TEST_LEGACY_HOST").context("select a built legacy host")?,
     );
-    for (bytes, local_bytes, name, expected_sdk) in [
-        (MODIFY, MODIFY, "private_modify", Some("modify")),
-        (PYRO, PYRO, "private_pyro", Some("pyro")),
-        (MODIFY, PYRO, "private_modify", None),
-        (BROKEN, BROKEN, "broken", None),
+    for (bytes, local_bytes, name, expected_sdk, group) in [
+        (MODIFY, None, "private_modify", Some("modify"), false),
+        (PYRO, None, "private_pyro", Some("pyro"), true),
+        (BROKEN, None, "broken", None, false),
+        (MODIFY, Some(MODIFY), "private_modify", Some("modify"), false),
+        (PYRO, Some(PYRO), "private_pyro", Some("pyro"), false),
+        (MODIFY, Some(PYRO), "private_modify", Some("modify"), false),
+        (BROKEN, Some(BROKEN), "broken", None, false),
     ] {
         let (dir, _base, server) = setup().await?;
         let filename = format!("{name}.py");
         let local = dir.path().join("packages").join(&filename);
-        fs::create_dir_all(local.parent().unwrap())?;
-        fs::write(&local, local_bytes)?;
-        let rpc = Arc::new(DocumentHost::new(&filename, bytes, false));
+        if let Some(source) = local_bytes {
+            fs::create_dir_all(local.parent().unwrap())?;
+            fs::write(&local, source)?;
+        }
+        let rpc = Arc::new(DocumentHost::new(&filename, bytes, group));
         let runtime = Runtime::open(Instance::open(dir.path())?, Some(&worker), rpc.clone())?;
         runtime.start_plugins().await?;
-        runtime.dispatch(command_event(13, false)).await?;
+        runtime.dispatch(command_event(13, group)).await?;
         let extension = dir.path().join("plugins").join(&filename);
         if let Some(dialect) = expected_sdk {
             assert_eq!(fs::read(&extension)?, bytes);
@@ -310,7 +443,7 @@ async fn local_approval_preserves_document_identity_both_legacy_sdks_and_activat
             assert!(!reply.contains("fixture private import failure"));
             assert!(!reply.contains("was installed"));
         }
-        assert_eq!(fs::read(&local)?, local_bytes);
+        assert_eq!(fs::read(&local).ok().as_deref(), local_bytes);
         assert!(runtime.issues().await.is_empty());
         runtime.close_plugins().await?;
         server.abort();
@@ -361,7 +494,7 @@ async fn catalog_backend_follows_verified_python_not_source_label_in_every_insta
     fs::write(root.join("data/config.yml"), format!(
         "git_source: '{base}/pyro/'\nplugin_sources:\n  pyro: '{base}/pyro/'\n  modify: '{base}/modify/'\n"
     ))?;
-    let rpc = Arc::new(DocumentHost::new("catalog_pyro.py", PYRO, false));
+    let rpc = Arc::new(DocumentHost::new("catalog_modify.py", UNKNOWN, false));
     let runtime = Runtime::open(instance, Some(&worker), rpc.clone())?;
     runtime.start_plugins().await?;
     let issue_free = || async {
@@ -371,7 +504,9 @@ async fn catalog_backend_follows_verified_python_not_source_label_in_every_insta
     runtime
         .dispatch(name_command(11, "-apt install catalog_modify"))
         .await?;
-    runtime.dispatch(command_event(13, false)).await?;
+    runtime
+        .dispatch(name_command(12, "-apt install catalog_pyro"))
+        .await?;
     issue_free().await;
     assert!(!root.join("packages").exists());
 
@@ -434,6 +569,16 @@ async fn catalog_backend_follows_verified_python_not_source_label_in_every_insta
         .unwrap()
         .text
         .contains("fixture private import failure"));
+    runtime.dispatch(command_event(16, false)).await?;
+    issue_free().await;
+    let (replacement, contents) = catalog.installed_file("catalog_modify").await?;
+    assert_eq!(contents, UNKNOWN);
+    assert!(!replacement.installed && replacement.origin.unwrap().url.is_none());
+    assert_eq!(replacement.dialect, Some(Dialect::Pyro));
+    assert!(runtime.registered().await.iter().any(|r| {
+        r["plugin"] == "catalog_modify" && r["dialect"] == "pyro"
+    }));
+    assert!(catalog.installed_file("catalog_pyro").await?.0.installed);
     runtime.close_plugins().await?;
     server.abort();
     Ok(())

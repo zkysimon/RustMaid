@@ -334,6 +334,8 @@ apt_parameters: "[list|update|search|show|status|install|remove|enable|disable|u
 apt_name: "RustMaid Plugins Manager"
 apt_processing: Installing plugins...
 apt_no_py: Something went wrong ~ Failed to get the plug-in file from the attachment.
+apt_attachment_unverified: "To install a standalone Python plugin, reply directly to its .py file with a new install command."
+apt_attachment_rejected: "Not installed. The Python file contains high-risk operations or could not be checked. Review the source first."
 apt_plugin: plugin
 apt_installed: installed
 apt_reboot: PagerMaid is reloading.

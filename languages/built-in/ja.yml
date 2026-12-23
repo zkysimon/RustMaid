@@ -334,6 +334,8 @@ apt_parameters: "[list|update|search|show|status|install|remove|enable|disable|u
 apt_name: "RustMaid Plugins Manager"
 apt_processing: Installing plugins...
 apt_no_py: Something went wrong ~ Failed to get the plug-in file from the attachment.
+apt_attachment_unverified: "単一ファイルの Python プラグインをインストールするには、.py ファイルに直接返信して新しいインストールコマンドを送信してください。"
+apt_attachment_rejected: "危険な操作が含まれているか、検査を完了できなかったため、インストールしませんでした。ソースコードを確認してください。"
 apt_plugin: plugin
 apt_installed: installed
 apt_reboot: PagerMaidはリロードされています。

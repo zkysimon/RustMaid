@@ -1,5 +1,5 @@
 //! Package documents identify distributions. Uploads contain only verified
-//! distribution files, and installation stages from the selected trusted source.
+//! distribution files. Catalog and archive installs require source matching.
 mod archive;
 mod artifact;
 mod privacy;

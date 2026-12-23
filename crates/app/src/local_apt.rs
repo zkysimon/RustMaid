@@ -431,6 +431,26 @@ pub(crate) fn stage(root: &Path, offer: &Offer, update: bool) -> Result<LocalCha
     LocalChange::publish(plugins, &before, &after)
 }
 
+/// A Telegram reply takes ownership of an installed file. Leave its bytes in
+/// place for the catalog transaction to replace and roll back, and retire only
+/// the old source receipt. Never modify the owner's original distribution.
+pub(crate) fn stage_detach_file(root: &Path, name: &str) -> Result<Option<LocalChange>> {
+    packages::valid_name(name)?;
+    let _guard = PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
+    let plugins = open_directory(&root.join("plugins"))?;
+    let Some((record, bytes)) = Receipt::read(&plugins, name)? else {
+        return Ok(None);
+    };
+    ensure!(
+        !record.snapshot.directory() && !pagermaid_catalog::local_versions(root)?.contains_key(name),
+        "conflicting Python package or source"
+    );
+    let slot = installed_slot(root, name, false)?.context("managed Python file is missing")?;
+    record.snapshot.verify(&plugins, &slot)?;
+    let before = Tree::from([(Receipt::key(name), Some(bytes))]);
+    LocalChange::publish(plugins, &before, &Tree::new()).map(Some)
+}
+
 pub(crate) fn stage_remove(root: &Path, name: &str) -> Result<Option<LocalChange>> {
     packages::valid_name(name)?;
     let _guard = PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());

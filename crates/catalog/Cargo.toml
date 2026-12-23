@@ -13,7 +13,7 @@ cap-std = "3"
 cap-tempfile = "3"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-rustpython-ast = { version = "0.4", default-features = false, features = ["visitor", "num-bigint"] }
+rustpython-ast = { version = "0.4", default-features = false, features = ["fold", "visitor", "num-bigint"] }
 rustpython-parser = { version = "0.4", default-features = false, features = ["num-bigint"] }
 semver = "1"
 serde.workspace = true

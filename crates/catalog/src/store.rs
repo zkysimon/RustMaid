@@ -473,45 +473,70 @@ impl Files<'_> {
             .strip_suffix(".py")
             .filter(|name| valid_name(name))
             .context("expected a portable .py or .py.disabled filename")?;
-        self.check_package_directory(name)?;
         let bytes = crate::transaction::read_checked(&from, filename, Some(16 * 1024 * 1024))?
             .context("selected attachment does not exist")?;
         let derived = legacy::parsed_dialect(&bytes)?.unwrap_or(fallback);
+        self.save_attachment(
+            name,
+            bytes,
+            derived,
+            Some((&from, !filename.ends_with(".disabled"))),
+        )?;
+        Ok(name.to_owned())
+    }
+
+    /// Manual attachments have a loader but no HTTP origin or update version.
+    pub fn save_attachment(
+        &self,
+        name: &str,
+        bytes: Vec<u8>,
+        derived: Dialect,
+        local_move: Option<(&Dir, bool)>,
+    ) -> Result<(LocalPlugin, RestorePoint)> {
+        self.check_package_directory(name)?;
         let mut maps = Manifests::read(self)?;
         let prior = self.inspect_limited(name, &maps, Some(16 * 1024 * 1024))?;
-        // A move is an explicit local installation, not a catalog replacement.
-        ensure!(
-            prior.local.is_none(),
-            "a plugin already owns this filename; remove it explicitly"
-        );
-        ensure!(
-            prior.records.version.is_none() && prior.origin()?.is_none(),
-            "existing catalog metadata owns this filename"
-        );
-        let manual = prior
-            .records
-            .dialect
-            .clone()
-            .or(prior.records.legacy.clone());
-        let loader = self
-            .overrides
-            .get(name)
-            .copied()
+        let configured = self.overrides.get(name).copied();
+        let (enabled, manual) = if let Some((_, enabled)) = local_move {
+            ensure!(
+                prior.local.is_none(),
+                "a plugin already owns this filename; remove it explicitly"
+            );
+            ensure!(
+                prior.records.version.is_none() && prior.origin()?.is_none(),
+                "existing catalog metadata owns this filename"
+            );
+            let manual = prior.records.dialect.clone().or(prior.records.legacy.clone());
+            (enabled, manual)
+        } else {
+            // A reply replaces the selected single file, never its upstream
+            // distribution. Keep the user's loader overrides and disabled state.
+            prior.check_contents()?;
+            let enabled = prior.local.as_ref().is_none_or(|plugin| plugin.status);
+            maps.versions.remove(name);
+            (enabled, prior.records.manual_loader(configured)?)
+        };
+        let loader = configured
             .or_else(|| manual.as_ref().and_then(dialect))
             .unwrap_or(derived);
         let mut origin = json!({"dialect":derived, "managed_loader_dialect":loader});
+        if local_move.is_none() {
+            origin["installed_sha256"] = json!(content_sha256(&bytes));
+        }
         if let Some(manual) = manual {
             origin["prior_loader_override"] = manual;
         }
         maps.dialects.set(name, json!(loader));
         maps.origins.set(name, origin);
         maps.legacy.remove(name);
-        let mut tx = Transaction::default();
-        tx.stage(&self.plugins, filename, None, Some(&bytes))?;
-        maps.stage(&mut tx, self)?;
-        tx.stage(&from, filename, Some(&bytes), None)?;
-        tx.commit()?;
-        Ok(name.to_owned())
+        self.publish(
+            prior,
+            maps,
+            bytes,
+            enabled,
+            loader,
+            local_move.map(|(dir, _)| dir),
+        )
     }
 
     fn check_package_directory(&self, name: &str) -> Result<()> {
@@ -666,6 +691,19 @@ impl Files<'_> {
             maps.legacy.remove(name);
         }
 
+        self.publish(expected, maps, contents, enabled, loader, None)
+    }
+
+    fn publish(
+        &self,
+        expected: Snapshot,
+        maps: Manifests,
+        contents: Vec<u8>,
+        enabled: bool,
+        loader: Dialect,
+        move_from: Option<&Dir>,
+    ) -> Result<(LocalPlugin, RestorePoint)> {
+        let name = &expected.name;
         let saved = maps
             .records(name)
             .model(name, enabled, Some(loader), &contents)?;
@@ -673,10 +711,13 @@ impl Files<'_> {
         tx.stage(
             &self.plugins,
             &filename(name, enabled),
-            current.contents.as_deref(),
+            expected.contents.as_deref(),
             Some(&contents),
         )?;
         let manifests = maps.stage(&mut tx, self)?;
+        if let Some(from) = move_from {
+            tx.stage(from, &filename(name, enabled), Some(&contents), None)?;
+        }
         let records = maps.records(name);
         let published = Snapshot {
             name: name.to_owned(),

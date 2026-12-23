@@ -8,6 +8,7 @@
 //! feed indexes for 15 minutes; [`Catalog::refresh`] forces a new read. Feed status and
 //! installed flags are separate: a disabled file is installed with `status == false`.
 
+mod attachment;
 mod feed;
 mod legacy;
 mod native;
@@ -27,6 +28,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
+pub use attachment::CheckedAttachment;
 pub use feed::{CatalogSource, MODIFY_SOURCE, PYRO_SOURCE};
 use feed::{Index, Selection};
 pub use native::{NativeRemote, SourceProbe};
@@ -330,6 +332,34 @@ impl Catalog {
             .await
     }
 
+    /// Stage a newly selected Telegram file as a manual install, without giving
+    /// an unrelated catalog permission to update it later.
+    pub async fn install_attachment(
+        &self,
+        name: &str,
+        attachment: CheckedAttachment,
+    ) -> Result<Applied> {
+        ensure!(
+            valid_name(name) && !name.ends_with("__init__") && !name.ends_with(".disabled"),
+            "invalid standalone plugin name"
+        );
+        let name = name.to_owned();
+        let catalog = self.clone();
+        self.disk(move |files| {
+            let derived = legacy::verified_source_dialect(attachment.bytes())
+                .unwrap_or(catalog.sources()[0].dialect);
+            let (plugin, restore) =
+                files.save_attachment(&name, attachment.into_bytes(), derived, None)?;
+            Ok(Applied {
+                plugin,
+                qualified_name: name,
+                catalog,
+                restore: Some(restore),
+            })
+        })
+        .await
+    }
+
     /// Export exactly one installed .py or .py.disabled file. No caller path is opened.
     pub async fn installed_file(&self, selector: &str) -> Result<(LocalPlugin, Vec<u8>)> {
         let (dialect, name) = split_selector(selector)?;
@@ -392,8 +422,7 @@ impl Catalog {
         self.download(selector, true, None).await
     }
 
-    /// A Telegram document may identify a package, but only the selected configured
-    /// catalog supplies the bytes that may be activated. Reject any discrepancy.
+    /// A catalog install must use the selected source's exact bytes.
     pub async fn install_matching_document(
         &self,
         selector: &str,

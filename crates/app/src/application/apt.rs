@@ -6,11 +6,10 @@ pub(super) mod available;
 mod tests;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use pagermaid_catalog::{Applied, Catalog};
+use pagermaid_catalog::{Applied, Catalog, CheckedAttachment};
 use pagermaid_model::{Event, FormattedText, TextStyle};
 use pagermaid_services::i18n::Catalog as Language;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use super::Runtime;
 use crate::{
@@ -770,40 +769,11 @@ impl Apt<'_> {
                 self.runtime.record(format!("apt.install: {error:#}"));
                 Ok(self.text(
                     "apt_attachment_unverified",
-                    "No trusted package source verified this attachment. It was not installed. In Saved Messages, reply to the file for local approval instructions.",
+                    "To install a standalone Python plugin, reply directly to its .py file with a new install command.",
                 ).into())
             }
             result => result,
         }
-    }
-
-    fn can_preview_attachment(&self, name: &str) -> bool {
-        saved_attachment_owner(self.event).is_some()
-            && packages::valid_name(name).is_ok()
-            && !name.ends_with("__init__")
-            && matches!(
-                packages::find(&self.runtime.root().join("plugins"), name),
-                Err(error) if error.is::<packages::NotInstalled>()
-            )
-    }
-
-    fn preview_attachment(&self, bytes: &[u8]) -> FormattedText {
-        let mut reply = self.heading();
-        reply.push("\n\n");
-        reply.push(self.text(
-            "apt_attachment_preview",
-            "This attachment is not installed. Review it on the RustMaid host before approving it.",
-        ));
-        reply.push("\nSHA-256: ");
-        reply.styled(TextStyle::Code, &format!("{:x}", Sha256::digest(bytes)));
-        reply.push("\n\n");
-        reply.push(self.text(
-            "apt_attachment_approve",
-            "If you trust the reviewed file, place that exact file in the instance's packages/ directory on the host, then reply to the original document with:",
-        ));
-        reply.push("\n");
-        reply.styled(TextStyle::Code, &format!("{} install", self.example()));
-        reply
     }
 
     async fn install_snapshot(&self, filename: &str, bytes: Vec<u8>) -> Result<FormattedText> {
@@ -812,56 +782,64 @@ impl Apt<'_> {
         let root = self.runtime.root();
         let mut changes = Changes::default();
         let name = if let Some(name) = filename.strip_suffix(".py") {
-            let directory = root.to_owned();
-            let file = filename.to_owned();
-            let (distribution, bytes) = tokio::task::spawn_blocking(move || {
-                let offer = package_exchange::match_local_document(&directory, &file, &bytes);
-                (offer, bytes)
-            })
-            .await?;
-            let tracked = pagermaid_catalog::local_versions(root)?.contains_key(name);
-            let managed = local_apt::managed_names(root)?.contains(name);
-            ensure!(!(tracked && managed), "conflicting installed sources");
-            // A recorded catalog installation can only be replaced by a document
-            // from that origin, even if a new local source now has the same name.
-            let distribution = if tracked { None } else { distribution? };
-            ensure!(
-                !managed || distribution.is_some(),
-                "installed source unavailable"
-            );
-            if let Some(offer) = distribution {
-                let offer = available::Offer::Distribution(offer);
-                let name = offer.name().to_owned();
-                offer
-                    .stage(root, &self.catalog, false, &mut changes)
-                    .await?;
-                name
+            let checked =
+                tokio::task::spawn_blocking(move || CheckedAttachment::check(bytes)).await?;
+            let attachment = match checked {
+                Ok(attachment) => attachment,
+                Err(error) => {
+                    self.runtime.record(format!("apt.install: {error:#}"));
+                    return Ok(self.text(
+                        "apt_attachment_rejected",
+                        "Not installed. The Python file contains high-risk operations or could not be checked. Review the source first.",
+                    ).into());
+                }
+            };
+            let host = crate::user_commands::Managed(self.runtime.transport.as_ref());
+            if pagermaid_user_commands::original_package_reply(self.event, &host)? {
+                // A direct owner reply selects the file itself, even when the
+                // previous distribution is offline or has different contents.
+                match packages::find(&root.join("plugins"), name) {
+                    Ok(p) => ensure!(
+                        p.family == Family::Legacy && p.path.is_file(),
+                        "a different package kind owns this name"
+                    ),
+                    Err(error) if error.is::<packages::NotInstalled>() => (),
+                    Err(error) => return Err(error),
+                }
+                if let Some(receipt) = local_apt::stage_detach_file(root, name)? {
+                    changes.push_local(receipt);
+                }
+                changes.push(self.catalog.install_attachment(name, attachment).await?);
             } else {
-                let applied = match package_exchange::install_catalog_document(
-                    root,
-                    &self.catalog,
-                    filename,
-                    &bytes,
-                )
-                .await
-                {
-                    // This is a preview only. No path, approval or executable
-                    // file is created in response to an unmatched document.
-                    Err(error)
-                        if !tracked
-                            && !managed
-                            && error.is::<package_exchange::UnapprovedCatalogDocument>()
-                            && self.can_preview_attachment(name) =>
-                    {
-                        self.runtime.record(format!("apt.install: {error:#}"));
-                        return Ok(self.preview_attachment(&bytes));
-                    }
-                    result => result?,
-                };
-                let name = applied.plugin.name.clone();
-                changes.push(applied);
-                name
+                // Captions and other selections still require an exact source match.
+                let directory = root.to_owned();
+                let file = filename.to_owned();
+                let (offer, attachment) = tokio::task::spawn_blocking(move || {
+                    let offer = package_exchange::match_local_document(
+                        &directory,
+                        &file,
+                        attachment.bytes(),
+                    );
+                    (offer, attachment)
+                })
+                .await?;
+                if let Some(offer) = offer? {
+                    available::Offer::Distribution(offer)
+                        .stage(root, &self.catalog, false, &mut changes)
+                        .await?;
+                } else {
+                    changes.push(
+                        package_exchange::install_catalog_document(
+                            root,
+                            &self.catalog,
+                            filename,
+                            attachment.bytes(),
+                        )
+                        .await?,
+                    );
+                }
             }
+            name.to_owned()
         } else {
             let offer = match package_exchange::match_archive_document(
                 root,
