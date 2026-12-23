@@ -394,6 +394,11 @@ impl Runtime {
                     self.record(format!("{handler}: {error:#}"));
                     match error.downcast_ref::<crate::package_exchange::PrivatePackageFile>() {
                         Some(refusal) => refusal.to_string().into(),
+                        None if handler == "apt.update"
+                            && error.is::<crate::catalog_admin::ActivationRestored>() =>
+                        {
+                            "Plugin update rolled back after a load error. Previous plugin files were restored.".into()
+                        }
                         None => failure_notice(handler).into(),
                     }
                 }
@@ -874,7 +879,11 @@ impl Apt<'_> {
             ));
             return Ok(text);
         }
-        self.runtime.activate_packages(changes, false).await?;
+        if update {
+            self.runtime.activate_package_update(changes).await?;
+        } else {
+            self.runtime.activate_packages(changes, false).await?;
+        }
 
         if !installed.is_empty() {
             let label = if update {

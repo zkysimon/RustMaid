@@ -2,13 +2,15 @@
 //! calling app. Read-only catalog commands never trigger reload. No feed is contacted
 //! during app startup. Creating the manager here reads only the selected instance.
 
-use std::{future::Future, path::Path};
+use std::{collections::BTreeSet, fmt, future::Future, path::Path};
 
 use anyhow::{anyhow, bail, Context, Result};
 use pagermaid_catalog::{Applied, Catalog};
 use serde_json::{json, Value};
 
-use crate::{local_apt::LocalChange, native_apt::NativeChange};
+use crate::{local_apt::LocalChange, native_apt::NativeChange, packages::Family};
+
+pub(crate) type UpdatedPackages = BTreeSet<(Family, String)>;
 
 pub(crate) async fn open(root: &Path) -> Result<Catalog> {
     let root = root.to_owned();
@@ -17,7 +19,20 @@ pub(crate) async fn open(root: &Path) -> Result<Catalog> {
 
 /// Hold undo tokens in publication order until the parent accepts the generation.
 #[derive(Default)]
-pub(crate) struct Changes(Vec<Change>);
+pub(crate) struct Changes {
+    entries: Vec<Change>,
+    updated: UpdatedPackages,
+}
+
+/// The activation failed without leaving any of the tentative package files in place.
+#[derive(Debug)]
+pub(crate) struct ActivationRestored;
+
+impl fmt::Display for ActivationRestored {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("plugin reload failed; restored previous catalog files")
+    }
+}
 
 enum Change {
     Legacy(Applied),
@@ -55,14 +70,17 @@ impl Change {
 
 impl From<Applied> for Changes {
     fn from(change: Applied) -> Self {
-        Self(vec![Change::Legacy(change)])
+        Self {
+            entries: vec![Change::Legacy(change)],
+            updated: UpdatedPackages::new(),
+        }
     }
 }
 
 impl Drop for Changes {
     fn drop(&mut self) {
         // A batch may select more than one dialect of the same filename.
-        while let Some(applied) = self.0.pop() {
+        while let Some(applied) = self.entries.pop() {
             drop(applied);
         }
     }
@@ -70,15 +88,23 @@ impl Drop for Changes {
 
 impl Changes {
     pub fn push(&mut self, change: Applied) {
-        self.0.push(Change::Legacy(change));
+        self.entries.push(Change::Legacy(change));
     }
 
     pub fn push_native(&mut self, change: NativeChange) {
-        self.0.push(Change::Native(change));
+        self.entries.push(Change::Native(change));
     }
 
     pub fn push_local(&mut self, change: LocalChange) {
-        self.0.push(Change::Local(change));
+        self.entries.push(Change::Local(change));
+    }
+
+    pub fn record_update(&mut self, family: Family, name: String) {
+        self.updated.insert((family, name));
+    }
+
+    pub fn updated_packages(&self) -> &UpdatedPackages {
+        &self.updated
     }
 
     pub async fn activate<F, Fut>(mut self, reload: F) -> Result<()>
@@ -86,10 +112,10 @@ impl Changes {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<()>>,
     {
-        if self.0.iter().any(Change::changed) {
+        if self.entries.iter().any(Change::changed) {
             if let Err(error) = reload().await {
                 let mut failures = Vec::new();
-                while let Some(change) = self.0.pop() {
+                while let Some(change) = self.entries.pop() {
                     if let Err(rollback) = change.rollback().await {
                         failures.push(format!("{rollback:#}"));
                     }
@@ -100,10 +126,10 @@ impl Changes {
                         failures.join(", ")
                     ));
                 }
-                return Err(error).context("plugin reload failed; restored previous catalog files");
+                return Err(error).context(ActivationRestored);
             }
         }
-        for change in self.0.drain(..) {
+        for change in self.entries.drain(..) {
             change.accept();
         }
         Ok(())

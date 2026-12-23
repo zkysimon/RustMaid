@@ -476,6 +476,7 @@ async fn attachment_and_export_stay_within_direct_ordinary_package_files() -> Re
 }
 
 mod mixed;
+mod repair;
 
 #[test]
 fn quoted_package_names_preserve_owner_selection_and_batch_boundaries() {

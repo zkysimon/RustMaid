@@ -26,6 +26,7 @@ use tokio::sync::{watch, Mutex, Notify, RwLock};
 
 use crate::{
     builtins::{self, Builtins, Commands},
+    catalog_admin::{Changes, UpdatedPackages},
     cli::{AptCommand, Command},
     contract::{CallbackResult, Invoke, BUILTINS, MANAGEMENT},
     extensions::Extensions,
@@ -51,7 +52,36 @@ pub trait Login: Send + Sync {
 enum Loading {
     Initial,
     Strict,
-    Repair(Vec<Value>),
+    Repair {
+        previous: Vec<Value>,
+        required: UpdatedPackages,
+    },
+}
+
+fn check_repair_issues(
+    previous: &[Value],
+    required: &UpdatedPackages,
+    issues: &[Value],
+) -> Result<()> {
+    for issue in issues {
+        ensure!(
+            !required.iter().any(|(family, name)| {
+                let family = match family {
+                    Family::Native => "native",
+                    Family::Legacy => "legacy",
+                };
+                issue["family"] == family
+                    && (issue["plugin"].is_null() || issue["plugin"] == name.as_str())
+            }),
+            "an updated plugin could not be loaded: {issue}"
+        );
+        ensure!(
+            previous.iter().any(|old| old["family"] == issue["family"]
+                && (old["plugin"].is_null() || old["plugin"] == issue["plugin"])),
+            "a previously healthy plugin failed: {issue}"
+        );
+    }
+    Ok(())
 }
 
 struct Generation {
@@ -229,13 +259,45 @@ impl Runtime {
     }
 
     async fn reload_available_locked(&self) -> Result<()> {
+        self.reload_with_known_failures(UpdatedPackages::new())
+            .await
+    }
+
+    async fn reload_with_known_failures(&self, required: UpdatedPackages) -> Result<()> {
         let old = self.issues().await;
         let mode = if old.is_empty() {
             Loading::Strict
         } else {
-            Loading::Repair(old)
+            Loading::Repair {
+                previous: old,
+                required,
+            }
         };
         self.publish_locked(mode).await
+    }
+
+    /// Revalidate changed, enabled packages, without letting an unchanged,
+    /// already-failed package block updates to the rest of the generation.
+    async fn activate_package_update(&self, changes: Changes) -> Result<()> {
+        let updated = changes.updated_packages().clone();
+        changes
+            .activate(|| async move {
+                if self.current.read().await.is_none() {
+                    return Ok(());
+                }
+                let directory = self.root().join("plugins");
+                let required = tokio::task::spawn_blocking(move || -> Result<UpdatedPackages> {
+                    Ok(packages::discover(&directory)?
+                        .into_iter()
+                        .filter(|package| package.enabled)
+                        .map(|package| (package.family, package.name))
+                        .filter(|key| updated.contains(key))
+                        .collect())
+                })
+                .await??;
+                self.reload_with_known_failures(required).await
+            })
+            .await
     }
 
     async fn publish_locked(&self, mode: Loading) -> Result<()> {
@@ -285,14 +347,8 @@ impl Runtime {
         };
         extensions.use_instance_settings(self.builtins.services());
         let issues = extensions.issues();
-        if let Loading::Repair(previous) = mode {
-            for issue in &issues {
-                ensure!(
-                    previous.iter().any(|old| old["family"] == issue["family"]
-                        && (old["plugin"].is_null() || old["plugin"] == issue["plugin"])),
-                    "a previously healthy plugin failed: {issue}"
-                );
-            }
+        if let Loading::Repair { previous, required } = mode {
+            check_repair_issues(&previous, &required, &issues)?;
         }
         for issue in &issues {
             self.record(format!("Plugin load: {issue}"));

@@ -71,12 +71,13 @@ impl Offer {
         update: bool,
         changes: &mut Changes,
     ) -> Result<bool> {
-        match self {
+        let name = self.name().to_owned();
+        let (family, changed) = match self {
             Self::Native(p) => {
                 let applied = native_apt::stage(root, catalog, &p, update).await?;
                 let changed = applied.changed();
                 changes.push_native(applied);
-                Ok(changed)
+                (Family::Native, changed)
             }
             Self::Distribution(p) => {
                 // Keep publication synchronous with taking the undo token. Dropping
@@ -84,7 +85,7 @@ impl Offer {
                 let applied = local_apt::stage(root, &p, update)?;
                 let changed = applied.changed();
                 changes.push_local(applied);
-                Ok(changed)
+                (Family::Legacy, changed)
             }
             Self::Python(p) => {
                 let applied = if update || p.installed {
@@ -97,10 +98,14 @@ impl Offer {
                 };
                 let changed = applied.changed();
                 changes.push(applied);
-                Ok(changed)
+                (Family::Legacy, changed)
             }
             Self::Local(p) => bail!("no configured source for {:?}", p.name),
+        };
+        if update && changed {
+            changes.record_update(family, name);
         }
+        Ok(changed)
     }
 }
 

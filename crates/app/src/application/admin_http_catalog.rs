@@ -210,7 +210,11 @@ impl Runtime {
             let (qualified, plugin) = historical_record(&catalog, selector).await?;
             (qualified, json!(plugin))
         };
-        changes.activate(|| self.reload_after_change(false)).await?;
+        if operation == "catalog.update" {
+            self.activate_package_update(changes).await?;
+        } else {
+            changes.activate(|| self.reload_after_change(false)).await?;
+        }
         Ok(
             json!({"name":package.name,"qualified_name":qualified,"changed":changed,"plugin":plugin}),
         )
