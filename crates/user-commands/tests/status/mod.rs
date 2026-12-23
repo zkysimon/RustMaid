@@ -393,6 +393,13 @@ async fn pingdc_times_only_successful_confirmed_advertised_dcs_and_marks_failure
         dc_call(Some(2), false, Err(anyhow::anyhow!("unreachable"))),
         dc_call(Some(3), false, Ok(boxed(nearest("US", 2, 2)))),
         dc_call(Some(4), false, Ok(boxed(nearest("US", 4, 2)))),
+        Box::new({
+            let expected = ev.response("Getting Telegram information…");
+            move |action| {
+                assert_eq!(action, expected);
+                Ok(Value::Null)
+            }
+        }),
     ];
     let host = TimedDc {
         script: Offline {
@@ -478,4 +485,90 @@ async fn flood_wait_stops_dc_fanout_and_dialog_pagination_without_retry() {
     .await[0]
         .text
         .contains("Total: 0"));
+}
+
+/// End-to-end time gate on an actual owner command, including the topic,
+/// edit target, failure/receipt fallback and the exact boundary.
+#[tokio::test(start_paused = true)]
+async fn slow_owner_connection_adds_one_edit_only_after_a_second() {
+    struct Wait {
+        wait: Duration,
+        start: tokio::time::Instant,
+        edits: Mutex<Vec<(Duration, Action)>>,
+        fail: bool,
+    }
+    #[async_trait]
+    impl Host for Wait {
+        async fn invoke(&self, action: Action) -> Result<Value> {
+            match action.op.as_str() {
+                "raw" => {
+                    tokio::time::sleep(self.wait).await;
+                    if self.fail { anyhow::bail!("disconnected"); }
+                    Ok(boxed(nearest("US", 1, 2)))
+                }
+                "edit" => {
+                    self.edits.lock().unwrap().push((self.start.elapsed(),action));
+                    // Cosmetic edit failure leaves the command result alone.
+                    anyhow::bail!("synthetic cosmetic write failure");
+                }
+                other => panic!("unexpected {other}"),
+            }
+        }
+    }
+    let ev = event(-7,None,Some(9));
+    for (ms, expected, fail) in [(990,0,false),(1000,0,false),(1010,1,false),(1050,1,true)] {
+        let host=Wait{wait:Duration::from_millis(ms),start:tokio::time::Instant::now(),edits:Mutex::default(),fail};
+        let actions=invoke(&registration("connection"),&ev,"",&host).await.unwrap().unwrap();
+        let [final_edit]=actions.as_slice() else { panic!("expected single result") };
+        assert_eq!(final_edit.op,"edit");
+        assert_eq!(final_edit.message_id,Some(ev.id));
+        assert_eq!(final_edit.extra["topic_id"],9);
+        assert!(final_edit.text.contains(if fail { "Telegram connection failed" } else { "US" }));
+        let edits=host.edits.lock().unwrap();
+        assert_eq!(edits.len(),expected);
+        if let Some((elapsed, action))=edits.first() {
+            assert!(*elapsed>=Duration::from_secs(1));
+            assert_eq!(action,&ev.response("Getting Telegram information…"));
+        }
+    }
+}
+
+/// Optional real-clock replay; no Telegram connection and no mocked clock.
+/// Use --ignored --nocapture to report the measured handler/notice times.
+#[tokio::test]
+#[ignore = "uses wall time for an offline latency probe"]
+async fn measure_owner_command_progress_on_the_wall_clock() {
+    use std::time::Instant;
+    struct Measured {
+        start: Instant,
+        latency: Duration,
+        notices: Mutex<Vec<Duration>>,
+    }
+    #[async_trait]
+    impl Host for Measured {
+        async fn invoke(&self, action: Action) -> Result<Value> {
+            match action.op.as_str() {
+                "raw" => {
+                    tokio::time::sleep(self.latency).await;
+                    Ok(boxed(nearest("US", 1, 2)))
+                }
+                "edit" => {
+                    self.notices.lock().unwrap().push(self.start.elapsed());
+                    Ok(Value::Null)
+                }
+                other => panic!("unexpected {other}"),
+            }
+        }
+    }
+    for (ms, count) in [(40,0), (1250,1)] {
+        let host=Measured {start:Instant::now(), latency:Duration::from_millis(ms),notices:Mutex::default()};
+        let ev=event(-7,None,Some(9));
+        let outcome=invoke(&registration("connection"),&ev,"",&host).await.unwrap().unwrap();
+        assert!(outcome[0].text.contains("US"));
+        let elapsed=host.start.elapsed();
+        let edits=host.notices.lock().unwrap();
+        assert_eq!(edits.len(),count);
+        if let Some(&notice)=edits.first() { assert!(notice>=Duration::from_secs(1) && notice<=elapsed); }
+        eprintln!("connection: simulated RPC {}ms; command {:?}; progress {:?}",ms,elapsed,*edits);
+    }
 }

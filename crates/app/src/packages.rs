@@ -117,10 +117,10 @@ pub(crate) fn read_file(dir: &Dir, name: &str, limit: usize) -> Result<Vec<u8>> 
 }
 
 pub fn discover(directory: &Path) -> Result<Vec<Package>> {
-    inventory(&open_directory(directory)?, directory)
+    inventory(&open_directory(directory)?, directory, None)
 }
 
-fn inventory(dir: &Dir, directory: &Path) -> Result<Vec<Package>> {
+fn inventory(dir: &Dir, directory: &Path, selected: Option<&str>) -> Result<Vec<Package>> {
     let mut entries = Vec::new();
     for item in dir.entries()? {
         let item = item?;
@@ -135,6 +135,12 @@ fn inventory(dir: &Dir, directory: &Path) -> Result<Vec<Package>> {
             Some(base) => (base, false),
             None => (name, true),
         };
+        // Exact lookups still enumerate physical names (case/8.3 aliases
+        // must not claim a different package). Avoid stat/opening unrelated
+        // directories and manifests, which is expensive on mounted plugin stores.
+        if selected.is_some_and(|name| base != name && base.strip_suffix(".py") != Some(name)) {
+            continue;
+        }
         let kind = item.file_type()?;
         let path = directory.join(name);
         let (family, name) = if kind.is_dir() {
@@ -205,7 +211,7 @@ fn find_in(dir: &Dir, directory: &Path, selector: &str) -> Result<Package> {
         None => (None, selector),
     };
     valid_name(name)?;
-    let mut matches = inventory(dir, directory)?
+    let mut matches = inventory(dir, directory, Some(name))?
         .into_iter()
         .filter(|p| p.name == name && family.is_none_or(|f| f == p.family));
     let package = matches
@@ -283,6 +289,20 @@ impl StateChange {
 
     pub fn commit(mut self) {
         self.pending = false;
+    }
+
+    pub fn rollback(mut self) -> Result<()> {
+        let restored = vacant(&self.directory, &self.original).and_then(|()| {
+            ensure!(
+                entry_identity(&self.directory, &self.current)? == self.identity,
+                "plugin was replaced before rollback"
+            );
+            Ok(self
+                .directory
+                .rename(&self.current, &self.directory, &self.original)?)
+        });
+        self.pending = false;
+        restored
     }
 }
 
@@ -470,4 +490,61 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    #[cfg(unix)]
+    fn selected_find_matches_full_inventory_on_name_and_family_boundaries() -> Result<()> {
+        let scratch=tempfile::tempdir()?;
+        let dir=scratch.path();
+        for name in ["p.py","p.py.py","P.py","other.py","unrelated.py.disabled"] {
+            fs::write(dir.join(name),b"# fixture")?;
+        }
+        fs::create_dir(dir.join("p"))?;
+        fs::write(dir.join("p/plugin.toml"),b"# fixture")?;
+        fs::create_dir(dir.join("p.py.disabled"))?;
+        fs::write(dir.join("p.py.disabled/__init__.py"),b"# fixture")?;
+        for (selector,name,family) in [
+            ("p","p",None),
+            ("legacy:p","p",Some(Family::Legacy)),
+            ("pm:p","p",Some(Family::Native)),
+            ("P","P",None),
+        ] {
+            let full=discover(dir)?.into_iter().find(|p|p.name==name && family.is_none_or(|f|f==p.family)).unwrap();
+            let exact=find(dir,selector)?;
+            assert_eq!((exact.path,exact.family,exact.enabled),(full.path,full.family,full.enabled));
+        }
+        // p.py directory and p.py.py file are two distinct installed copies of
+        // the same legacy package; optimized lookup must keep ambiguity refusal.
+        assert!(find(dir,"legacy:p.py").is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "offline same-fixture lookup benchmark"]
+    fn exact_lookup_inventory_benchmark() -> Result<()> {
+        use std::time::Instant;
+        let root=tempfile::tempdir()?;
+        let directory=root.path();
+        for i in 0..28 {
+            let dir=directory.join(format!("peer{i}.disabled"));
+            fs::create_dir(&dir)?;
+            fs::write(dir.join("__init__.py"),b"# dormant")?;
+        }
+        fs::write(directory.join("selected.py"),b"# selected")?;
+        let directory_handle=open_directory(directory)?;
+        let mut old=Vec::new(); let mut new=Vec::new();
+        for n in 0..101 {
+            for baseline in if n%2==0 { [true,false] } else { [false,true] } {
+                let start=Instant::now();
+                let result=if baseline {
+                    inventory(&directory_handle,directory,None)?.into_iter().find(|p|p.name=="selected").unwrap()
+                } else { find_in(&directory_handle,directory,"selected")? };
+                assert_eq!(result.name,"selected");
+                if baseline {old.push(start.elapsed());} else {new.push(start.elapsed());}
+            }
+        }
+        old.sort(); new.sort();
+        println!("same fixture n=101: full inventory {:?}, selected {:?}; unrelated directory opens 28->0, file type queries 29->1, names still enumerated",old[50],new[50]);
+        Ok(())
+    }
+
 }

@@ -95,7 +95,7 @@ const COMMANDS: &[Command] = &[
         name: "ping",
         permission: "modules.ping",
         usage: "",
-        description: "Check that the RustMaid dispatcher is responding.",
+        description: "Measure Telegram RPC and message acknowledgement latency.",
     },
     Command {
         name: "time",
@@ -243,6 +243,7 @@ struct Context<'a> {
     language: Catalog,
     prefix: String,
     verified_sudo_target: Option<i64>,
+    sudo_labels: Option<&'a BTreeMap<i64, String>>,
 }
 
 /// Select a usable prefix for a command example or a reconstructed framework call.
@@ -748,6 +749,10 @@ impl Context<'_> {
                         .query_map([&subject], |r| r.get(0))?
                         .collect::<rusqlite::Result<_>>()?;
                     text.push("\n• ");
+                    if let Some(label) = self.sudo_labels.and_then(|labels| labels.get(&id)) {
+                        text.push(label);
+                        text.push(" ");
+                    }
                     text.styled(TextStyle::Code, &subject);
                     if !roles.is_empty() {
                         text.push(" - ");
@@ -826,7 +831,7 @@ impl Context<'_> {
 impl Services {
     /// Standalone built-in dispatch, including authorization and topic-preserving responses.
     pub fn handle(&self, event: &Event) -> Result<Vec<Action>> {
-        self.handle_command(event, None, &builtin_registrations(), None, None)
+        self.handle_command(event, None, &builtin_registrations(), None, None, None)
     }
 
     /// Invoke a built-in selected by the host. Validate its identity, arguments,
@@ -838,7 +843,14 @@ impl Services {
         arguments: &str,
         registered: &[Registration],
     ) -> Result<Vec<Action>> {
-        self.handle_command(event, Some((handler, arguments)), registered, None, None)
+        self.handle_command(
+            event,
+            Some((handler, arguments)),
+            registered,
+            None,
+            None,
+            None,
+        )
     }
 
     /// Complete a previously admitted sudo command with the target verified by
@@ -861,6 +873,7 @@ impl Services {
             registered,
             None,
             Some(peer),
+            None,
         )
     }
 
@@ -878,6 +891,26 @@ impl Services {
             registered,
             Some(snapshot),
             None,
+            None,
+        )
+    }
+
+    /// Render a freshly authorized list with labels from the active account.
+    /// Labels only decorate existing numeric membership; they never select peers.
+    pub fn invoke_sudo_list_with_labels(
+        &self,
+        event: &Event,
+        arguments: &str,
+        registered: &[Registration],
+        labels: &BTreeMap<i64, String>,
+    ) -> Result<Vec<Action>> {
+        self.handle_command(
+            event,
+            Some(("sudo.list", arguments)),
+            registered,
+            None,
+            None,
+            Some(labels),
         )
     }
 
@@ -888,6 +921,7 @@ impl Services {
         catalog: &[Registration],
         snapshot: Option<StatusSnapshot>,
         verified_sudo_target: Option<i64>,
+        sudo_labels: Option<&BTreeMap<i64, String>>,
     ) -> Result<Vec<Action>> {
         if !permissions::eligible_message(event)
             || event.text.is_empty()
@@ -971,6 +1005,7 @@ impl Services {
                 language,
                 prefix: call.prefix,
                 verified_sudo_target,
+                sudo_labels,
             };
             let args = call.arguments.as_str();
             let text = match handler {
@@ -1006,7 +1041,8 @@ impl Services {
         // A write transaction owns authorization, read/modify/write and commit.
         // Host-selected read-only commands do not contend for a SQLite writer.
         let mutating = expected.is_none_or(|(name, _)| {
-            matches!(name, "prefix" | "alias" | "sudo" | "lang") || name.starts_with("sudo.")
+            matches!(name, "prefix" | "alias" | "sudo" | "lang")
+                || (name.starts_with("sudo.") && name != "sudo.list")
         });
         let behavior = if mutating {
             TransactionBehavior::Immediate

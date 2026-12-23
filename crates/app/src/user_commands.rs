@@ -8,17 +8,18 @@ use crate::{contract::CallbackResult, transport::Transport};
 
 pub use pagermaid_user_commands::registrations;
 
+pub(crate) fn registrations_for(lang: &pagermaid_services::i18n::Catalog) -> Vec<Value> {
+    if lang.is_configured() {
+        pagermaid_user_commands::registrations_for(lang)
+    } else {
+        registrations()
+    }
+}
+
+#[cfg(test)]
 pub async fn configured_registrations(services: &Services) -> Result<Vec<Value>> {
     let services = services.clone();
-    tokio::task::spawn_blocking(move || {
-        let lang = services.language()?;
-        Ok(if lang.is_configured() {
-            pagermaid_user_commands::registrations_for(&lang)
-        } else {
-            registrations()
-        })
-    })
-    .await?
+    tokio::task::spawn_blocking(move || Ok(registrations_for(&services.language()?))).await?
 }
 
 /// Account commands share the runtime's active Telegram session and instance

@@ -650,3 +650,59 @@ async fn paginated_catalog_uses_each_public_name_once_and_preserves_the_command_
     server.abort();
     Ok(())
 }
+
+mod hot_unload;
+
+#[tokio::test]
+async fn routed_update_only_edits_progress_after_one_second_and_ignores_cosmetic_failure() -> Result<()> {
+    use std::time::Duration;
+    struct ProgressRpc(Mutex<Vec<Action>>);
+    #[async_trait]
+    impl Transport for ProgressRpc {
+        async fn invoke(&self, action: Action) -> Result<Value> {
+            let progress = action.text == "Updating plugins…";
+            self.0.lock().unwrap().push(action);
+            if progress { bail!("cosmetic edit failed"); }
+            Ok(Value::Null)
+        }
+    }
+    let root = tempfile::tempdir()?;
+    let instance = Instance::open(root.path())?;
+    let (base, server) = serve(|_| Some(br#"{"list":[]}"#.to_vec())).await?;
+    fs::write(root.path().join("data/config.yml"), format!(
+        "application_language: en\ngit_source: '{base}/modify/'\nplugin_sources:\n  pyro: '{base}/pyro/'\n  modify: '{base}/modify/'\n"))?;
+    let rpc = Arc::new(ProgressRpc(Mutex::new(Vec::new())));
+    let runtime = Runtime::open(instance,None,rpc.clone())?;
+    runtime.start_plugins().await?;
+
+    // Keep the package operation queued on its existing lock: the notice must
+    // not be emitted at entry or after a sub-second wait.
+    let guard = runtime.reload_lock.lock().await;
+    let app = runtime.clone();
+    let pending = tokio::spawn(async move { app.dispatch(event(",apt update")).await });
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(rpc.0.lock().unwrap().is_empty());
+    tokio::time::timeout(Duration::from_secs(3),async {
+        loop {
+            if !rpc.0.lock().unwrap().is_empty() { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await?;
+    assert_eq!(rpc.0.lock().unwrap().len(),1);
+    assert_eq!(rpc.0.lock().unwrap()[0].text,"Updating plugins…");
+    drop(guard);
+    pending.await??;
+    let edits = rpc.0.lock().unwrap().clone();
+    assert_eq!(edits.len(),2);
+    assert_ne!(edits[1].text,edits[0].text);
+    for action in edits {
+        assert_eq!((action.op.as_str(), action.chat_id, action.message_id),("edit",-7,Some(13)));
+        assert_eq!(action.extra["topic_id"],2);
+    }
+    rpc.0.lock().unwrap().clear();
+    runtime.dispatch(event(",apt update")).await?;
+    assert_eq!(rpc.0.lock().unwrap().len(),1,"quick update should only show its final edit");
+    runtime.close_plugins().await?;
+    server.abort();
+    Ok(())
+}

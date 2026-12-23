@@ -67,6 +67,11 @@ int: 数字
 rmpfp_p: 删除了
 rmpfp_l: 张头像。
 ## profile
+account_progress_read: "正在读取 Telegram 信息…"
+account_progress_repeat: "正在重复所选消息…"
+account_progress_log: "正在保存所选消息…"
+account_progress_select: "正在核对要删除的消息…"
+account_progress_unconfirmed: "未能确认操作结果，请先检查再重试。"
 profile_des: "按用户名或 ID 查看资料。回复消息可查看发送者，省略目标可查看自己。"
 user_target_parameters: "[用户名或 ID]"
 profile_process: 正在生成用户简介摘要中 . . .
@@ -287,6 +292,17 @@ id_des: 获取一条消息的各种信息。
 id_hint: 以下是被回复消息的信息
 id_is_bot_yes: "是"
 id_da: 死号
+id_bot_label: "机器人"
+id_protected_label: "内容保护"
+id_topic_title: "话题标题"
+id_reply_message: "被回复消息 ID"
+id_reply_sender: "被回复发送者"
+id_forward_source: "转发来源"
+id_forward_message: "原消息 ID"
+id_forward_timestamp: "转发来源时间戳"
+id_photo_id: "照片 ID"
+id_document_id: "文档 ID"
+id_hidden_origin: "已隐藏"
 ## uslog
 uslog_des: "输入文字或回复一条消息，将它保存到自己的收藏夹。"
 uslog_success: 已记录。
@@ -330,7 +346,7 @@ hitokoto_type_meme: 抖机灵
 #plugin
 ## apt
 apt_des: 用于管理安装到 RustMaid 的插件。
-apt_parameters: "[list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting]"
+apt_parameters: "[list|update|search|show|status|install|remove|enable|disable|upload|export|source|setting]"
 apt_name: "RustMaid 插件管理器"
 apt_processing: 安装插件中 . . .
 apt_no_py: 出错了呜呜呜 ~ 无法从附件获取插件文件。
@@ -479,6 +495,8 @@ pingdc_3: DC3(美国-迈阿密)
 pingdc_4: DC4(荷兰-阿姆斯特丹)
 pingdc_5: DC5(新加坡)
 ## ping
+ping_probe_failed: "Telegram 探测失败或超时；未测量消息延迟。"
+ping_unavailable: "不可用"
 ping_des: 计算 RustMaid 与 Telegram 之间的封包和信息延迟。
 ## topcloud
 topcloud_des: 生成一张资源占用的词云图片。
@@ -624,7 +642,8 @@ sb_exist: 此群组存在于自动封禁列表中。
 sb_no_exist: 此群组不存在于自动封禁列表中。
 sb_channel: 成功在本群封禁此频道。
 #reload
-reload_des: 重新加载内置模块和插件。
+reload_des: "重载所有插件，或指定一个已安装的插件。"
+reload_parameters: "[插件名]"
 reload_ok: 重新加载内置模块和插件成功。
 #conversation
 conversation_already_in_error: 另一个操作正在进行中，请稍等片刻后重试。
@@ -638,3 +657,19 @@ health_isolated: "已隔离插件"
 health_watchdog: "事件循环监测"
 health_on: "已启用"
 health_off: "已停用"
+
+# Plugin reload command
+reload_all_success: "已重载全部插件（{count} 个处理器）。"
+reload_one_success: "已重载插件："
+reload_full_fallback: "该插件不支持单独重载，已重载所有插件："
+reload_failed: "无法重载所选插件。"
+
+# Transient plugin command progress
+progress_apt_update: "正在更新插件…"
+progress_apt_check: "正在检测插件…"
+progress_apt_install: "正在安装插件…"
+progress_apt_read: "正在读取插件信息…"
+progress_apt_source: "正在更新插件源…"
+progress_apt_change: "正在应用插件变更…"
+progress_reload: "正在重载插件…"
+progress_failed: "无法完成此命令。"

@@ -76,7 +76,7 @@ impl Offer {
             Self::Native(p) => {
                 let applied = native_apt::stage(root, catalog, &p, update).await?;
                 let changed = applied.changed();
-                changes.push_native(applied);
+                changes.push_native_for(applied, name.clone());
                 (Family::Native, changed)
             }
             Self::Distribution(p) => {
@@ -84,7 +84,7 @@ impl Offer {
                 // the requesting future must not detach a pending disk mutation.
                 let applied = local_apt::stage(root, &p, update)?;
                 let changed = applied.changed();
-                changes.push_local(applied);
+                changes.push_local_for(applied, name.clone());
                 (Family::Legacy, changed)
             }
             Self::Python(p) => {
@@ -102,7 +102,7 @@ impl Offer {
             }
             Self::Local(p) => bail!("no configured source for {:?}", p.name),
         };
-        if update && changed {
+        if changed {
             changes.record_update(family, name);
         }
         Ok(changed)

@@ -67,6 +67,11 @@ int: 數字
 rmpfp_p: 刪除了
 rmpfp_l: 張頭貼
 ## profile
+account_progress_read: "正在讀取 Telegram 資訊…"
+account_progress_repeat: "正在重複所選訊息…"
+account_progress_log: "正在儲存所選訊息…"
+account_progress_select: "正在核對要刪除的訊息…"
+account_progress_unconfirmed: "無法確認操作結果，請先檢查再重試。"
 profile_des: "依使用者名稱或 ID 查看資料。回覆訊息可查看傳送者，省略目標可查看自己。"
 user_target_parameters: "[使用者名稱或 ID]"
 profile_process: 生成用戶介紹摘要中…
@@ -287,6 +292,17 @@ id_des: 獲取一條訊息的所有資訊。
 id_hint: 以下：
 id_is_bot_yes: "是"
 id_da: 死號
+id_bot_label: "機器人"
+id_protected_label: "內容保護"
+id_topic_title: "話題標題"
+id_reply_message: "被回覆訊息 ID"
+id_reply_sender: "被回覆傳送者"
+id_forward_source: "轉發來源"
+id_forward_message: "原訊息 ID"
+id_forward_timestamp: "轉發來源時間戳"
+id_photo_id: "照片 ID"
+id_document_id: "文件 ID"
+id_hidden_origin: "已隱藏"
 ## uslog
 uslog_des: "輸入文字或回覆一則訊息，將它存入自己的「已儲存訊息」。"
 uslog_success: 紀錄了。
@@ -330,7 +346,7 @@ hitokoto_type_meme: 迷因
 #plugin
 ## apt
 apt_des: 用於管理插件。
-apt_parameters: "[list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting]"
+apt_parameters: "[list|update|search|show|status|install|remove|enable|disable|upload|export|source|setting]"
 apt_name: "RustMaid 插件管理器"
 apt_processing: 安裝插件中…
 apt_no_py: Error！無法獲取插件文件。
@@ -478,6 +494,8 @@ pingdc_3: DC3(美國-邁阿密)
 pingdc_4: DC4(荷蘭-阿姆斯特丹)
 pingdc_5: DC5(新加坡)
 ## ping
+ping_probe_failed: "Telegram 探測失敗或逾時；未測量訊息延遲。"
+ping_unavailable: "無法取得"
 ping_des: 計算 RustMaid 和 Telegram 之間的信息和數據包延遲。
 ## topcloud
 topcloud_des: 產生一張佔用資源的詞雲圖片。
@@ -623,7 +641,8 @@ sb_exist: 此群組存在於自動封禁列表中。
 sb_no_exist: 此群組不存在於自動封禁列表中。
 sb_channel: 成功在本群封禁此頻道。
 #reload
-reload_des: 重新加載內置模塊和插件。
+reload_des: "重新載入所有插件，或指定一個已安裝的插件。"
+reload_parameters: "[插件名]"
 reload_ok: 重新加載內置模塊和插件成功。
 #conversation
 conversation_already_in_error: 另一個操作正在進行中，請稍等片刻後重試。
@@ -637,3 +656,19 @@ health_isolated: "已隔離外掛"
 health_watchdog: "事件迴圈監測"
 health_on: "已啟用"
 health_off: "已停用"
+
+# Plugin reload command
+reload_all_success: "已重新載入所有插件（{count} 個處理器）。"
+reload_one_success: "已重新載入插件："
+reload_full_fallback: "該插件不支援單獨重新載入，已重新載入所有插件："
+reload_failed: "無法重新載入所選插件。"
+
+# Transient plugin command progress
+progress_apt_update: "正在更新插件…"
+progress_apt_check: "正在檢查插件…"
+progress_apt_install: "正在安裝插件…"
+progress_apt_read: "正在讀取插件資訊…"
+progress_apt_source: "正在更新插件來源…"
+progress_apt_change: "正在套用插件變更…"
+progress_reload: "正在重新載入插件…"
+progress_failed: "無法完成此命令。"

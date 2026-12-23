@@ -35,6 +35,17 @@ pub(crate) enum Outgoing<'a> {
         id: u64,
         phase: ReloadPhase,
     },
+    PluginUnload {
+        id: u64,
+        owner: &'a str,
+        commit: bool,
+    },
+    PluginReconcile {
+        id: u64,
+        owner: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token: Option<u64>,
+    },
     Ping {
         id: u64,
     },

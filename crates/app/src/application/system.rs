@@ -10,7 +10,6 @@ use pagermaid_model::{Action, Event, FormattedText, TextStyle};
 use pagermaid_services::{
     diagnostics,
     restart::{Receipt, Target},
-    Services,
 };
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, Notify, OnceCell};
@@ -46,9 +45,8 @@ pub(super) fn validate_worker_request(method: &str, action: &Action) -> Result<(
     Ok(())
 }
 
-pub(super) async fn registrations(db: Services) -> Result<[Value; 4]> {
-    let language = tokio::task::spawn_blocking(move || db.language()).await??;
-    Ok([
+pub(super) fn registrations(language: &pagermaid_services::i18n::Catalog) -> [Value; 4] {
+    [
         ("restart", "Restart RustMaid", None),
         ("send_log", "Send filtered runtime logs to your Saved Messages.", None),
         ("sh", "Show the version or echo literal text in Saved Messages.", Some("version | echo <text>")),
@@ -64,12 +62,13 @@ pub(super) async fn registrations(db: Services) -> Result<[Value; 4]> {
             row["parameters"] = language.text(&format!("{name}_parameters"), usage).into();
         }
         row
-    }))
+    })
 }
 
 #[derive(Default)]
 pub(super) struct PacketState {
     accepted: OnceCell<()>,
+    send_log_outcome: Mutex<Option<std::result::Result<(), &'static str>>>,
     diagnostic_edit: Mutex<Option<std::result::Result<(), &'static str>>>,
     restart: OnceLock<Arc<Notify>>,
 }
@@ -211,6 +210,62 @@ impl Runtime {
             matched.is_some(),
             "this system action requires its own owner command with no arguments"
         );
+        // Log export uses the original verified Saved Messages command and
+        // owner-bound transport. Reserve it before any edit or upload so a
+        // dropped acknowledgement cannot duplicate progress or the export.
+        if method == "send_log" {
+            let chat = pagermaid_user_commands::LogChat::from_command(&event, &owner)?;
+            let mut outcome = state.send_log_outcome.lock().await;
+            if let Some(previous) = *outcome {
+                return previous.map_err(anyhow::Error::msg);
+            }
+            *outcome = Some(Err("log export was interrupted"));
+            let settings = self.builtins.services().clone();
+            let result = async {
+                let language = tokio::task::spawn_blocking(move || settings.language()).await??;
+                let (result, attempted) = super::progress::run(
+                    self,
+                    &event,
+                    Some(owner.id),
+                    (!event
+                        .raw
+                        .as_ref()
+                        .is_some_and(|raw| raw["rich_editable"] == false))
+                    .then_some(super::progress::Notice::delayed(
+                        "send_log_progress",
+                        "Preparing the filtered log file…",
+                    )),
+                    async {
+                        let entries = pagermaid_web::instance_log_tail(self.root(), 0).await?;
+                        chat.prepare(&entries, &language).await
+                    },
+                )
+                .await;
+                // Preparation cannot edit, send or delete the command while
+                // the delayed edit is still pending. A failed preparation
+                // cannot have published a visible file, so its failure
+                // notice is safe. A lost final-send acknowledgement is
+                // different: do not overwrite a possible no-log edit or
+                // issue a second upload when the first outcome is uncertain.
+                match result {
+                    Ok(prepared) => prepared.finish().await,
+                    Err(error) => {
+                        if attempted {
+                            let _ = owner
+                                .edit(event.response(language.text(
+                                    "send_log_failed",
+                                    "Could not prepare the filtered log file.",
+                                )))
+                                .await;
+                        }
+                        Err(error)
+                    }
+                }
+            }
+            .await;
+            *outcome = Some(result.as_ref().map(|_| ()).map_err(|_| "log export failed"));
+            return result;
+        }
         state
             .accepted
             .get_or_try_init(|| async {
@@ -253,9 +308,7 @@ impl Runtime {
                     }
                     return Ok(());
                 }
-                let chat = pagermaid_user_commands::LogChat::from_command(&event, &owner)?;
-                let entries = pagermaid_web::instance_log_tail(self.root(), 0).await?;
-                chat.send(&entries, &language).await
+                unreachable!("validated system command")
             })
             .await
             .map(|_| ())

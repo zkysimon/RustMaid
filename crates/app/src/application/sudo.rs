@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use pagermaid_model::Event;
@@ -17,7 +17,8 @@ use crate::{
 pub(super) fn targets_peer(handler: &str) -> bool {
     matches!(
         handler,
-        "sudo.add"
+        "sudo.list"
+            | "sudo.add"
             | "sudo.remove"
             | "sudo.gaddu"
             | "sudo.gdelu"
@@ -110,6 +111,69 @@ impl Runtime {
             .invoke(registration, event, arguments, commands)
             .await;
         let (result, delivery): (_, &dyn Transport) = match result {
+            Ok(result)
+                if handler == "sudo.list"
+                    && arguments.trim().is_empty()
+                    && result.handled
+                    && owner.is_some() =>
+            {
+                let (answer, attempted) = super::progress::run(
+                    self,
+                    event,
+                    owner,
+                    Some(super::progress::Notice::delayed(
+                        "account_progress_read",
+                        "Getting Telegram information…",
+                    )),
+                    async {
+                        let db = self.builtins.services().clone();
+                        let members = tokio::task::spawn_blocking(move || db.sudo_members()).await??;
+                        let mut labels = BTreeMap::new();
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                        for id in members.into_iter().take(32) {
+                            let managed = Managed(&transport);
+                            let lookup =
+                                pagermaid_user_commands::sudo_peer_label(event, &managed, id);
+                            // Limit latency and retain IDs for missing/slow peers.
+                            match tokio::time::timeout_at(deadline, lookup).await {
+                                Ok(Some(label)) => {
+                                    labels.insert(id, label);
+                                }
+                                Ok(None) => (),
+                                Err(_) => break,
+                            }
+                        }
+                        // Re-run routing and authorization with the current membership after I/O.
+                        self.builtins
+                            .sudo_list_with_labels(event, arguments, commands, labels)
+                            .await
+                    },
+                )
+                .await;
+                let answer = match answer {
+                    Ok(answer) if answer.handled || !attempted => answer,
+                    Err(error) if !attempted => return Err(error),
+                    // If fresh authorization fails or the lookup cannot produce a
+                    // result, close our own progress edit without exposing any data.
+                    outcome => {
+                        if let Err(error) = outcome {
+                            self.record(format!("sudo.list: {error:#}"));
+                        }
+                        let db = self.builtins.services().clone();
+                        let message = tokio::task::spawn_blocking(move || {
+                            db.language().ok().map(|language| {
+                                language.text("progress_failed", "Could not complete this command.").to_owned()
+                            })
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "Could not complete this command.".to_owned());
+                        CallbackResult::handled(vec![event.response(message)])
+                    }
+                };
+                (answer, &transport)
+            }
             Err(error) if error.is::<SudoReplyRequired>() => {
                 let answer =
                     match pagermaid_user_commands::sudo_reply_target(event, &Managed(&transport))

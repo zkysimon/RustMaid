@@ -31,9 +31,48 @@ mod sdk_methods;
 mod sdk_types;
 mod services;
 mod startup;
+mod unload_profile;
 
 pub fn install(py: Python<'_>, root: &Path, bridge: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
     imports::load(py, root, bridge)
+}
+
+/// Internal host control-plane check, intentionally not available as a Python
+/// SDK method. The worker is responsible for fencing dispatch and publication.
+pub fn can_unload(runtime: &Bound<'_, PyAny>, owner: &str) -> PyResult<bool> {
+    runtime
+        .downcast::<registration::Facade>()?
+        .borrow()
+        .can_unload(runtime.py(), owner)
+}
+
+/// Internal host control-plane commit. A false receipt has no runtime changes.
+pub fn unload(runtime: &Bound<'_, PyAny>, owner: &str) -> PyResult<bool> {
+    runtime
+        .downcast::<registration::Facade>()?
+        .borrow()
+        .unload(runtime.py(), owner)
+}
+
+pub fn prepare_reconcile(runtime: &Bound<'_, PyAny>, owner: &str) -> PyResult<Option<Py<PyAny>>> {
+    imports::prepare_reconcile(runtime.downcast::<registration::Facade>()?, owner)
+}
+
+pub fn reconcile_snapshot(
+    runtime: &Bound<'_, PyAny>,
+    plan: &Bound<'_, PyAny>,
+) -> PyResult<serde_json::Value> {
+    imports::reconcile_snapshot(
+        runtime.downcast::<registration::Facade>()?,
+        plan.downcast::<imports::ReconcilePlan>()?,
+    )
+}
+
+pub fn commit_reconcile(runtime: &Bound<'_, PyAny>, plan: &Bound<'_, PyAny>) -> PyResult<bool> {
+    imports::commit_reconcile(
+        runtime.downcast::<registration::Facade>()?,
+        plan.downcast::<imports::ReconcilePlan>()?,
+    )
 }
 
 #[cfg(test)]

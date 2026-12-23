@@ -24,7 +24,7 @@ const CHILDREN: &[&str] = &[
     "list", "export", "move", "setting",
 ];
 
-const USAGE: &str = "[list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting]";
+const USAGE: &str = "[list|update|search|show|status|install|remove|enable|disable|upload|export|source|setting]";
 
 pub(super) fn registrations() -> Vec<Value> {
     let row = |name: &str, handler: &str| {
@@ -49,14 +49,19 @@ pub(super) fn registrations() -> Vec<Value> {
     apt["description"] = "Manage plugins and their sources.".into();
     rows.extend([
         child("source", "apt_source"),
-        child("reload", "reload"),
+        {
+            let mut reload = row("reload", "reload");
+            reload["parameters"] = "[name]".into();
+            reload["description"] = "Reload all plugins, or reload one installed plugin.".into();
+            reload
+        },
         apt,
     ]);
     rows
 }
 
 pub(super) fn handles(handler: &str) -> bool {
-    matches!(handler, "apt" | "apt_source")
+    matches!(handler, "apt" | "apt_source" | "reload")
         || handler
             .strip_prefix("apt.")
             .is_some_and(|child| CHILDREN.contains(&child))
@@ -90,7 +95,7 @@ pub(super) fn arguments<'a>(handler: &str, text: &'a str) -> Vec<&'a str> {
 
 pub(super) fn sensitive(handler: &str, args: &[&str]) -> bool {
     match handler {
-        "apt.install" => true,
+        "apt.install" | "reload" => true,
         "apt.update" => args.len() <= 1,
         "apt.enable" | "apt.disable" | "apt.remove" | "apt.upload" | "apt.move" => args.len() == 1,
         "apt_source" => matches!(args.first(), Some(&"add" | &"del")),
@@ -134,7 +139,7 @@ impl Removal {
             Self::Catalog(change) => (change.plugin.name.clone(), Changes::from(change)),
             Self::Distribution(name, change) => {
                 let mut changes = Changes::default();
-                changes.push_local(change);
+                changes.push_local_for(change, name.clone());
                 (name, changes)
             }
         }
@@ -176,8 +181,34 @@ impl Drop for PacketState {
     }
 }
 
+/// Classify owner commands before catalog construction or media transfer.
+/// A filename is only known after the checked Telegram reply is read; do not
+/// imply that attachment validation has already completed.
+fn command_notice(runtime: &Runtime, event: &Event, handler: &str, args: &[&str], has_child: bool)
+    -> Option<super::progress::Notice> {
+    use super::progress::Notice;
+    match (handler,args) {
+        ("apt.update", [] | [_]) => Some(Notice::delayed("progress_apt_update","Updating plugins…")),
+        ("apt.install", []) if has_child => {
+            let host = crate::user_commands::Managed(runtime.transport.as_ref());
+            pagermaid_user_commands::original_package_reply(event,&host).ok().filter(|v|*v)
+                .map(|_| Notice::delayed("progress_apt_check","Checking plugin…"))
+        }
+        ("apt.install", [_, ..]) => Some(Notice::delayed("progress_apt_install","Installing plugins…")),
+        ("apt.list", _) | ("apt.show" | "apt.search", [_])
+            | ("apt.export", _) | ("apt.status", []) => Some(Notice::delayed("progress_apt_read","Reading plugin information…")),
+        ("apt_source", ["add", _] | ["add", _, "pyro" | "modify" | "native"] | ["del", _])
+            => Some(Notice::delayed("progress_apt_source","Updating plugin sources…")),
+        ("apt.enable" | "apt.disable" | "apt.remove", [_])
+            => Some(Notice::delayed("progress_apt_change","Applying plugin changes…")),
+        ("reload", [] | [_]) => Some(Notice::delayed("progress_reload","Reloading plugins…")),
+        _ => None,
+    }
+}
+
 fn failure_notice(handler: &str) -> &'static str {
     match handler {
+        "reload" => "Could not reload the selected plugins.",
         "apt.update" => "Could not update the selected plugins from their installed sources.",
         "apt.install" | "apt.move" => "Could not install the selected plugin.",
         "apt.upload" => "Could not share the selected plugin.",
@@ -216,20 +247,22 @@ fn saved_attachment_owner(event: &Event) -> Option<i64> {
 }
 
 impl Runtime {
-    async fn activate_packages(&self, changes: Changes, allow_repair: bool) -> Result<()> {
-        changes
-            .activate(|| async {
-                if self.current.read().await.is_none() {
-                    return Ok(());
-                }
-                if allow_repair {
-                    self.reload_available_locked().await
-                } else {
-                    self.load_locked().await
-                }
-            })
-            .await
+    pub(super) async fn activate_packages(
+        &self,
+        changes: Changes,
+        allow_repair: bool,
+    ) -> Result<()> {
+        self.activate_changes(
+            changes,
+            if allow_repair {
+                super::Activation::Repair
+            } else {
+                super::Activation::Strict
+            },
+        )
+        .await
     }
+
     /// No reload hooks or Telegram actions on this endpoint: the legacy caller
     /// waits synchronously. Refuse a busy generation instead of blocking its hooks.
     pub(super) async fn stage_plugin_file(
@@ -278,8 +311,12 @@ impl Runtime {
                     match packages::find(&dir, &lookup) {
                         Ok(package) => {
                             ensure!(package.family == Family::Legacy, "select a plugin file");
-                            if local_apt::managed_names(self.root())?.contains(&package.name) {
-                                let change = remove_distribution(self.root(), &package, selection)?;
+                            if historical_selector(selection) {
+                                ensure!(
+                                    !local_apt::is_managed(self.root(), &package.name)?,
+                                    "installed package belongs to a different or conflicting source"
+                                );
+                            } else if let Some(change) = remove_distribution(self.root(), &package, selection)? {
                                 return Ok(Some(Staged::Removed(change)));
                             }
                             ensure!(package.path.is_file(), "select a plugin file");
@@ -337,62 +374,60 @@ impl Runtime {
         if let Some(state) = &state {
             state.check(handler, args)?;
         }
-        let prepare = || async {
-            let _lock = if sensitive {
-                Some(self.reload_lock.lock().await)
-            } else {
-                None
-            };
-            let services = self.builtins.services().clone();
-            let root = self.root().to_owned();
-            let (catalog, language) = tokio::task::spawn_blocking(move || -> Result<_> {
-                Ok((Catalog::new(root)?, services.language()?))
-            })
-            .await??;
-            let apt = Apt {
-                runtime: self,
-                catalog,
-                lang: language,
-                event,
-                prefix,
-                spelling,
-            };
-            if let ("apt.upload", [selector]) = (handler, args) {
-                let exported =
-                    crate::package_exchange::export(self.root(), &apt.catalog, selector).await;
-                let reply = match exported {
-                    Ok(document) => Reply::Document(document),
-                    Err(error) if error.is::<packages::NotInstalled>() => {
-                        Reply::Text(apt.not_installed().into())
-                    }
-                    Err(error) => return Err(error),
-                };
-                return Ok((apt, Some(reply)));
-            }
-            let staged = state
-                .as_ref()
-                .and_then(|s| s.file.lock().unwrap_or_else(|e| e.into_inner()).take());
-            let text = match staged {
-                Some(Staged::Removed(change)) => {
-                    let (name, changes) = change.into_changes();
-                    self.activate_packages(changes, true).await?;
-                    Some(format!("{} {name}", apt.text("apt_remove_success", "Removed")).into())
-                }
-                Some(Staged::Moved(name)) => {
-                    Some(format!("{} {name}", apt.text("apt_installed", "Installed")).into())
-                }
-                None => apt.command(handler, args, has_child).await?,
-            };
-            Ok::<_, anyhow::Error>((apt, text.map(Reply::Text)))
-        };
         let deliver = || async {
+            let runtime = self.identity.upgrade().context("plugin runtime closed")?;
+            let owned_event = event.clone();
+            let owned_handler = handler.to_owned();
+            let owned_args: Vec<String> = args.iter().map(|part| (*part).to_owned()).collect();
+            let owned_prefix = prefix.to_owned();
+            let owned_spelling = spelling.to_owned();
+            let owned_state = state.clone();
+            let prepare = async {
+                if sensitive {
+                // Detach the mutation from the requesting packet's cancellation;
+                // keep its lock and undo token through the worker receipt.
+                tokio::spawn(async move {
+                    let args = owned_args.iter().map(String::as_str).collect::<Vec<_>>();
+                    runtime
+                        .prepare_apt(
+                            &owned_event,
+                            &owned_handler,
+                            &args,
+                            has_child,
+                            &owned_prefix,
+                            &owned_spelling,
+                            sensitive,
+                            owned_state,
+                        )
+                        .await
+                })
+                .await
+                .context("plugin transaction task")?
+            } else {
+                self.prepare_apt(
+                    event,
+                    handler,
+                    args,
+                    has_child,
+                    prefix,
+                    spelling,
+                    sensitive,
+                    state.clone(),
+                )
+                .await
+            }
+            };
             // The mutation lock has been released before delivering either a
             // bounded document snapshot or a reply to the pinned owner packet.
-            let text = match prepare().await {
-                Ok((_, None)) => return Ok(()),
-                Ok((_, Some(Reply::Text(text)))) => text,
-                Ok((apt, Some(Reply::Document(file)))) => {
-                    match apt.upload(&file.filename, &file.bytes).await {
+            let (prepared, _) = super::progress::run(
+                self,event,attachment_owner,command_notice(self,event,handler,args,has_child),
+                prepare
+            ).await;
+            let text = match prepared {
+                Ok(None) => return Ok(()),
+                Ok(Some(Reply::Text(text))) => text,
+                Ok(Some(Reply::Document(file))) => {
+                    match upload_document(self, event, &file.filename, &file.bytes).await {
                         Ok(()) => return Ok(()),
                         Err(error) => {
                             self.record(format!("apt upload: {error:#}"));
@@ -451,6 +486,87 @@ impl Runtime {
             deliver().await
         }
     }
+    async fn prepare_apt(
+        &self,
+        event: &Event,
+        handler: &str,
+        args: &[&str],
+        has_child: bool,
+        prefix: &str,
+        spelling: &str,
+        sensitive: bool,
+        state: Option<std::sync::Arc<PacketState>>,
+    ) -> Result<Option<Reply>> {
+        let _lock = if sensitive {
+            Some(self.reload_lock.lock().await)
+        } else {
+            None
+        };
+        let services = self.builtins.services().clone();
+        let root = self.root().to_owned();
+        let (catalog, language) = tokio::task::spawn_blocking(move || -> Result<_> {
+            Ok((Catalog::new(root)?, services.language()?))
+        })
+        .await??;
+        let apt = Apt {
+            runtime: self,
+            catalog,
+            lang: language,
+            event,
+            prefix,
+            spelling,
+        };
+        if let ("apt.upload", [selector]) = (handler, args) {
+            let exported =
+                crate::package_exchange::export(self.root(), &apt.catalog, selector).await;
+            let reply = match exported {
+                Ok(document) => Reply::Document(document),
+                Err(error) if error.is::<packages::NotInstalled>() => {
+                    Reply::Text(apt.not_installed().into())
+                }
+                Err(error) => return Err(error),
+            };
+            return Ok(Some(reply));
+        }
+        let staged = state
+            .as_ref()
+            .and_then(|s| s.file.lock().unwrap_or_else(|e| e.into_inner()).take());
+        let text = match staged {
+            Some(Staged::Removed(change)) => {
+                let (name, changes) = change.into_changes();
+                self.activate_packages(changes, true).await?;
+                Some(format!("{} {name}", apt.text("apt_remove_success", "Removed")).into())
+            }
+            Some(Staged::Moved(name)) => {
+                Some(format!("{} {name}", apt.text("apt_installed", "Installed")).into())
+            }
+            None => apt.command(handler, args, has_child).await?,
+        };
+        Ok(text.map(Reply::Text))
+    }
+}
+
+async fn upload_document(
+    runtime: &Runtime,
+    event: &Event,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    pagermaid_user_commands::package_document_stem(filename)
+        .context("invalid package document name")?;
+    let language = runtime.builtins.services().language()?;
+    runtime
+        .transport
+        .invoke(event.response(language.text("apt_uploading", "Uploading plugin…")))
+        .await?;
+    pagermaid_user_commands::send_titled_package_document(
+        event,
+        &crate::user_commands::Managed(runtime.transport.as_ref()),
+        filename,
+        bytes,
+        language.text("apt_name", "RustMaid Plugins Manager"),
+    )
+    .await
 }
 
 struct Apt<'a> {
@@ -503,6 +619,33 @@ impl Apt<'_> {
         has_child: bool,
     ) -> Result<Option<FormattedText>> {
         let result = match (handler, args) {
+            ("reload", []) => {
+                self.runtime.load_locked().await?;
+                self.text("reload_all_success", "Reloaded {count} handlers.")
+                    .replace("{count}", &self.runtime.registered().await.len().to_string())
+                    .into()
+            }
+            ("reload", [name]) => match self.runtime.reload_named_locked(name).await {
+                Ok(true) => format!(
+                    "{} {name}",
+                    self.text("reload_one_success", "Reloaded plugin:")
+                )
+                .into(),
+                Ok(false) => format!(
+                    "{} {name}",
+                    self.text(
+                        "reload_full_fallback",
+                        "Reloaded all plugins because targeted reload is unavailable for:"
+                    )
+                )
+                .into(),
+                Err(error) => {
+                    self.runtime.record(format!("reload {name}: {error:#}"));
+                    self.text("reload_failed", "Could not reload the selected plugin.")
+                        .into()
+                }
+            },
+            ("reload", _) => self.argument_error().into(),
             ("apt", [] | ["help"]) => {
                 let mut text = self.heading();
                 text.push("\n");
@@ -807,7 +950,7 @@ impl Apt<'_> {
                     Err(error) => return Err(error),
                 }
                 if let Some(receipt) = local_apt::stage_detach_file(root, name)? {
-                    changes.push_local(receipt);
+                    changes.push_local_for(receipt, name.to_owned());
                 }
                 changes.push(self.catalog.install_attachment(name, attachment).await?);
             } else {
@@ -1011,8 +1154,12 @@ impl Apt<'_> {
             }
         };
         let name = &package.name;
+        // A bare remove asks the publication transaction directly. It
+        // validates the selected receipt, installed digest and conflicting
+        // historical record once; no need to parse every other receipt first.
         let managed = package.family == Family::Legacy
-            && local_apt::managed_names(self.runtime.root())?.contains(name);
+            && (handler != "apt.remove" || historical_selector(selector))
+            && local_apt::is_managed(self.runtime.root(), name)?;
         ensure!(
             !managed || !pagermaid_catalog::local_versions(self.runtime.root())?.contains_key(name),
             "conflicting installed sources"
@@ -1022,12 +1169,11 @@ impl Apt<'_> {
             return Ok(self.not_installed());
         }
         if handler == "apt.remove" {
-            let removal = if managed {
-                Some(remove_distribution(
-                    self.runtime.root(),
-                    &package,
-                    selector,
-                )?)
+            let distribution = if package.family == Family::Legacy && !historical_selector(selector) {
+                remove_distribution(self.runtime.root(), &package, selector)?
+            } else { None };
+            let removal = if distribution.is_some() {
+                distribution
             } else if historical {
                 Some(Removal::Catalog(
                     self.catalog
@@ -1070,26 +1216,6 @@ impl Apt<'_> {
             "{} {name} {label}",
             self.text("apt_plugin", "Plugin")
         ))
-    }
-
-    async fn upload(&self, filename: &str, bytes: &[u8]) -> Result<()> {
-        pagermaid_user_commands::package_document_stem(filename)
-            .context("invalid package document name")?;
-        self.runtime
-            .transport
-            .invoke(
-                self.event
-                    .response(self.text("apt_uploading", "Uploading plugin…")),
-            )
-            .await?;
-        pagermaid_user_commands::send_titled_package_document(
-            self.event,
-            &crate::user_commands::Managed(self.runtime.transport.as_ref()),
-            filename,
-            bytes,
-            self.title(),
-        )
-        .await
     }
 
     async fn sources(&self, args: &[&str]) -> Result<FormattedText> {
@@ -1150,15 +1276,13 @@ fn remove_distribution(
     root: &std::path::Path,
     package: &packages::Package,
     selector: &str,
-) -> Result<Removal> {
+) -> Result<Option<Removal>> {
     ensure!(
-        !historical_selector(selector)
-            && !pagermaid_catalog::local_versions(root)?.contains_key(&package.name),
+        !historical_selector(selector),
         "installed package belongs to a different or conflicting source"
     );
-    let change =
-        local_apt::stage_remove(root, &package.name)?.context("package ownership changed")?;
-    Ok(Removal::Distribution(package.name.clone(), change))
+    Ok(local_apt::stage_remove(root, &package.name)?
+        .map(|change| Removal::Distribution(package.name.clone(), change)))
 }
 
 fn local_selector(selector: &str) -> (String, String) {

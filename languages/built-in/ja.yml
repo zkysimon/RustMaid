@@ -67,6 +67,11 @@ int: integer
 rmpfp_p: Removed
 rmpfp_l: profile pictures。
 ## profile
+account_progress_read: "Telegram の情報を取得しています…"
+account_progress_repeat: "選択したメッセージを再送しています…"
+account_progress_log: "選択したメッセージを保存しています…"
+account_progress_select: "削除対象のメッセージを確認しています…"
+account_progress_unconfirmed: "結果を確認できませんでした。再試行する前に状態を確認してください。"
 profile_des: "ユーザー名や ID、返信でプロフィールを表示します。対象を省略すると自分のプロフィールを表示します。"
 user_target_parameters: "[ユーザー名または ID]"
 profile_process: Generating user profile summary 。
@@ -287,6 +292,17 @@ id_des: Get various information about a message。
 id_hint: The following is the information of the reply message in
 id_is_bot_yes: "Yes"
 id_da: dead number
+id_bot_label: "ボット"
+id_protected_label: "コンテンツ保護"
+id_topic_title: "トピック名"
+id_reply_message: "返信対象メッセージ ID"
+id_reply_sender: "返信対象の送信者"
+id_forward_source: "転送元"
+id_forward_message: "元のメッセージ ID"
+id_forward_timestamp: "転送元のタイムスタンプ"
+id_photo_id: "写真 ID"
+id_document_id: "ドキュメント ID"
+id_hidden_origin: "非公開"
 ## uslog
 uslog_des: "テキストまたは返信先のメッセージを自分の「保存したメッセージ」に保存します。"
 uslog_success: ログル
@@ -330,7 +346,7 @@ hitokoto_type_meme: trembling
 #plugin
 ## apt
 apt_des: Used to manage plugins installed to RustMaid.
-apt_parameters: "[list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting]"
+apt_parameters: "[list|update|search|show|status|install|remove|enable|disable|upload|export|source|setting]"
 apt_name: "RustMaid Plugins Manager"
 apt_processing: Installing plugins...
 apt_no_py: Something went wrong ~ Failed to get the plug-in file from the attachment.
@@ -478,6 +494,8 @@ pingdc_3: DC3 (Miami FL,USA)
 pingdc_4: DC4 (Amsterdam, NL)
 pingdc_5: DC5(Singapore)
 ## ping
+ping_probe_failed: "Telegram の応答がないため、メッセージの遅延は未測定です。"
+ping_unavailable: "測定不能"
 ping_des: Estimate ping between Telegram and RustMaid (Message and Packet)
 ## topcloud
 topcloud_des: Generate a wordcloud picture of resource usage.
@@ -623,7 +641,8 @@ sb_exist: This group exists in the automatic banned list.
 sb_no_exist: This group does't exist in the automatic banned list.
 sb_channel: Successfully blocked this channel in this group.
 #reload
-reload_des: RustMaidインスタンスをリロードします。
+reload_des: "すべてのプラグイン、または指定したプラグインを再読み込みします。"
+reload_parameters: "[プラグイン名]"
 reload_ok: 再読み込みに成功しました。
 #conversation
 conversation_already_in_error: すでに別の会話が進行中です。
@@ -637,3 +656,19 @@ health_isolated: "隔離されたプラグイン"
 health_watchdog: "イベントループ監視"
 health_on: "有効"
 health_off: "無効"
+
+# Plugin reload command
+reload_all_success: "すべてのプラグインを再読み込みしました（{count} ハンドラー）。"
+reload_one_success: "再読み込みしたプラグイン："
+reload_full_fallback: "個別再読み込みに対応していないため、すべて再読み込みしました："
+reload_failed: "プラグインを再読み込みできませんでした。"
+
+# Transient plugin command progress
+progress_apt_update: "プラグインを更新しています…"
+progress_apt_check: "プラグインを確認しています…"
+progress_apt_install: "プラグインをインストールしています…"
+progress_apt_read: "プラグイン情報を読み込んでいます…"
+progress_apt_source: "プラグインソースを更新しています…"
+progress_apt_change: "プラグインの変更を適用しています…"
+progress_reload: "プラグインを再読み込みしています…"
+progress_failed: "コマンドを完了できませんでした。"

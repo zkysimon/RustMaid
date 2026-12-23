@@ -18,6 +18,9 @@ use crate::registration::{CommandHandler, Owner};
 struct Records {
     known: BTreeSet<String>,
     batch: BTreeSet<String>,
+    retired: BTreeSet<String>,
+    dispatched: BTreeSet<String>,
+    escaped: BTreeSet<String>,
     loader_thread: Option<ThreadId>,
     errors: BTreeMap<String, String>,
     files: HashMap<PathBuf, String>,
@@ -143,8 +146,46 @@ impl Startup {
         self.records().errors.contains_key(id)
     }
 
+    pub fn mark_escaped(&self, id: &str) {
+        self.records().escaped.insert(id.to_owned());
+    }
+
+    pub fn escaped(&self, id: &str) -> bool {
+        self.records().escaped.contains(id)
+    }
+
+    pub fn mark_dispatched(&self, id: &str) {
+        self.records().dispatched.insert(id.to_owned());
+    }
+
+    pub fn was_dispatched(&self, id: &str) -> bool {
+        self.records().dispatched.contains(id)
+    }
+
+    pub fn retired(&self, id: &str) -> bool {
+        self.records().retired.contains(id)
+    }
+
+    pub fn retire(&self, id: &str) {
+        self.records().retired.insert(id.to_owned());
+    }
+
+    pub fn activate_fresh(&self, id: &str) {
+        let mut records = self.records();
+        records.retired.remove(id);
+        records.dispatched.remove(id);
+        records.escaped.remove(id);
+        records.known.insert(id.to_owned());
+    }
+
     pub fn check(&self, id: &str) -> PyResult<()> {
-        if let Some(message) = self.records().errors.get(id) {
+        let records = self.records();
+        if records.retired.contains(id) {
+            return Err(PyImportError::new_err(format!(
+                "legacy plugin {id:?} was unloaded"
+            )));
+        }
+        if let Some(message) = records.errors.get(id) {
             return Err(PyImportError::new_err(format!(
                 "legacy plugin {id:?} failed: {message}"
             )));

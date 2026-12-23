@@ -669,3 +669,217 @@ fn local_archive_views_restore_committed_files_in_both_dialects() {
     }
     worker.close();
 }
+
+#[test]
+#[ignore = "requires the pinned SDKs and legacy services"]
+fn targeted_unload_preserves_unrelated_pending_sdk_callback() {
+    for dialect in ["modify", "pyro"] {
+        let root = tempfile::tempdir().unwrap();
+        let plugins = root.path().join("plugins");
+        fs::create_dir(&plugins).unwrap();
+        fs::create_dir(root.path().join("data")).unwrap();
+        fs::write(
+            root.path().join("data/plugin_dialects.json"),
+            json!({"target":dialect,"pending":"pyro"}).to_string(),
+        )
+        .unwrap();
+        fs::write(plugins.join("target.py"),
+            "from pagermaid.listener import listener\n@listener(command='target')\nasync def command(message): pass\n").unwrap();
+        fs::write(
+            plugins.join("pending.py"),
+            r#"
+from pagermaid import bot
+from pyrogram import filters, raw
+@bot.on_message(filters.regex("^pending$"))
+async def pending(client, message):
+    state = await client.invoke(raw.functions.updates.GetState())
+    assert isinstance(state, raw.types.updates.State) and state.pts == 7
+"#,
+        )
+        .unwrap();
+        let mut worker = Worker::start(root.path());
+        let ready = worker.ready();
+        assert_eq!(ready["plugin_unload_v1"], true, "{ready}");
+        assert!(ready.get("issues").is_none(), "{ready}");
+        let routes = ready["registrations"].as_array().unwrap();
+        let target = routes
+            .iter()
+            .find(|row| row["plugin"] == "target" && row["kind"] == "message")
+            .unwrap();
+        let pending = routes
+            .iter()
+            .find(|row| row["plugin"] == "pending")
+            .unwrap();
+        let event = json!({"id":5,"chat_id":-123,"sender_id":42,"outgoing":true,
+            "text":"pending","kind":"message"});
+        let invoke_pending = |id| {
+            json!({"type":"dispatch","id":id,"plugin":"pending",
+            "handler":pending["handler"],"event":event})
+        };
+        let hold = |id, owner, commit| json!({"type":"plugin_unload","id":id,"owner":owner,"commit":commit});
+        let receipt =
+            |id, unload| json!({"type":"result","id":id,"actions":[],"stop":false,"unload":unload});
+        worker.send(invoke_pending(1));
+        let rpc = worker.receive();
+        assert_eq!(rpc["type"], "rpc", "{rpc}");
+        assert_eq!(rpc["action"]["extra"]["tl"], "KojU7Q==");
+        // Busy owner and unsupported non-passive source cannot be retired.
+        worker.send(hold(2, "pending", false));
+        assert_eq!(worker.receive(), receipt(2, false));
+        worker.send(hold(3, "target", false));
+        assert_eq!(worker.receive(), receipt(3, true));
+        // Commit without a disk transaction must not mutate anything.
+        worker.send(hold(4, "target", true));
+        assert_eq!(worker.receive(), receipt(4, false));
+        worker.send(hold(5, "target", false));
+        assert_eq!(worker.receive(), receipt(5, true));
+        fs::rename(
+            plugins.join("target.py"),
+            plugins.join("target.py.disabled"),
+        )
+        .unwrap();
+        worker.send(hold(6, "target", true));
+        assert_eq!(worker.receive(), receipt(6, true));
+        worker.send(json!({"type":"dispatch","id":7,"plugin":"target","handler":target["handler"],"event":event}));
+        assert_eq!(
+            worker.receive(),
+            json!({"type":"result","id":7,"actions":[],"stop":false,"propagation":"skipped"})
+        );
+        // An unrelated in-flight SDK await is not cancelled by retirement.
+        worker.send(json!({"type":"rpc_result","id":rpc["id"],
+            "value":{"tl":"PipspQcAAAAAAAAAAAAAAAEAAAAAAAAA"}}));
+        let completed = worker.receive();
+        assert_eq!(completed["type"], "result", "{completed}");
+        assert_eq!(completed["id"], 1, "{completed}");
+        // It can use the original worker again without reimporting a plugin.
+        worker.send(invoke_pending(8));
+        let second_rpc = worker.receive();
+        assert_eq!(second_rpc["type"], "rpc");
+        worker.send(json!({"type":"rpc_result","id":second_rpc["id"],
+            "value":{"tl":"PipspQcAAAAAAAAAAAAAAAEAAAAAAAAA"}}));
+        let completed = worker.receive();
+        assert_eq!(completed["type"], "result", "{completed}");
+        assert_eq!(completed["id"], 8, "{completed}");
+        worker.close();
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned SDKs and legacy services"]
+fn targeted_reconcile_installs_updates_reloads_and_rejects_stale_plans() {
+    for dialect in ["modify", "pyro"] {
+        let root = tempfile::tempdir().unwrap();
+        let plugins = root.path().join("plugins");
+        fs::create_dir(&plugins).unwrap();
+        fs::create_dir(root.path().join("data")).unwrap();
+        fs::write(
+            root.path().join("data/plugin_dialects.json"),
+            json!({"target":dialect,"keep":dialect,"extra":dialect}).to_string(),
+        )
+        .unwrap();
+        let source = |command: &str| {
+            format!(
+            "from pagermaid.listener import listener\n@listener(command={command:?})\nasync def cmd(message): pass\n")
+        };
+        let target = plugins.join("target.py");
+        fs::write(&target, source("before")).unwrap();
+        fs::write(plugins.join("keep.py"), source("keep")).unwrap();
+        let mut worker = Worker::start(root.path());
+        let ready = worker.ready();
+        assert_eq!(ready["plugin_reconcile_v1"], true, "{ready}");
+        assert!(ready.get("issues").is_none(), "{ready}");
+        let find = |snapshot: &Value, owner: &str| -> Value {
+            snapshot["registrations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["plugin"] == owner && row["kind"] == "message")
+                .unwrap()
+                .clone()
+        };
+        let old = find(&ready, "target");
+        let untouched = find(&ready, "keep");
+        let invoke = |id, row: &Value| {
+            json!({"type":"dispatch","id":id,
+            "plugin":row["plugin"],"handler":row["handler"],
+            "matched_prefix":",","matched_command":row["command"],"event":{
+                "id":id,"chat_id":-123,"sender_id":42,"outgoing":true,"kind":"message",
+                "text":format!(",{}", row["command"].as_str().unwrap())
+            }})
+        };
+        let plan = |id, owner| json!({"type":"plugin_reconcile","id":id,"owner":owner});
+        let commit = |id, owner, token| json!({"type":"plugin_reconcile","id":id,"owner":owner,"token":token});
+        let committed = |id, applied| {
+            json!({"type":"result","id":id,"actions":[],"stop":false,
+            "reconcile":{"phase":"committed","applied":applied}})
+        };
+        worker.send(invoke(1, &untouched));
+        assert_eq!(worker.receive()["type"], "result");
+        fs::write(&target, "def broken(").unwrap();
+        worker.send(plan(2, "target"));
+        assert_eq!(worker.receive()["type"], "error");
+        // Invalid, read-only preparation leaves the predecessor callable.
+        worker.send(invoke(3, &old));
+        let old_ok = worker.receive();
+        assert_eq!(old_ok["type"], "result", "{old_ok}");
+        assert_ne!(old_ok["propagation"], "skipped");
+
+        fs::write(&target, source("after")).unwrap();
+        worker.send(plan(4, "target"));
+        let prepared = worker.receive();
+        assert_eq!(prepared["reconcile"]["phase"], "planned", "{prepared}");
+        assert_eq!(prepared["reconcile"]["token"], 4);
+        worker.send(commit(5, "target", 123));
+        assert_eq!(worker.receive(), committed(5, false));
+        worker.send(plan(6, "target"));
+        let prepared = worker.receive();
+        assert_eq!(prepared["reconcile"]["phase"], "planned", "{prepared}");
+        fs::write(&target, source("changed_between")).unwrap();
+        worker.send(commit(7, "target", 6));
+        assert_eq!(worker.receive(), committed(7, false));
+
+        fs::write(&target, source("after")).unwrap();
+        worker.send(plan(8, "target"));
+        let prepared = worker.receive();
+        let updated = find(&prepared["reconcile"]["snapshot"], "target");
+        assert_eq!(find(&prepared["reconcile"]["snapshot"], "keep"), untouched);
+        assert_eq!(updated["command"], "after");
+        assert_ne!(updated["handler"], old["handler"]);
+        worker.send(commit(9, "target", 8));
+        assert_eq!(worker.receive(), committed(9, true));
+        worker.send(invoke(10, &old));
+        assert_eq!(worker.receive()["propagation"], "skipped");
+        worker.send(invoke(11, &updated));
+        let live = worker.receive();
+        assert_eq!(live["type"], "result", "{live}");
+        assert_ne!(live["propagation"], "skipped", "{live}");
+
+        // Explicit reload with unchanged source still rotates callback IDs.
+        worker.send(plan(12, "target"));
+        let prepared = worker.receive();
+        let reloaded = find(&prepared["reconcile"]["snapshot"], "target");
+        assert_ne!(reloaded["handler"], updated["handler"]);
+        worker.send(commit(13, "target", 12));
+        assert_eq!(worker.receive(), committed(13, true));
+        worker.send(invoke(14, &updated));
+        assert_eq!(worker.receive()["propagation"], "skipped");
+
+        fs::write(plugins.join("extra.py"), source("extra")).unwrap();
+        worker.send(plan(15, "extra"));
+        let prepared = worker.receive();
+        let extra = find(&prepared["reconcile"]["snapshot"], "extra");
+        assert_eq!(find(&prepared["reconcile"]["snapshot"], "keep"), untouched);
+        assert_eq!(find(&prepared["reconcile"]["snapshot"], "target"), reloaded);
+        worker.send(commit(16, "extra", 15));
+        assert_eq!(worker.receive(), committed(16, true));
+        worker.send(invoke(17, &extra));
+        let installed = worker.receive();
+        assert_eq!(installed["type"], "result", "{installed}");
+        assert_ne!(installed["propagation"], "skipped", "{installed}");
+        worker.send(invoke(18, &untouched));
+        let kept = worker.receive();
+        assert_eq!(kept["type"], "result", "{kept}");
+        assert_ne!(kept["propagation"], "skipped", "{kept}");
+        worker.close();
+    }
+}

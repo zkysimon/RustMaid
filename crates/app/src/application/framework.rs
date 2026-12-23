@@ -284,6 +284,19 @@ impl Transport for WorkerEndpoint {
         if !original.outgoing {
             ensure!(row.sudo && rules.grants(&row), "command permission denied");
         }
+        if row.plugin == MANAGEMENT && command == "reload" && params["notify"] == false {
+            // The historical SDK library helper used the apt permission gate.
+            // Removing the public apt subcommand must not broaden that existing
+            // internal capability; standalone reload has its own command rules.
+            ensure!(!rules.disabled.contains("apt"), "command is disabled for this update");
+            // The historical library coroutine returns None; the chat command owns its reply.
+            ensure!(
+                original.outgoing,
+                "only the account owner can reload the instance"
+            );
+            runtime.reload().await?;
+            return Ok(Value::Null);
+        }
         if row.plugin == MANAGEMENT && super::apt::handles(&row.handler) {
             ensure!(
                 Arc::ptr_eq(&self.worker_updates, &generation.worker_updates),
@@ -364,15 +377,6 @@ impl Transport for WorkerEndpoint {
                 || command == "reload")
         {
             bail!("this management action requires its own owner command");
-        }
-        if row.plugin == MANAGEMENT && command == "reload" && params["notify"] == false {
-            // The historical library coroutine returns None; the chat command owns its reply.
-            ensure!(
-                original.outgoing,
-                "only the account owner can reload the instance"
-            );
-            runtime.reload().await?;
-            return Ok(Value::Null);
         }
         let parent = row.parent.as_deref().unwrap_or(command);
         let spelling = if row.disallow_alias {

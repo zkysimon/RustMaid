@@ -20,14 +20,14 @@ PYRO = set("""
     status sudo sysinfo time unblock update uslog yourprune
 """.split())
 MODIFY = PYRO | {"bio", "connection", "name", "pfp", "rmpfp", "username"}
-MOVED = {"apt_source": "source", "reload": "reload"}
+MOVED = {"apt_source": "source"}
 ROOTS = (MODIFY - MOVED.keys()) | {"prefix"}
 
 NO_ARGUMENTS = """
     status ping id sysinfo stats connection pingdc backup recovery restart send_log pfp del prune
 """.split()
 ARGUMENTS = dict.fromkeys(NO_ARGUMENTS, "") | {
-    "update": "[true|debug]", "time": "[地区或时区]", "re": "[次数]",
+    "reload": "[插件名]", "update": "[true|debug]", "time": "[地区或时区]", "re": "[次数]",
     "selfprune": "[数量]", "yourprune": "<数量>",
     "profile": "[用户名或 ID]", "block": "[用户名或 ID]", "unblock": "[用户名或 ID]",
     "log": "[文字]", "uslog": "[文字]",
@@ -52,7 +52,7 @@ def registrations(report):
     check(roots.keys() == ROOTS,
           f"Root commands: missing {sorted(ROOTS - roots.keys())}, extra {sorted(roots.keys() - ROOTS)}")
     children = {r["command"] for r in rows if r.get("parent") == "apt"}
-    check(set(MOVED.values()) <= children, "Missing apt source or apt reload registration")
+    check(set(MOVED.values()) <= children and "reload" not in children, "Expected apt source, not apt reload")
     return roots
 
 
@@ -62,9 +62,26 @@ def replay(run, commands):
          "kind": "message", "text": cmd, "raw": {"rich_editable": False}}
         for i, cmd in enumerate(commands, 11)
     ]
-    output = run("replay", "-", stdin="".join(json.dumps(event) + "\n" for event in events))
-    lines = output.splitlines()
-    check(len(lines) == len(events), f"Expected {len(events)} edits, got {len(lines)} records")
+    steps = []
+    for event in events:
+        edit = {"op": "edit", "chat_id": CHAT, "message_id": event["id"]}
+        if event["text"] == ",ping":
+            steps.extend([
+                {"expect": {"op": "raw", "chat_id": CHAT, "extra": {"tl": "7He+egAAAAAAAAAA"}},
+                 "value": {"tl": "xXN3NBAAAAAAAAAAAAAAAAAAAAA="}},
+                {"expect": {**edit, "text": "Pong!"}},
+            ])
+        steps.append({"expect": edit})
+    with tempfile.TemporaryDirectory() as tmp:
+        fixture = Path(tmp) / "responses.ndjson"
+        fixture.write_text("".join(json.dumps(s) + "\n" for s in steps), encoding="utf-8")
+        output = run("replay", "-", "--responses", str(fixture),
+                     stdin="".join(json.dumps(event) + "\n" for event in events))
+    records = output.splitlines()
+    check(len(records) == len(steps), "Incorrect number of outbound actions")
+    # The checked transcript already verifies the typed ping and first edit.
+    lines = [line for step, line in zip(steps, records, strict=True)
+             if step["expect"]["op"] == "edit" and "text" not in step["expect"]]
     edits = {}
     for event, line in zip(events, lines, strict=True):
         cmd = event["text"]
@@ -109,7 +126,7 @@ def measure_help(name, row, action):
         check(len(lines) == 3 and "回复" in lines[2], f"{cmd}: missing reply instruction in description")
     if name == "apt":
         options = re.fullmatch(r"\[([a-z]+(?:\|[a-z]+)*)\]", args)
-        check(options and set(MOVED.values()) <= set(options[1].split("|")),
+        check(options and set(MOVED.values()) <= set(options[1].split("|")) and "reload" not in options[1].split("|"),
               f"{cmd}: expected optional subcommands without a global required name, got {usage!r}")
     if name == "status":
         check("health" not in action["text"].casefold(), f"{cmd}: obsolete health argument")
@@ -139,7 +156,8 @@ def check_samples(edits, help_pages):
     info = edits[",sysinfo"]["text"]
     check("主机平台: " in info and "运行时间: " in info, ",sysinfo: missing platform or uptime")
     check(",prefix set" in edits[",prefix"]["text"], ",prefix: missing prefix usage")
-    check(edits[",ping"]["text"] == "Pong!", ",ping: expected Pong!")
+    check(re.fullmatch(r"Pong! [|] PING: [0-9.]+ ms [|] MSG: [0-9.]+ ms", edits[",ping"]["text"]),
+          ",ping: expected measured RPC and message latency")
     by_command = {
         ",time": [("bold", heading), ("code", stamp)],
         ",id": [part for label, value in ids for part in [("bold", label), ("code", str(value))]],

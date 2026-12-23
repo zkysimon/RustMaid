@@ -22,6 +22,7 @@ pub(crate) async fn open(root: &Path) -> Result<Catalog> {
 pub(crate) struct Changes {
     entries: Vec<Change>,
     updated: UpdatedPackages,
+    untracked: bool,
 }
 
 /// The activation failed without leaving any of the tentative package files in place.
@@ -38,6 +39,8 @@ enum Change {
     Legacy(Applied),
     Native(NativeChange),
     Local(LocalChange),
+    State(crate::packages::StateChange),
+    Removal(crate::packages::Removal),
 }
 
 impl Change {
@@ -46,17 +49,21 @@ impl Change {
             Self::Legacy(change) => change.changed(),
             Self::Native(change) => change.changed(),
             Self::Local(change) => change.changed(),
+            Self::State(_) | Self::Removal(_) => true,
         }
     }
 
-    fn accept(self) {
+    fn accept(self) -> Result<()> {
         match self {
             Self::Legacy(change) => {
                 change.accept();
             }
             Self::Native(change) => change.accept(),
             Self::Local(change) => change.accept(),
+            Self::State(change) => change.commit(),
+            Self::Removal(change) => change.commit()?,
         }
+        Ok(())
     }
 
     async fn rollback(self) -> Result<()> {
@@ -64,15 +71,25 @@ impl Change {
             Self::Legacy(change) => change.rollback().await,
             Self::Native(change) => change.rollback(),
             Self::Local(change) => change.rollback(),
+            Self::State(change) => change.rollback(),
+            Self::Removal(change) => change.rollback(),
         }
     }
 }
 
 impl From<Applied> for Changes {
     fn from(change: Applied) -> Self {
+        let updated = if change.changed() {
+            [(Family::Legacy, change.plugin.name.clone())]
+                .into_iter()
+                .collect()
+        } else {
+            UpdatedPackages::new()
+        };
         Self {
             entries: vec![Change::Legacy(change)],
-            updated: UpdatedPackages::new(),
+            updated,
+            untracked: false,
         }
     }
 }
@@ -88,15 +105,55 @@ impl Drop for Changes {
 
 impl Changes {
     pub fn push(&mut self, change: Applied) {
+        if change.changed() {
+            self.record_update(Family::Legacy, change.plugin.name.clone());
+        }
         self.entries.push(Change::Legacy(change));
     }
 
+    #[cfg(test)]
     pub fn push_native(&mut self, change: NativeChange) {
+        self.untracked |= change.changed();
         self.entries.push(Change::Native(change));
     }
 
+    #[cfg(test)]
     pub fn push_local(&mut self, change: LocalChange) {
+        self.untracked |= change.changed();
         self.entries.push(Change::Local(change));
+    }
+
+    pub fn push_native_for(&mut self, change: NativeChange, name: String) {
+        if change.changed() {
+            self.record_update(Family::Native, name);
+        }
+        self.entries.push(Change::Native(change));
+    }
+
+    pub fn push_local_for(&mut self, change: LocalChange, name: String) {
+        if change.changed() {
+            self.record_update(Family::Legacy, name);
+        }
+        self.entries.push(Change::Local(change));
+    }
+
+    pub fn single_tracked_target(&self) -> bool {
+        !self.untracked && self.updated.len() == 1
+    }
+
+    pub fn push_state(
+        &mut self,
+        change: crate::packages::StateChange,
+        family: Family,
+        name: String,
+    ) {
+        self.record_update(family, name);
+        self.entries.push(Change::State(change));
+    }
+
+    pub fn push_removal(&mut self, change: crate::packages::Removal, family: Family, name: String) {
+        self.record_update(family, name);
+        self.entries.push(Change::Removal(change));
     }
 
     pub fn record_update(&mut self, family: Family, name: String) {
@@ -129,10 +186,22 @@ impl Changes {
                 return Err(error).context(ActivationRestored);
             }
         }
+        // Publication has committed; accept every undo token even if cleaning
+        // a staged removal directory fails. Never roll back half of a live batch.
+        let mut cleanup_errors = Vec::new();
         for change in self.entries.drain(..) {
-            change.accept();
+            if let Err(error) = change.accept() {
+                cleanup_errors.push(format!("{error:#}"));
+            }
         }
-        Ok(())
+        if cleanup_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "plugin change activated, but cleanup failed: {}",
+                cleanup_errors.join(", ")
+            ))
+        }
     }
 }
 

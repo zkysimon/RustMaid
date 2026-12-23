@@ -144,26 +144,54 @@ fn installed_ping_and_builtin_ping_have_distinct_replay_actions() {
         updates.push('\n');
     }
     fs::write(&input, updates).unwrap();
-    let stdout = successful(run(root.path(), &["replay", input.to_str().unwrap()]));
+    let expected = [
+        (1, "reply", "pong"),
+        (2, "edit", "plugin ping disabled"),
+        (0, "raw", ""),
+        (3, "edit", "Pong!"),
+        (3, "edit", ""),
+        (4, "edit", "plugin ping enabled"),
+        (5, "reply", "pong"),
+    ];
+    let steps = expected
+        .iter()
+        .map(|(id, op, text)| {
+            if *op == "raw" {
+                json!({"expect":{"op":"raw","chat_id":-7,"extra":{"tl":"7He+egAAAAAAAAAA"}},
+                "value":{"tl":"xXN3NBAAAAAAAAAAAAAAAAAAAAA="}})
+            } else {
+                let mut a = json!({"op":op,"chat_id":-7,"message_id":id,"extra":{"topic_id":19}});
+                if !text.is_empty() {
+                    a["text"] = json!(text);
+                }
+                json!({"expect":a})
+            }
+        })
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let script = root.path().join("ping-responses.ndjson");
+    fs::write(&script, steps).unwrap();
+    let stdout = successful(run(
+        root.path(),
+        &[
+            "replay",
+            input.to_str().unwrap(),
+            "--responses",
+            script.to_str().unwrap(),
+        ],
+    ));
     let actions: Vec<Value> = stdout
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let expected = [
-        ("reply", "pong"),
-        ("edit", "plugin ping disabled"),
-        ("edit", "Pong!"),
-        ("edit", "plugin ping enabled"),
-        ("reply", "pong"),
-    ];
     assert_eq!(actions.len(), expected.len());
-    for (i, (frame, (op, text))) in actions.iter().zip(expected).enumerate() {
-        assert_eq!(
-            *frame,
-            json!({"type":"action","action":{"op":op,"text":text,
-            "chat_id":-7,"message_id":i+1,"extra":{"topic_id":19}}})
-        );
-    }
+    let measured = actions[4]["action"]["text"].as_str().unwrap();
+    assert!(
+        measured.starts_with("Pong! | PING: ")
+            && measured.contains(" ms | MSG: ")
+            && measured.ends_with(" ms")
+    );
 }
 
 #[test]
@@ -174,8 +202,9 @@ fn inventory_keeps_a_healthy_package_visible_and_reports_initial_errors() {
     let good: Value =
         serde_json::from_str(&successful(run(root.path(), &["apt", "status", "--json"]))).unwrap();
     let count = good["registrations"].as_array().unwrap().len();
+    assert!(!run(root.path(), &["apt", "reload"]).status.success());
     assert_eq!(
-        successful(run(root.path(), &["apt", "reload"])).trim(),
+        successful(run(root.path(), &["reload"])).trim(),
         format!("Validated {count} registrations.")
     );
     fs::create_dir(root.path().join("plugins/broken")).unwrap();
@@ -189,7 +218,7 @@ fn inventory_keeps_a_healthy_package_visible_and_reports_initial_errors() {
         b"# optional worker is absent",
     )
     .unwrap();
-    assert!(!run(root.path(), &["apt", "reload"]).status.success());
+    assert!(!run(root.path(), &["reload"]).status.success());
     let status = run(root.path(), &["apt", "status"]);
     assert!(!status.status.success());
     let status = std::str::from_utf8(&status.stdout).unwrap();
@@ -256,17 +285,18 @@ fn offline_builtin_uses_the_production_dispatcher_and_same_topic() {
 }
 
 #[test]
-fn apt_is_the_only_public_package_entrypoint() {
+fn apt_manages_packages_and_reload_is_standalone() {
     let root = tempfile::tempdir().unwrap();
     let help = successful(run(root.path(), &["--help"]));
     assert!(help.lines().any(|l| l.trim_start().starts_with("apt ")));
+    assert!(help.lines().any(|l| l.trim_start().starts_with("reload ")));
     for old in ["plugin ", "plugins "] {
         assert!(!help.lines().any(|l| l.trim_start().starts_with(old)));
     }
     let help = successful(run(root.path(), &["apt", "--help"]));
     assert!(help.contains("apt"));
     for command in [
-        "install", "status", "reload", "list", "search", "show", "export", "upload", "update",
+        "install", "status", "list", "search", "show", "export", "upload", "update",
         "enable", "disable", "remove", "setting", "source",
     ] {
         assert!(
@@ -276,6 +306,7 @@ fn apt_is_the_only_public_package_entrypoint() {
         );
     }
     assert!(!help.lines().any(|l| l.trim_start().starts_with("fetch ")));
+    assert!(!help.lines().any(|l| l.trim_start().starts_with("reload ")));
     let source = successful(run(root.path(), &["apt", "source", "add", "--help"]));
     assert!(source.contains("<URL>"));
     assert!(!source.contains("modify") && !source.contains("pyro"));

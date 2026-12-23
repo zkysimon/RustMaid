@@ -399,3 +399,45 @@ Pyro 的异步命令回调接受 `handler(client, message)`，Modify 接受 `han
 | `tests/compat/test_legacy_api.py`、`tests/legacy_plugins/test_decorators.py`、`tests/unified/surface_cases.py`。检查扫描器能发现缺失名称、装饰器别名和不兼容的调用。 | 分别 2、3、8 项通过。 | 分别 2、3、8 项通过。 |
 
 按各自平台比较时，两端均能解析 952/952 个声明、1,342/1,342 个 SDK 符号，6 处签名变化均为增量，6 项角色检查通过。目录统计覆盖静态导入和参数绑定。已执行的已发布插件是上面的两份。回放检查离线调度及出站请求。真实账号授权、线上 Telegram 交互和长时压力需要独立验收。[旧版长时验证记录](https://github.com/zkysimon/RustMaid/blob/12727dc2ca29df4e5285cf7760dfc30bf6e02c86/docs/verification.md) · [API 清单](https://github.com/zkysimon/RustMaid/blob/12727dc2ca29df4e5285cf7760dfc30bf6e02c86/tests/unified/surface.md) · [目录审计](https://github.com/zkysimon/RustMaid/blob/12727dc2ca29df4e5285cf7760dfc30bf6e02c86/tests/unified/catalog/README.md)
+
+### Reloading plugins
+
+The owner command is **`-reload`**, using the instance's configured command
+prefix. With a name (`-reload example`), reload just that installed plugin
+when possible. With no argument, request a full plugin-generation reload,
+including lifecycle hooks. The Telegram account process itself is not
+restarted. No second command is needed after `apt install`, `apt update` or
+`apt remove`: the package mutation goes through the same activation service.
+Use the distinct `-restart` command to restart the application.
+This is also different from `-update`, which updates RustMaid itself.
+
+The upstream [Pyro command](https://github.com/TeamPGM/PagerMaid-Pyro/blob/35fff9bd735c0bc07f524133e19029cea6821058/pagermaid/modules/reload.py)
+and [Modify command](https://github.com/TeamPGM/PagerMaid-Modify/blob/96b7e623bb036e7f193debd30c85d6c8b2a8aaf0/pagermaid/modules/reload.py)
+both call their full `reload_all()` helper without reading a plugin-name
+argument. RustMaid restores that **standalone, no-argument command**; the
+targeted form is an extension. The implementation of global replacement
+is different: RustMaid may replace the compatibility worker rather than
+re-import modules into the same Python interpreter.
+
+The Rust parent owns a reversible package change and validates the new routes
+before accepting it. With a supporting Legacy Worker, eligible single-file
+commands can be installed, refreshed, updated or removed in the same process.
+The old and new callback IDs are different: a packet that held an old route
+cannot accidentally run the new code. A successful targeted change does not
+run unrelated global reload hooks. An unacknowledged change is not success.
+
+This is a bounded optimization, not general Python module reloading or a
+security sandbox. The worker must prove both that the old owner can be retired
+and that candidate initialization is safe. Opaque callbacks that were
+already invoked, raw SDK listeners, background resources whose owners are
+uncertain, startup hooks, cross-plugin imports and ambiguous packages can
+require the existing generation-replacement path. Old workers also keep
+their existing behavior. Catalog provenance, attachment authorization and
+checksums are still checked by the original installation paths.
+
+For a reproducible local comparison, use the paired real-app/real-worker
+replays under `rust-tests/bench/`. `plugin-reconcile.py` uses a loopback
+catalog, synthetic plugins and fake Telegram events. `plugin-unload.py`
+exercises a pending unrelated publish during removal and
+`plugin-unload-fallback.py` checks a late Telethon listener and timer.
+The benchmarks measure commands after initial startup, not Internet latency.

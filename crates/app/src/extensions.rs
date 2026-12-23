@@ -10,7 +10,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 
@@ -32,6 +32,9 @@ use native::Native;
 struct Legacy {
     client: LegacyClient,
     deadlines: WorkerDeadlines,
+    // One admission fence per legacy owner, shared by every route snapshot that
+    // references this worker. Retired owners remain tombstoned until a new worker.
+    owners: Mutex<BTreeMap<String, Arc<tokio::sync::RwLock<BTreeSet<String>>>>>,
 }
 
 pub(crate) struct LegacyReport {
@@ -171,7 +174,14 @@ impl Legacy {
         .context("legacy registration task failed")
         .and_then(|result| result);
         match report {
-            Ok(report) => Ok((Self { client, deadlines }, report)),
+            Ok(report) => Ok((
+                Self {
+                    client,
+                    deadlines,
+                    owners: Default::default(),
+                },
+                report,
+            )),
             Err(error) => {
                 client
                     .shutdown()
@@ -292,6 +302,63 @@ impl Extensions {
             worker.client.reload_phase(phase).await?;
         }
         Ok(())
+    }
+
+    pub(crate) fn legacy_owner_gate(
+        &self,
+        owner: &str,
+    ) -> Result<Arc<tokio::sync::RwLock<BTreeSet<String>>>> {
+        let worker = self.legacy.as_ref().context("legacy worker is inactive")?;
+        Ok(worker
+            .owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(owner.to_owned())
+            .or_default()
+            .clone())
+    }
+
+    pub(crate) async fn plan_reconcile(
+        &self,
+        owner: &str,
+    ) -> Result<Option<pagermaid_legacy_client::RegistrationSnapshot>> {
+        Ok(self
+            .legacy
+            .as_ref()
+            .context("legacy worker is inactive")?
+            .client
+            .plan_reconcile(owner)
+            .await?)
+    }
+
+    pub(crate) async fn commit_reconcile(&self, owner: &str) -> Result<bool> {
+        Ok(self
+            .legacy
+            .as_ref()
+            .context("legacy worker is inactive")?
+            .client
+            .commit_reconcile(owner)
+            .await?)
+    }
+
+    pub(crate) async fn plan_unload(&self, owner: &str) -> Result<bool> {
+        Ok(self
+            .legacy
+            .as_ref()
+            .context("legacy worker is inactive")?
+            .client
+            .plan_unload(owner)
+            .await?)
+    }
+
+    pub(crate) async fn commit_unload(&self, owner: &str) -> Result<bool> {
+        Ok(self
+            .legacy
+            .as_ref()
+            .context("legacy worker is inactive")?
+            .client
+            .commit_unload(owner)
+            .await?)
     }
 
     pub fn needs_restart(&self) -> bool {

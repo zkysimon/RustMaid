@@ -152,8 +152,8 @@ impl Runtime {
         let change = crate::local_apt::stage_remove(self.root(), name)?
             .context("missing installed package receipt")?;
         let mut changes = Changes::default();
-        changes.push_local(change);
-        changes.activate(|| self.reload_after_change(true)).await
+        changes.push_local_for(change, name.to_owned());
+        self.activate_packages(changes, true).await
     }
 
     async fn remove_catalog_plugin(&self, selector: &str) -> Result<Value> {
@@ -169,9 +169,7 @@ impl Runtime {
             let catalog = catalog_admin::open(self.root()).await?;
             let (qualified, _) = historical_record(&catalog, selector).await?;
             let change = catalog.remove_reversible(&qualified).await?;
-            Changes::from(change)
-                .activate(|| self.reload_after_change(true))
-                .await?;
+            self.activate_packages(Changes::from(change), true).await?;
             qualified
         };
         Ok(
@@ -180,6 +178,15 @@ impl Runtime {
     }
 
     pub(super) async fn catalog_change(&self, operation: &str, selector: &str) -> Result<Value> {
+        let runtime = self.identity.upgrade().context("plugin runtime closed")?;
+        let operation = operation.to_owned();
+        let selector = selector.to_owned();
+        tokio::spawn(async move { runtime.catalog_change_owned(&operation, &selector).await })
+            .await
+            .context("catalog mutation task")?
+    }
+
+    async fn catalog_change_owned(&self, operation: &str, selector: &str) -> Result<Value> {
         let _guard = self.reload_lock.lock().await;
         if operation == "catalog.remove" {
             return self.remove_catalog_plugin(selector).await;
@@ -213,7 +220,7 @@ impl Runtime {
         if operation == "catalog.update" {
             self.activate_package_update(changes).await?;
         } else {
-            changes.activate(|| self.reload_after_change(false)).await?;
+            self.activate_packages(changes, false).await?;
         }
         Ok(
             json!({"name":package.name,"qualified_name":qualified,"changed":changed,"plugin":plugin}),

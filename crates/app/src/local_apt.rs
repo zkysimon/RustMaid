@@ -221,6 +221,14 @@ pub(crate) fn installed_version(root: &Path, name: &str) -> Result<Option<String
         .transpose()
 }
 
+/// A selected package's receipt key is its name's digest. Read and validate
+/// that exact record; unrelated receipts cannot authorize this package.
+pub(crate) fn is_managed(root: &Path, name: &str) -> Result<bool> {
+    packages::valid_name(name)?;
+    let _guard = PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(Receipt::read(&open_directory(&root.join("plugins"))?, name)?.is_some())
+}
+
 pub(crate) fn managed_names(root: &Path) -> Result<BTreeSet<String>> {
     let _guard = PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
     Receipt::names(&open_directory(&root.join("plugins"))?)

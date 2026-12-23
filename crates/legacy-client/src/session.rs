@@ -11,8 +11,8 @@ use tokio::time::{sleep, sleep_until, timeout, Instant};
 use crate::startup::Startup;
 use crate::wire::{Frame, Incoming, Reader};
 use crate::{
-    ClientError, DispatchResult, Invoker, RequestTiming, Timeouts, MAX_DISPATCHES, MAX_RPCS,
-    QUEUED_BYTES,
+    ClientError, DispatchResult, Invoker, ReconcileReceipt, RequestTiming, Timeouts,
+    MAX_DISPATCHES, MAX_RPCS, QUEUED_BYTES,
 };
 
 type Response = oneshot::Sender<Result<DispatchResult, ClientError>>;
@@ -33,6 +33,8 @@ struct Pending {
     deadline: Option<Instant>,
     heartbeat_timeout: Option<Duration>,
     sent: bool,
+    unload: bool,
+    reconcile: Option<bool>,
     // Keep capacity charged until the child answers even if the caller goes away.
     slot: OwnedSemaphorePermit,
 }
@@ -213,7 +215,11 @@ impl Worker {
             return;
         }
         let (kind, deadline, heartbeat_timeout) = match request.timing {
-            RequestTiming::Callback(deadline) => (WriteKind::Callback(request.id), deadline, None),
+            RequestTiming::Callback(deadline)
+            | RequestTiming::PluginUnload(deadline)
+            | RequestTiming::PluginReconcile(deadline, _) => {
+                (WriteKind::Callback(request.id), deadline, None)
+            }
             RequestTiming::Lifecycle => (WriteKind::Callback(request.id), None, None),
             RequestTiming::Heartbeat(timeout) => (WriteKind::Ping(request.id), None, Some(timeout)),
         };
@@ -228,6 +234,11 @@ impl Worker {
                 deadline,
                 heartbeat_timeout,
                 sent: false,
+                unload: matches!(request.timing, RequestTiming::PluginUnload(_)),
+                reconcile: match request.timing {
+                    RequestTiming::PluginReconcile(_, commit) => Some(commit),
+                    _ => None,
+                },
                 slot: request.slot,
             },
         );
@@ -334,6 +345,37 @@ impl Worker {
                 "unexpected request result ID {id}"
             )));
         };
+        if result
+            .as_ref()
+            .is_ok_and(|output| output.unload.is_some() != entry.unload)
+        {
+            return Err(ClientError::Protocol(
+                "unexpected plugin unload receipt".into(),
+            ));
+        }
+        if result
+            .as_ref()
+            .is_ok_and(|output| match (&output.reconcile, entry.reconcile) {
+                (None, None) => false,
+                (Some(ReconcileReceipt::Unsupported), Some(false)) => false,
+                (Some(ReconcileReceipt::Planned { token, .. }), Some(false)) => *token != id,
+                (Some(ReconcileReceipt::Committed { .. }), Some(true)) => false,
+                _ => true,
+            })
+        {
+            return Err(ClientError::Protocol(
+                "unexpected plugin reconcile receipt".into(),
+            ));
+        }
+        if entry.reconcile.is_some()
+            && result.as_ref().is_ok_and(|output| {
+                !output.actions.is_empty() || output.stop || output.propagation.is_some()
+            })
+        {
+            return Err(ClientError::Protocol(
+                "invalid plugin reconcile receipt".into(),
+            ));
+        }
         if entry.heartbeat_timeout.is_some()
             && result.as_ref().is_ok_and(|output| {
                 !output.actions.is_empty() || output.stop || output.propagation.is_some()

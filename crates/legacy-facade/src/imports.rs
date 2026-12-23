@@ -1,10 +1,10 @@
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::CString,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
 };
@@ -78,6 +78,7 @@ struct Scope {
     private: String,
     entry_path: PathBuf,
     source: Vec<u8>,
+    staged: bool,
     owners: Py<PyDict>,
     owner: Py<Owner>,
     views: Py<PyDict>,
@@ -200,6 +201,9 @@ impl Scope {
     ) -> PyResult<Bound<'py, PyAny>> {
         let loaded = self.loaded.bind(py);
         let owner = self.owner.borrow(py);
+        if owner.retired.load(Ordering::Relaxed) {
+            return Err(PyImportError::new_err("legacy scope detached"));
+        }
         let own_id = &owner.id;
         self.state.check(own_id)?;
         if name == "plugins" {
@@ -209,6 +213,9 @@ impl Scope {
             .strip_prefix("plugins.")
             .and_then(|s| s.split('.').next())
             .ok_or_else(|| missing(name))?;
+        if self.state.retired(root) {
+            self.state.check(root)?;
+        }
         if root != own_id {
             if let Some(other) = self.owners.bind(py).get_item(root)? {
                 self.state.dependency(own_id, root);
@@ -288,13 +295,16 @@ impl Scope {
                 let code =
                     ops.call_method1("compile", (PyBytes::new(py, source), &path, "exec"))?;
                 let _executing = self.state.enter(own_id);
-                let mut patches = self
-                    .capture(py)
-                    .map_err(|e| self.state.infrastructure(py, e))?;
+                let mut patches = if self.staged {
+                    Patches::default()
+                } else {
+                    self.capture(py)
+                        .map_err(|e| self.state.infrastructure(py, e))?
+                };
                 let result = ops
                     .call_method1("exec", (code, module.getattr("__dict__")?))
                     .and_then(|_| {
-                        if owner.dialect == dialect::Dialect::Pyro {
+                        if !self.staged && owner.dialect == dialect::Dialect::Pyro {
                             self.collect_smart_handlers(py, &module, &real)?;
                         }
                         Ok(())
@@ -456,6 +466,9 @@ impl Scope {
         fromlist: Option<&Bound<'py, PyAny>>,
         level: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if self.owner.borrow(py).retired.load(Ordering::Relaxed) {
+            return Err(PyImportError::new_err("legacy scope detached"));
+        }
         self.state.check(&self.owner.borrow(py).id)?;
         let names: Vec<String> = fromlist
             .filter(|v| !v.is_none())
@@ -557,6 +570,13 @@ impl Scope {
             return Ok(real);
         }
         if let Some(local) = self.local_name(&absolute, &package) {
+            if self.staged {
+                // A same-spelled local helper could execute arbitrary module
+                // code despite a trusted stdlib spelling in the source grammar.
+                return Err(PyImportError::new_err(
+                    "candidate import resolves a local helper",
+                ));
+            }
             let target = self.load_local(py, &local, None)?;
             for attr in &names {
                 if local == "plugins"
@@ -596,6 +616,9 @@ impl Scope {
         name: &str,
         package: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if self.owner.borrow(py).retired.load(Ordering::Relaxed) {
+            return Err(PyImportError::new_err("legacy scope detached"));
+        }
         self.state.check(&self.owner.borrow(py).id)?;
         let absolute: String = self
             .resolve_name
@@ -630,6 +653,7 @@ fn scope<'py>(
     owners: Py<PyDict>,
     owner: Py<Owner>,
     views: Bound<'py, PyDict>,
+    staged: bool,
 ) -> PyResult<Bound<'py, Scope>> {
     let builtins = py.import("builtins")?.dict().copy()?;
     let package = PyModule::new(py, private.as_str())?;
@@ -637,12 +661,19 @@ fn scope<'py>(
     package.setattr("__path__", PyList::new(py, [directory])?)?;
     let loaded = PyDict::new(py);
     loaded.set_item("plugins", &package)?;
-    let sys_modules = py
-        .import("sys")?
-        .getattr("modules")?
-        .downcast_into::<PyDict>()?;
+    let sys_modules = if staged {
+        PyDict::new(py)
+    } else {
+        py.import("sys")?
+            .getattr("modules")?
+            .downcast_into::<PyDict>()?
+    };
     sys_modules.set_item(&private, &package)?;
-    let state = owner.borrow(py).facade.borrow(py).state.clone();
+    let state = if staged {
+        Arc::new(Startup::default())
+    } else {
+        owner.borrow(py).facade.borrow(py).state.clone()
+    };
     let scope = Bound::new(
         py,
         Scope {
@@ -651,6 +682,7 @@ fn scope<'py>(
             private,
             entry_path,
             source,
+            staged,
             owners,
             owner,
             views: views.clone().unbind(),
@@ -814,6 +846,8 @@ impl Loader {
                 id,
                 dialect,
                 facade: facade.clone().unbind(),
+                staging: None,
+                retired: Arc::new(AtomicBool::new(false)),
                 client: self.bridge.bind(py).getattr(dialect.name())?.unbind(),
                 services: views.get_item("pagermaid.services")?.unwrap().unbind(),
                 commands: views
@@ -889,6 +923,7 @@ impl Loader {
             runtime.scopes.clone_ref(py),
             owner.unbind(),
             views,
+            false,
         )
     }
 }
@@ -1059,7 +1094,7 @@ fn load_listed(facade: &Bound<'_, Facade>) -> PyResult<()> {
     let mut unavailable = HashSet::new();
     for entry in copy {
         let id = entry.str()?.to_str()?.to_owned();
-        if runtime.state.failed(&id) {
+        if runtime.state.failed(&id) || runtime.state.retired(&id) {
             unavailable.insert(id);
         } else if !runtime.state.knows(&id) && selected.insert(id.clone()) {
             // A new spelling in the list may already be a scoped helper, even
@@ -1105,6 +1140,189 @@ fn load_listed(facade: &Bound<'_, Facade>) -> PyResult<()> {
         runtime.revision.fetch_add(1, Ordering::Relaxed);
     }
     result
+}
+
+/// Compare the actual current scope set and original source bytes before
+/// admitting a narrow retirement. Packages/helpers cannot be fully accounted for
+/// by an entrypoint receipt and always use normal generation replacement.
+pub(crate) fn unload_plan(
+    runtime: &Facade,
+    py: Python<'_>,
+    id: &str,
+    require_absent: bool,
+    replace: bool,
+) -> PyResult<Option<(Py<PyAny>, Vec<(String, String)>)>> {
+    if !valid_entry_id(id)
+        || runtime.state.loading()
+        || runtime.state.retired(id)
+        || runtime.state.escaped(id)
+        || runtime.state.issue_count() != 0
+        || runtime
+            .lifecycle_lock
+            .bind(py)
+            .call_method0("locked")?
+            .is_truthy()?
+    {
+        return Ok(None);
+    }
+    let owners = runtime.scopes.bind(py);
+    let Some(target) = owners.get_item(id)? else {
+        return Ok(None);
+    };
+    let files = entries(&runtime.loader()?.directory)?;
+    let canonical = format!("plugins.{id}");
+    if (require_absent && files.contains_key(id))
+        || files
+            .keys()
+            .any(|name| !owners.contains(name).unwrap_or(false))
+    {
+        return Ok(None);
+    }
+    for (name, item) in owners.iter() {
+        let name = name.extract::<String>()?;
+        let scope = item.downcast::<Scope>()?.borrow();
+        if scope
+            .entry_path
+            .file_name()
+            .is_some_and(|n| n == "__init__.py")
+            || scope.loaded.bind(py).len() != 2
+            || !scope.imported_roots.bind(py).is_empty()
+        {
+            // Imported local helpers and cross-owner references make a narrow
+            // retirement unsafe. Target-owned dynamic SDK registrations are
+            // excluded either by its lifetime-passive grammar or by requiring
+            // that the pristine module never admitted a callback.
+            return Ok(None);
+        }
+        if name == id {
+            if !scope.loaded.bind(py).contains(&canonical)? {
+                return Ok(None);
+            }
+            if let Some(path) = files.get(id) {
+                if path != &scope.entry_path || (!replace && fs::read(path)? != scope.source) {
+                    return Ok(None);
+                }
+            } else {
+                // The discovery scanner ignores symlinks. Require physical
+                // absence, rather than treating an ignored active path as removed.
+                match fs::symlink_metadata(&scope.entry_path) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    _ => return Ok(None),
+                }
+                let disabled = scope.entry_path.with_extension("py.disabled");
+                match fs::symlink_metadata(&disabled) {
+                    Ok(meta) if meta.is_file() && fs::read(&disabled)? == scope.source => (),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    _ => return Ok(None),
+                }
+            }
+        } else if !files.get(&name).is_some_and(|path| {
+            path == &scope.entry_path && fs::read(path).is_ok_and(|bytes| bytes == scope.source)
+        }) {
+            return Ok(None);
+        }
+    }
+    let commands = {
+        let scope = target.downcast::<Scope>()?.borrow();
+        crate::unload_profile::classify(py, &scope.source, !runtime.state.was_dispatched(id))?
+    };
+    Ok(commands.map(|commands| (target.unbind(), commands)))
+}
+
+/// Keep the shared management views coherent without refreshing or replacing
+/// unrelated cached rows, pending versions, or remote catalog state.
+pub(crate) struct ManagementRemoval {
+    rows: Vec<(Py<PyList>, Vec<usize>)>,
+    versions: Vec<Py<PyDict>>,
+}
+
+impl ManagementRemoval {
+    pub(crate) fn apply(self, py: Python<'_>, id: &str) -> PyResult<()> {
+        for (list, positions) in self.rows {
+            for index in positions.into_iter().rev() {
+                list.bind(py).del_item(index)?;
+            }
+        }
+        for dict in self.versions {
+            if dict.bind(py).contains(id)? {
+                dict.bind(py).del_item(id)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn plan_management_removal(
+    runtime: &Facade,
+    target: &Bound<'_, PyAny>,
+    id: &str,
+) -> PyResult<Option<ManagementRemoval>> {
+    let py = target.py();
+    let target = target.downcast::<Scope>()?.borrow();
+    let mut result = ManagementRemoval {
+        rows: Vec::new(),
+        versions: Vec::new(),
+    };
+    let disabled = target.entry_path.with_extension("py.disabled");
+    if disabled.is_file() {
+        // Disabled files remain installed, with their version and catalog row.
+        // Their effective load status uses the shared active list and live path.
+        return Ok(Some(result));
+    }
+    let root = runtime.loader()?.directory.clone();
+    let version = root.join("version.json");
+    match fs::read(version) {
+        Ok(bytes) => {
+            let Ok(versions) =
+                serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes)
+            else {
+                return Ok(None);
+            };
+            if versions.contains_key(id) {
+                // Unknown or legacy receipts may intentionally keep a pin.
+                // Do not silently change their local API state.
+                return Ok(None);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    for dialect in ["pyro", "modify"] {
+        let Some(views) = runtime
+            .shared
+            .bind(py)
+            .get_item(format!("_management_views_{dialect}"))?
+        else {
+            continue;
+        };
+        let manager = views
+            .get_item("pagermaid.common.plugin")?
+            .getattr("plugin_manager")?;
+        let list = manager.getattr("plugins")?.downcast_into::<PyList>()?;
+        let mut positions = Vec::new();
+        for (index, row) in list.iter().enumerate() {
+            if row.getattr("name")?.eq(id)? {
+                positions.push(index);
+            }
+        }
+        result.rows.push((list.unbind(), positions));
+        for name in ["version_map", "_loaded_versions"] {
+            result
+                .versions
+                .push(manager.getattr(name)?.downcast_into::<PyDict>()?.unbind());
+        }
+    }
+    Ok(Some(result))
+}
+
+pub(crate) fn cleanup_unloaded(target: &Bound<'_, PyAny>) -> PyResult<()> {
+    let scope = target.downcast::<Scope>()?.borrow();
+    scope
+        .owner
+        .borrow(target.py())
+        .retired
+        .store(true, Ordering::Relaxed);
+    scope.cleanup(target.py())
 }
 
 pub(crate) fn refresh_plugins(facade: &Bound<'_, Facade>, phase: &str) -> PyResult<()> {
@@ -1182,4 +1400,531 @@ pub(crate) fn load(py: Python<'_>, root: &Path, bridge: &Bound<'_, PyAny>) -> Py
         return Err(error);
     }
     Ok(facade.into_any().unbind())
+}
+
+/// One isolated candidate. Its Python module-to-route cycle is torn down on
+/// abandonment; only a successful commit publishes private module bindings.
+#[pyclass]
+pub(crate) struct ReconcilePlan {
+    runtime: Py<Facade>,
+    id: String,
+    candidate: Py<Scope>,
+    before: serde_json::Value,
+    after: serde_json::Value,
+    old: Option<Py<PyAny>>,
+    committed: bool,
+}
+
+impl Drop for ReconcilePlan {
+    fn drop(&mut self) {
+        if !self.committed {
+            Python::with_gil(|py| {
+                let scope = self.candidate.borrow(py);
+                scope
+                    .owner
+                    .borrow(py)
+                    .retired
+                    .store(true, Ordering::Relaxed);
+                scope.owner.borrow_mut(py).staging.take();
+                let _ = scope.cleanup(py);
+            });
+        }
+    }
+}
+
+fn snapshot(runtime: &Facade, py: Python<'_>) -> PyResult<serde_json::Value> {
+    use serde_json::json;
+    let json_value = |value: &Bound<'_, PyAny>| -> PyResult<serde_json::Value> {
+        let encoded: String = py
+            .import("json")?
+            .call_method1("dumps", (value,))?
+            .extract()?;
+        serde_json::from_str(&encoded)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+    };
+    Ok(json!({
+        "registrations":json_value(runtime.entries.bind(py).as_any())?,
+        "issues":json_value(runtime.state.issues(py)?.as_any())?
+    }))
+}
+
+fn clone_view<'py>(
+    py: Python<'py>,
+    views: &Bound<'py, PyDict>,
+    name: &str,
+) -> PyResult<Bound<'py, PyModule>> {
+    let prior = views
+        .get_item(name)?
+        .ok_or_else(|| missing(name))?
+        .downcast_into::<PyModule>()?;
+    let fresh = PyModule::new(py, name)?;
+    fresh.dict().update(prior.dict().as_mapping())?;
+    views.set_item(name, &fresh)?;
+    Ok(fresh)
+}
+
+/// Candidate-only loader using an existing dialect context. Passive new
+/// installs need only the command API. Opaque pristine replacements reuse
+/// their own per-owner view context (not another plugin's settings/exports).
+fn stage_scope<'py>(
+    runtime: &Bound<'py, Facade>,
+    template: &Bound<'py, Scope>,
+    id: &str,
+    path: PathBuf,
+    source: Vec<u8>,
+) -> PyResult<Bound<'py, Scope>> {
+    let py = runtime.py();
+    let old = template.borrow();
+    let old_owner = old.owner.borrow(py);
+    let live = runtime.borrow();
+    let loader = live.loader()?;
+    let views = old.views.bind(py).copy()?;
+    let listener = clone_view(py, &views, "pagermaid.listener")?;
+    let commands = clone_view(py, &views, "pagermaid.enums.command")?;
+    let enums = clone_view(py, &views, "pagermaid.enums")?;
+    let services = clone_view(py, &views, "pagermaid.services")?;
+    let root = clone_view(py, &views, "pagermaid")?;
+    root.setattr("listener", &listener)?;
+    root.setattr("services", &services)?;
+    root.setattr("enums", &enums)?;
+    enums.setattr("command", &commands)?;
+    commands.setattr(
+        "_listener",
+        py.import("weakref")?.call_method1("ref", (&listener,))?,
+    )?;
+    pagermaid_legacy_services::bind_plugin_settings(services.as_any(), live.shared.bind(py), id)?;
+    let owner = Bound::new(
+        py,
+        Owner {
+            id: id.to_owned(),
+            dialect: old_owner.dialect,
+            client: old_owner.client.clone_ref(py),
+            services: services.unbind().into_any(),
+            commands: commands.unbind(),
+            active: old_owner.active.clone_ref(py),
+            claims: old_owner.claims.clone_ref(py),
+            lock: old_owner.lock.clone_ref(py),
+            alias: old_owner.alias.clone_ref(py),
+            permission_name: old_owner.permission_name.clone_ref(py),
+            messages: old_owner.messages.clone_ref(py),
+            hooks: old_owner.hooks.as_ref().map(|h| h.clone_ref(py)),
+            facade: runtime.clone().unbind(),
+            staging: Some(crate::registration::Staging {
+                entries: PyList::empty(py).unbind(),
+                callbacks: PyDict::new(py).unbind(),
+            }),
+            retired: Arc::new(AtomicBool::new(false)),
+        },
+    )?;
+    let helpers = views
+        .get_item("pagermaid.static")?
+        .unwrap()
+        .getattr("_async")?;
+    listener.setattr(
+        "listener",
+        helpers.call_method1("function_adapter", (owner.getattr("listener")?,))?,
+    )?;
+    if old_owner.dialect == dialect::Dialect::Pyro {
+        listener.setattr(
+            "raw_listener",
+            helpers.call_method1("function_adapter", (owner.getattr("raw_listener")?,))?,
+        )?;
+    }
+    scope(
+        py,
+        &loader.directory,
+        format!(
+            "_pagermaid_plugins_{}_{}",
+            loader.generation,
+            loader.next_scope.fetch_add(1, Ordering::Relaxed)
+        ),
+        path,
+        source,
+        PyDict::new(py).unbind(),
+        owner.unbind(),
+        views,
+        true,
+    )
+}
+
+fn inputs<'py>(
+    runtime: &Bound<'py, Facade>,
+    id: &str,
+) -> PyResult<
+    Option<(
+        PathBuf,
+        Vec<u8>,
+        Bound<'py, Scope>,
+        Option<Py<PyAny>>,
+        Vec<(String, String)>,
+    )>,
+> {
+    let py = runtime.py();
+    let live = runtime.borrow();
+    if !valid_entry_id(id)
+        || live.state.loading()
+        || live.state.issue_count() != 0
+        || live
+            .lifecycle_lock
+            .bind(py)
+            .call_method0("locked")?
+            .is_truthy()?
+        || live.dispatcher.pending_cutoff().is_some()
+    {
+        return Ok(None);
+    }
+    let loader = live.loader()?;
+    let files = entries(&loader.directory)?;
+    let Some(path) = files.get(id) else {
+        return Ok(None);
+    };
+    if path.file_name().is_some_and(|n| n == "__init__.py") {
+        return Ok(None);
+    }
+    if fs::metadata(path)?.len() > 128 * 1024 {
+        return Ok(None);
+    }
+    let source = fs::read(path)?;
+    if source.len() > 128 * 1024 {
+        return Ok(None);
+    }
+    // Deterministic compile failure is an error, not an unsupported fallback
+    // which could run unrelated reload_pre hooks before discovering the error.
+    py.import("builtins")?
+        .call_method1("compile", (PyBytes::new(py, &source), path, "exec"))?;
+    let owners = live.scopes.bind(py);
+    let old = owners.get_item(id)?;
+    if old.is_some() && live.unload_routes(py, id, false, true)?.is_none() {
+        return Ok(None);
+    }
+    if old.is_none() && live.state.knows(id) && !live.state.retired(id) {
+        return Ok(None);
+    }
+    if files
+        .keys()
+        .any(|name| name != id && !owners.contains(name).unwrap_or(false))
+    {
+        return Ok(None);
+    }
+    let dialect = dialect::settings(&loader.root)?
+        .get(id)
+        .copied()
+        .unwrap_or(dialect::inspect(py, &source, path)?.dialect());
+    let profile = crate::unload_profile::classify(py, &source, old.is_some())?;
+    let Some(profile) = profile else {
+        return Ok(None);
+    };
+    let mut template = None;
+    for (name, item) in owners.iter() {
+        let name = name.extract::<String>()?;
+        let scope = item.downcast_into::<Scope>()?;
+        {
+            let peer = scope.borrow();
+            if peer
+                .entry_path
+                .file_name()
+                .is_some_and(|n| n == "__init__.py")
+                || peer.loaded.bind(py).len() != 2
+                || !peer.imported_roots.bind(py).is_empty()
+            {
+                return Ok(None);
+            }
+            if name != id
+                && !files.get(&name).is_some_and(|file| {
+                    file == &peer.entry_path
+                        && fs::read(file).is_ok_and(|bytes| bytes == peer.source)
+                })
+            {
+                return Ok(None);
+            }
+            if peer.owner.borrow(py).dialect == dialect && (old.is_none() || name == id) {
+                template = Some(scope.clone());
+            }
+        }
+    }
+    let Some(template) = template else {
+        return Ok(None);
+    };
+    Ok(Some((
+        path.clone(),
+        source,
+        template,
+        old.map(Bound::unbind),
+        profile,
+    )))
+}
+
+pub(crate) fn prepare_reconcile(
+    runtime: &Bound<'_, Facade>,
+    id: &str,
+) -> PyResult<Option<Py<PyAny>>> {
+    let Some((path, source, template, old, profile)) = inputs(runtime, id)? else {
+        return Ok(None);
+    };
+    let py = runtime.py();
+    let before = snapshot(&runtime.borrow(), py)?;
+    let candidate = stage_scope(runtime, &template, id, path, source)?;
+    let result = (|| -> PyResult<Option<serde_json::Value>> {
+        let scope = candidate.borrow();
+        scope.import_entry(py)?;
+        if scope.loaded.bind(py).len() != 2 || !scope.imported_roots.bind(py).is_empty() {
+            return Ok(None);
+        }
+        let owner = scope.owner.borrow(py);
+        let staged = owner.staging.as_ref().expect("candidate registry");
+        let source: String = py
+            .import("json")?
+            .call_method1("dumps", (staged.entries.bind(py),))?
+            .extract()?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&source)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        let observed: HashSet<_> = rows
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    r["command"].as_str()?.to_owned(),
+                    r["kind"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        if observed != profile.into_iter().collect() || rows.len() != observed.len() {
+            return Ok(None);
+        }
+        let mut after = before.clone();
+        let regs = after["registrations"].as_array_mut().unwrap();
+        let existing: Vec<_> = regs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| (row["plugin"].as_str() == Some(id)).then_some(i))
+            .collect();
+        let slot = if let Some(&first) = existing.first() {
+            if existing
+                .iter()
+                .enumerate()
+                .any(|(i, old)| *old != first + i)
+            {
+                return Ok(None);
+            }
+            first
+        } else {
+            // A normal cold discovery imports owners in lexical order. Do not
+            // guess a slot in a generation whose dynamic history differs.
+            if regs
+                .windows(2)
+                .any(|w| w[0]["plugin"].as_str() > w[1]["plugin"].as_str())
+            {
+                return Ok(None);
+            }
+            regs.iter()
+                .position(|row| row["plugin"].as_str().is_some_and(|name| name > id))
+                .unwrap_or(regs.len())
+        };
+        regs.retain(|r| r["plugin"].as_str() != Some(id));
+        regs.splice(slot..slot, rows);
+        Ok(Some(after))
+    })();
+    match result {
+        Ok(Some(after)) => Ok(Some(
+            Py::new(
+                py,
+                ReconcilePlan {
+                    runtime: runtime.clone().unbind(),
+                    id: id.to_owned(),
+                    candidate: candidate.unbind(),
+                    before,
+                    after,
+                    old,
+                    committed: false,
+                },
+            )?
+            .into_any(),
+        )),
+        other => {
+            candidate.borrow().owner.borrow_mut(py).staging.take();
+            candidate.borrow().cleanup(py)?;
+            other.map(|_| None)
+        }
+    }
+}
+
+pub(crate) fn reconcile_snapshot(
+    runtime: &Bound<'_, Facade>,
+    plan: &Bound<'_, ReconcilePlan>,
+) -> PyResult<serde_json::Value> {
+    let plan = plan.borrow();
+    if plan.committed || !plan.runtime.bind(runtime.py()).is(runtime) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "stale reconcile receipt",
+        ));
+    }
+    Ok(plan.after.clone())
+}
+
+/// Refresh only this owner's management cache from a scratch copy of the
+/// dialect manager. Existing peer rows and unsaved peer version pins survive.
+type CacheRows<'py> = Vec<(
+    Bound<'py, PyList>,
+    Vec<Bound<'py, PyAny>>,
+    Bound<'py, PyDict>,
+    Bound<'py, PyDict>,
+    Option<Bound<'py, PyAny>>,
+)>;
+fn management_plan<'py>(runtime: &Bound<'py, Facade>, id: &str) -> PyResult<CacheRows<'py>> {
+    let py = runtime.py();
+    let live = runtime.borrow();
+    let mut result = Vec::new();
+    for dialect in ["pyro", "modify"] {
+        let Some(views) = live
+            .shared
+            .bind(py)
+            .get_item(format!("_management_views_{dialect}"))?
+        else {
+            continue;
+        };
+        let manager = views
+            .get_item("pagermaid.common.plugin")?
+            .getattr("plugin_manager")?;
+        let scratch = py.import("copy")?.call_method1("copy", (&manager,))?;
+        for name in ["version_map", "_loaded_versions"] {
+            scratch.setattr(
+                name,
+                manager.getattr(name)?.downcast_into::<PyDict>()?.copy()?,
+            )?;
+        }
+        scratch.call_method0("load_local_plugins")?;
+        let local = manager.getattr("plugins")?.downcast_into::<PyList>()?;
+        let mut rows = Vec::new();
+        for row in local.iter() {
+            if !row.getattr("name")?.eq(id)? {
+                rows.push(row);
+            }
+        }
+        for row in scratch
+            .getattr("plugins")?
+            .downcast_into::<PyList>()?
+            .iter()
+        {
+            if row.getattr("name")?.eq(id)? {
+                rows.push(row);
+            }
+        }
+        let current = manager.getattr("version_map")?.downcast_into::<PyDict>()?;
+        let loaded = manager
+            .getattr("_loaded_versions")?
+            .downcast_into::<PyDict>()?;
+        let version = scratch
+            .getattr("version_map")?
+            .downcast_into::<PyDict>()?
+            .get_item(id)?;
+        result.push((local, rows, current, loaded, version));
+    }
+    Ok(result)
+}
+
+pub(crate) fn commit_reconcile(
+    runtime: &Bound<'_, Facade>,
+    plan: &Bound<'_, ReconcilePlan>,
+) -> PyResult<bool> {
+    let py = runtime.py();
+    let mut plan = plan.borrow_mut();
+    if plan.committed
+        || !plan.runtime.bind(py).is(runtime)
+        || snapshot(&runtime.borrow(), py)? != plan.before
+    {
+        return Ok(false);
+    }
+    let Some((path, source, template, old, _)) = inputs(runtime, &plan.id)? else {
+        return Ok(false);
+    };
+    let same = match (&plan.old, &old) {
+        (Some(a), Some(b)) => a.bind(py).is(b.bind(py)),
+        (None, None) => true,
+        _ => false,
+    };
+    if !same
+        || plan.candidate.borrow(py).entry_path != path
+        || plan.candidate.borrow(py).source != source
+        || plan.candidate.borrow(py).owner.borrow(py).dialect
+            != template.borrow().owner.borrow(py).dialect
+    {
+        return Ok(false);
+    }
+    let management = management_plan(runtime, &plan.id)?;
+    let live = runtime.borrow();
+    let system = py
+        .import("sys")?
+        .getattr("modules")?
+        .downcast_into::<PyDict>()?;
+    let private = plan.candidate.borrow(py).sys_modules.clone_ref(py);
+    for (key, _) in private.bind(py).iter() {
+        if system.contains(key)? {
+            return Ok(false);
+        }
+    }
+    // From this point an exceptional failure is an uncertain worker, not a
+    // declined receipt. The host closes it and the parent restores the files.
+    plan.committed = true;
+    if let Some(old) = &old {
+        let rows = live.entries.bind(py);
+        for index in (0..rows.len()).rev() {
+            let row = rows.get_item(index)?;
+            if row.get_item("plugin")?.eq(&plan.id)? {
+                live.callbacks.bind(py).set_item(
+                    (row.get_item("plugin")?, row.get_item("handler")?),
+                    py.None(),
+                )?;
+                rows.del_item(index)?;
+            }
+        }
+        cleanup_unloaded(old.bind(py))?;
+    }
+    {
+        let candidate = plan.candidate.bind(py);
+        let mut scope = candidate.borrow_mut();
+        let capture = scope
+            .owner
+            .borrow_mut(py)
+            .staging
+            .take()
+            .expect("candidate registry");
+        for (key, value) in capture.callbacks.bind(py).iter() {
+            live.callbacks.bind(py).set_item(key, value)?;
+        }
+        let slot = plan.after["registrations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|row| row["plugin"].as_str() == Some(plan.id.as_str()))
+            .expect("prepared rows");
+        for (offset, row) in capture.entries.bind(py).iter().enumerate() {
+            live.entries.bind(py).insert(slot + offset, row)?;
+        }
+        for (key, value) in private.bind(py).iter() {
+            system.set_item(key, value)?;
+        }
+        scope.sys_modules = system.unbind();
+        scope.state = live.state.clone();
+        scope.staged = false;
+        scope.owners = live.scopes.clone_ref(py);
+        live.scopes.bind(py).set_item(&plan.id, candidate)?;
+    }
+    live.state.activate_fresh(&plan.id);
+    let active = live.active_plugins(py)?;
+    if !active.contains(&plan.id)? {
+        active.append(&plan.id)?;
+    }
+    for (list, rows, current, loaded, version) in management {
+        list.call_method0("clear")?;
+        for row in rows {
+            list.append(row)?;
+        }
+        for dict in [current, loaded] {
+            if let Some(version) = &version {
+                dict.set_item(&plan.id, version)?;
+            } else if dict.contains(&plan.id)? {
+                dict.del_item(&plan.id)?;
+            }
+        }
+    }
+    Ok(true)
 }

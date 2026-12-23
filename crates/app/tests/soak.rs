@@ -115,6 +115,16 @@ impl Batch {
             ("edit", "Pong!")
         };
         self.event(last, &text, true, edited, Some(reply));
+        if !enabled {
+            // The native plugin is disabled; the application ping now performs
+            // one real RPC and two edits (progress and a nonconstant measurement).
+            let mut final_edit = self.expected.last().unwrap().clone();
+            final_edit.as_object_mut().unwrap().remove("text");
+            let raw = json!({"op":"raw","chat_id":final_edit["chat_id"],"text":"",
+                "extra":{"tl":"7He+egAAAAAAAAAA"}});
+            self.expected.insert(self.expected.len() - 1, raw);
+            self.expected.push(final_edit);
+        }
     }
 
     fn traffic(&mut self, last: &mut i64, count: usize, enabled: bool) {
@@ -160,7 +170,7 @@ fn first_boot(last: &mut i64, original_handlers: usize) -> Vec<Batch> {
             "Reloaded {} handlers.",
             original_handlers + usize::from(watch)
         );
-        reload.event(last, "!!apt reload", true, false, Some(("edit", &ack)));
+        reload.event(last, "!!reload", true, false, Some(("edit", &ack)));
         reload.ping(last, "after-reload", true, true);
         reload.event(
             last,
@@ -201,6 +211,23 @@ struct Counts {
     enables: usize,
 }
 
+/// Only a matching, single progress edit on the same command, chat and topic
+/// may precede its mandatory final receipt when a real reload takes over 1 s.
+/// It is not counted as a second delivery or an acknowledged change of state.
+fn optional_progress(expected: &Value) -> Option<Value> {
+    if expected["op"] != "edit" {
+        return None;
+    }
+    let text = match expected["text"].as_str()? {
+        DISABLED_REPLY | ENABLED_REPLY => "Applying plugin changes…",
+        value if value.starts_with("Reloaded ") => "Reloading plugins…",
+        _ => return None,
+    };
+    let mut action = expected.clone();
+    action["text"] = json!(text);
+    Some(action)
+}
+
 async fn replay(
     root: &Path,
     batches: &[Batch],
@@ -212,7 +239,14 @@ async fn replay(
     let responses = root.join("expected.ndjson");
     let mut script = fs::File::create(&responses)?;
     for action in batches.iter().flat_map(|b| &b.expected) {
-        writeln!(script, "{}", json!({"expect":action}))?;
+        if let Some(progress) = optional_progress(action) {
+            writeln!(script, "{}", json!({"optional":true, "expect":progress}))?;
+        }
+        let mut step = json!({"expect":action});
+        if action["op"] == "raw" {
+            step["value"] = json!({"tl":"xXN3NBAAAAAAAAAAAAAAAAAAAAA="});
+        }
+        writeln!(script, "{step}")?;
     }
     drop(script);
 
@@ -246,19 +280,44 @@ async fn replay(
                         .next_line()
                         .await?
                         .with_context(|| format!("EOF before {expected}"))?;
-                    let frame: Value = serde_json::from_str(&line)?;
+                    let mut frame: Value = serde_json::from_str(&line)?;
+                    if optional_progress(expected)
+                        .is_some_and(|progress| frame == json!({"type":"action", "action":progress}))
+                    {
+                        let receipt = lines
+                            .next_line()
+                            .await?
+                            .with_context(|| format!("EOF after progress, before {expected}"))?;
+                        frame = serde_json::from_str(&receipt)?;
+                    }
+                    if expected.get("text").is_none() {
+                        let value = frame["action"]
+                            .as_object_mut()
+                            .and_then(|r| r.remove("text"))
+                            .context("missing ping measurement")?;
+                        let value = value.as_str().unwrap_or("");
+                        ensure!(
+                            value.starts_with("Pong! | PING: ")
+                                && value.contains(" ms | MSG: ")
+                                && value.ends_with(" ms"),
+                            "missing two measured durations: {value}"
+                        );
+                    }
                     ensure!(
                         frame == json!({"type":"action","action":expected}),
                         "expected {expected}, got {frame}"
                     );
                     let actual = &frame["action"];
+                    if actual["op"] == "raw" || actual["text"] == "Pong!" {
+                        continue;
+                    }
                     let id = actual["message_id"]
                         .as_i64()
                         .context("missing action message ID")?;
                     ensure!(counts.ids.insert(id), "duplicate delivery for message {id}");
                     match actual["text"].as_str() {
                         Some("pong") => counts.native += 1,
-                        Some("Pong!") => counts.builtin += 1,
+                        None => counts.builtin += 1,
                         Some(DISABLED_REPLY) => counts.disables += 1,
                         Some(ENABLED_REPLY) => counts.enables += 1,
                         Some(text) if text.starts_with("Reloaded ") => counts.reloads += 1,

@@ -16,6 +16,7 @@ struct DocumentHost {
     filename: String,
     bytes: Vec<u8>,
     group: bool,
+    slow_download: bool,
     actions: Mutex<Vec<Action>>,
 }
 
@@ -25,7 +26,17 @@ impl DocumentHost {
             filename: filename.to_owned(),
             bytes: bytes.to_vec(),
             group,
+            slow_download: false,
             actions: Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn delay_download(&self, action: &Action) {
+        if self.slow_download && action.op == "raw" &&
+            action.extra["tl"].as_str().and_then(|s| STANDARD.decode(s).ok())
+                .is_some_and(|bytes| f::upload::GetFile::from_boxed_bytes(&bytes).is_ok())
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         }
     }
 
@@ -140,12 +151,14 @@ impl Transport for DocumentHost {
             self.group || (action.op == "edit" && action.chat_id == -7),
             "Saved Messages must use an account-bound transport"
         );
+        self.delay_download(&action).await;
         self.response(action)
     }
 
     async fn invoke_as_owner(&self, owner: i64, action: Action) -> Result<Value> {
         assert_eq!(owner, 42);
         assert!(!self.group);
+        self.delay_download(&action).await;
         self.response(action)
     }
 }
@@ -579,6 +592,57 @@ async fn catalog_backend_follows_verified_python_not_source_label_in_every_insta
         r["plugin"] == "catalog_modify" && r["dialect"] == "pyro"
     }));
     assert!(catalog.installed_file("catalog_pyro").await?.0.installed);
+    runtime.close_plugins().await?;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a real pagermaid-legacy-host and its pinned Python SDK environment"]
+async fn routed_checked_reply_installs_in_the_existing_legacy_worker() -> Result<()> {
+    let worker = PathBuf::from(
+        std::env::var_os("PAGERMAID_TEST_LEGACY_HOST").context("select a built legacy host")?,
+    );
+    let (dir, _base, server) = setup().await?;
+    let instance = Instance::open(dir.path())?;
+    fs::write(dir.path().join("data/plugin_dialects.json"), r#"{"keep":"pyro"}"#)?;
+    fs::write(dir.path().join("plugins/keep.py"),
+        "from pagermaid.listener import listener\n@listener(command='keep')\nasync def command(message): pass\n")?;
+    let rpc = Arc::new(DocumentHost::new("private_unknown.py", UNKNOWN, false));
+    let runtime = Runtime::open(instance, Some(&worker), rpc.clone())?;
+    runtime.start_plugins().await?;
+    runtime.dispatch(super::event("-keep")).await?;
+    let before = runtime.generation().await?;
+    runtime.dispatch(command_event(13, false)).await?;
+    let after = runtime.generation().await?;
+    assert!(Arc::ptr_eq(&before.extensions,&after.extensions));
+    assert!(after.registrations.iter().any(|r|r["plugin"]=="private_unknown"&&r["dialect"]=="pyro"));
+    assert_eq!(fs::read(dir.path().join("plugins/private_unknown.py"))?,UNKNOWN);
+    assert!(rpc.actions.lock().unwrap().iter().any(|a|a.text.contains("installed")));
+    runtime.close_plugins().await?;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn routed_slow_saved_reply_shows_checking_once_then_the_safe_result() -> Result<()> {
+    let (dir, _base, server) = setup().await?;
+    let mut host = DocumentHost::new("private.py",b"exec(private_payload)\n",false);
+    host.slow_download = true;
+    let rpc = Arc::new(host);
+    let runtime = Runtime::open(Instance::open(dir.path())?,None,rpc.clone())?;
+    runtime.start_plugins().await?;
+    let language = runtime.builtins.services().language()?;
+    runtime.dispatch(command_event(13,false)).await?;
+    let actions = rpc.actions.lock().unwrap().clone();
+    let [checking, rejected] = actions.as_slice() else { bail!("expected one progress edit and one final edit") };
+    assert_eq!(checking.text,language.text("progress_apt_check","Checking plugin…"));
+    assert!(rejected.text.contains("high-risk"));
+    for action in actions {
+        assert_eq!((action.op.as_str(),action.chat_id,action.message_id),("edit",42,Some(13)));
+        assert!(!action.text.contains("private_payload"));
+    }
+    assert!(!dir.path().join("plugins/private.py").exists());
     runtime.close_plugins().await?;
     server.abort();
     Ok(())

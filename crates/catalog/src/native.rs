@@ -162,7 +162,7 @@ impl Catalog {
     /// response, including for a mixed feed. An empty or invalid index is an error.
     pub async fn probe_source(&self, url: &str) -> Result<SourceProbe> {
         let source = parse_directory(url)?;
-        entries(&self.inner.client, &source)
+        entries(&self.remote_client().await?, &source)
             .await
             .with_context(|| format!("read plugin catalog {source}"))
     }
@@ -180,7 +180,7 @@ impl Catalog {
             let source = source
                 .as_ref()
                 .map_err(|e| anyhow!("invalid native catalog source: {e:#}"))?;
-            let packages = entries(&self.inner.client, source)
+            let packages = entries(&self.remote_client().await?, source)
                 .await
                 .with_context(|| format!("read native catalog {source}"))?;
             ensure!(
@@ -208,9 +208,9 @@ impl Catalog {
                 && files.version == remote.version,
             "native package identity differs from the selected catalog entry"
         );
-        let client = &self.inner.client;
+        let client = self.remote_client().await?;
         let manifest = verified_file(
-            client,
+            &client,
             &files.directory,
             "plugin.toml",
             MANIFEST_LIMIT,
@@ -229,7 +229,7 @@ impl Catalog {
             "plugin.toml identity differs from the catalog entry"
         );
         let wasm = verified_file(
-            client,
+            &client,
             &files.directory,
             "plugin.wasm",
             WASM_LIMIT,

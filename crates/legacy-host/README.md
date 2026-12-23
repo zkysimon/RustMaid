@@ -40,6 +40,51 @@ Explicit SDK lifecycle calls use ordinary RPC frames with `op` equal to `account
 
 Entering a context borrows the running account or requests a start if needed. Exiting a borrowed context releases the scope. Ordinary discovery and dispatch use the already-managed account. Explicit status checks reach the parent, and synchronous callers run lifecycle transactions on the worker's owner loop.
 
+### Optional owner-specific retirement
+
+Workers advertising `"plugin_unload_v1":true` support a parent-only two-phase
+control operation: `{"type":"plugin_unload","id":21,"owner":"example","commit":false}`
+checks eligibility without mutation; `"commit":true` requires the matching plan,
+an unchanged registration snapshot and the owner's staged removal from disk.
+Both return a regular correlated result frame with `"unload":true` or
+`"unload":false`, empty actions, and no propagation override. A false result
+means no owner was retired. A lost or invalid commit receipt is not retryable
+against the same worker; the app must restore its authoritative disk state and
+replace that worker. Older workers omit the capability and retain the normal
+generation-replacement path.
+
+The worker declines an unload while the target has an active dispatch, a
+global lifecycle is pending, or additive registration publication is
+unresolved. Ordinary observations of updates are not blocked: an eligible
+passive owner cannot have conversation waiters. Other owners' ordinary callbacks are not cancelled. Retired handler
+IDs become inert tombstones for packets that retained old routing snapshots;
+they can never invoke a replacement callback. Only the normal package
+transaction can authorize the new route snapshot. This is not a Python
+sandbox, an arbitrary-module reloader or a relaxation of catalog validation.
+
+### Optional owner-specific reconciliation
+
+A worker advertising `"plugin_reconcile_v1":true` additionally accepts
+`{"type":"plugin_reconcile","id":30,"owner":"example"}` after the parent has
+staged an authorized plugin file mutation or selected an existing file for
+reload. Preparation does not alter the live registrations. The correlated
+receipt contains either `"reconcile":{"phase":"unsupported"}` or
+`"reconcile":{"phase":"planned","token":30,"snapshot":{"registrations":[],"issues":[]}}`
+(the snapshot contains the proposed full registration table). A syntax or
+other definite validation error is a correlated error, rather than silently
+falling back to unrelated lifecycle hooks.
+
+After validating that table, the parent commits with
+`{"type":"plugin_reconcile","id":31,"owner":"example","token":30}`.
+The correlated receipt contains `"reconcile":{"phase":"committed","applied":true}`
+or `"applied":false`. The latter leaves the predecessor intact. Only the
+exact, still-current prepared candidate may commit, and all replaced handler
+IDs are retired. Any intervening additive registration publication, global
+lifecycle operation, or other owner mutation invalidates the plan. The parent
+must serialize plans and commits behind its normal mutation lock; a lost
+commit receipt closes the uncertain worker. Older workers or unsupported
+plugin shapes still use the ordinary generation replacement path.
+
 ## Plugin loading
 
 A Pyro or Modify plugin can import `load_all` and `reload_all` from `pagermaid.common.reload`. Both are zero-argument coroutines returning `None`.

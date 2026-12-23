@@ -5,7 +5,7 @@ use pyo3::{
 };
 use std::collections::HashSet;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 
@@ -63,6 +63,97 @@ impl Facade {
         };
         let hooks = PyTuple::new(py, hooks.iter().copied())?;
         glue.call_method1("lifecycle", (slf, phase, hooks))
+    }
+
+    /// Parent control-plane use only: the worker must independently fence
+    /// dispatch and lifecycle requests until the retirement receipt is sent.
+    pub(crate) fn can_unload(&self, py: Python<'_>, plugin: &str) -> PyResult<bool> {
+        Ok(self.unload_routes(py, plugin, false, false)?.is_some())
+    }
+
+    pub(crate) fn unload(&self, py: Python<'_>, plugin: &str) -> PyResult<bool> {
+        let Some((target, rows)) = self.unload_routes(py, plugin, true, false)? else {
+            return Ok(false);
+        };
+        let Some(management) =
+            crate::imports::plan_management_removal(self, target.bind(py), plugin)?
+        else {
+            return Ok(false);
+        };
+        // No Python callback or await may intervene between the final check
+        // and publication. Keep old callback IDs as inert tombstones; never
+        // bind them to a replacement module. The new wire report excludes them.
+        self.state.retire(plugin);
+        for (index, key) in rows.into_iter().rev() {
+            self.callbacks.bind(py).set_item(key.bind(py), py.None())?;
+            self.entries.bind(py).del_item(index)?;
+        }
+        self.prune_plugins(py, |name| name == plugin)?;
+        management.apply(py, plugin)?;
+        crate::imports::cleanup_unloaded(target.bind(py))?;
+        Ok(true)
+    }
+
+    pub(crate) fn unload_routes(
+        &self,
+        py: Python<'_>,
+        plugin: &str,
+        commit: bool,
+        replace: bool,
+    ) -> PyResult<Option<(Py<PyAny>, Vec<(usize, Py<PyTuple>)>)>> {
+        let Some((target, commands)) =
+            crate::imports::unload_plan(self, py, plugin, commit, replace)?
+        else {
+            return Ok(None);
+        };
+        if self.dispatcher.pending_cutoff().is_some() {
+            return Ok(None);
+        }
+        let mut rows = Vec::new();
+        let mut observed = HashSet::new();
+        let active = self.active_plugins(py)?;
+        if !active.iter().any(|name| name.eq(plugin).unwrap_or(false)) {
+            return Ok(None);
+        }
+        for (index, row) in self.entries.bind(py).iter().enumerate() {
+            let id: String = row.get_item("plugin")?.extract()?;
+            let key = PyTuple::new(py, [row.get_item("plugin")?, row.get_item("handler")?])?;
+            let route = self.callbacks.bind(py).get_item(&key)?;
+            if let Some(route) = route.filter(|r| !r.is_none()) {
+                let route = route.downcast::<Route>()?.borrow();
+                if id != plugin {
+                    if route.registered_by.as_deref() == Some(plugin) {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                let command: Option<String> = row.get_item("command")?.extract()?;
+                let kind: String = row.get_item("kind")?.extract()?;
+                let Some(command) = command else {
+                    return Ok(None);
+                };
+                // Canonical listeners produce one message row and, unless
+                // ignore_edited was declared, one edited row. Pyro's command
+                // listener has no SDK
+                // dispatcher checker. No raw handlers or cross-owner registration.
+                if !commands.contains(&(command.clone(), kind.clone()))
+                    || !observed.insert((command, kind))
+                    || route.registered_by.is_some()
+                    || (row.get_item("dialect")?.eq("pyro")? && route.checker.is_some())
+                    || route.raw_pyro
+                    || route.options.is_none()
+                {
+                    return Ok(None);
+                }
+                rows.push((index, key.unbind()));
+            } else if id == plugin {
+                return Ok(None);
+            }
+        }
+        if observed.len() != commands.len() {
+            return Ok(None);
+        }
+        Ok(Some((target, rows)))
     }
 
     pub fn loader(&self) -> PyResult<&crate::imports::Loader> {
@@ -294,6 +385,7 @@ impl Facade {
                 .bind(py)
                 .call_method1("_maybe_await", ("skipped",));
         }
+        self.state.mark_dispatched(plugin_id);
         self.glue.bind(py).call_method1("dispatch", (route, event))
     }
 }
@@ -384,6 +476,11 @@ fn plan(function: &Bound<'_, PyAny>) -> PyResult<Vec<Parameter>> {
         .collect()
 }
 
+pub(crate) struct Staging {
+    pub entries: Py<PyList>,
+    pub callbacks: Py<PyDict>,
+}
+
 #[pyclass]
 pub(crate) struct Owner {
     pub id: String,
@@ -399,6 +496,8 @@ pub(crate) struct Owner {
     pub messages: Py<crate::message::MessageApi>,
     pub hooks: Option<Py<PyAny>>,
     pub facade: Py<Facade>,
+    pub staging: Option<Staging>,
+    pub retired: Arc<AtomicBool>,
 }
 
 impl Owner {
@@ -410,11 +509,16 @@ impl Owner {
         priority: i32,
     ) -> PyResult<Py<Route>> {
         let facade = self.facade.borrow(py);
+        if self.retired.load(Ordering::Relaxed) {
+            return Err(PyRuntimeError::new_err("legacy owner detached"));
+        }
         let row = PyDict::new(py);
-        facade.state.check(&self.id)?;
-        route.registered_by = facade.state.executing().filter(|owner| owner != &self.id);
-        if let Some(owner) = &route.registered_by {
-            facade.state.check(owner)?;
+        if self.staging.is_none() {
+            facade.state.check(&self.id)?;
+            route.registered_by = facade.state.executing().filter(|owner| owner != &self.id);
+            if let Some(owner) = &route.registered_by {
+                facade.state.check(owner)?;
+            }
         }
         let handler = facade
             .next_handler
@@ -465,15 +569,23 @@ impl Owner {
         }
         if self.dialect == Dialect::Pyro {
             if let Some(handler) = &route.checker {
+                if self.staging.is_some() {
+                    return Err(PyRuntimeError::new_err(
+                        "candidate registered a raw SDK handler",
+                    ));
+                }
                 facade.record_dispatcher_handler(py, handler.bind(py), priority, route.first)?;
             }
         }
         let route = Py::new(py, route)?;
-        facade
-            .callbacks
+        let (callbacks, entries) = match &self.staging {
+            Some(staged) => (&staged.callbacks, &staged.entries),
+            None => (&facade.callbacks, &facade.entries),
+        };
+        callbacks
             .bind(py)
             .set_item((&self.id, handler), route.bind(py))?;
-        facade.entries.bind(py).append(row)?;
+        entries.bind(py).append(row)?;
         Ok(route)
     }
 
@@ -877,6 +989,7 @@ fn modify_builder(
 pub(crate) struct Route {
     #[pyo3(get)]
     callback: Py<PyAny>,
+    owner_retired: Arc<AtomicBool>,
     #[pyo3(get)]
     client: Py<PyAny>,
     #[pyo3(get)]
@@ -918,6 +1031,7 @@ impl Route {
     ) -> PyResult<Self> {
         Ok(Self {
             callback: function.clone().unbind(),
+            owner_retired: owner.retired.clone(),
             client: owner.client.clone_ref(py),
             checker: None,
             telethon: owner.dialect == Dialect::Modify,
@@ -1091,6 +1205,9 @@ impl Route {
         let py = slf.py();
         let route = slf.borrow();
         let helpers = route.messages.borrow(py).helpers.bind(py).clone();
+        if route.owner_retired.load(Ordering::Relaxed) {
+            return helpers.call_method1("resolve", (py.None(),));
+        }
         let update = if route.raw_pyro || route.pyro_updates.is_some() {
             let packet = event.downcast::<PyTuple>()?;
             if packet.len() != 3 {
@@ -1186,6 +1303,14 @@ impl Route {
         packet: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = update.py();
+        if self.owner_retired.load(Ordering::Relaxed) {
+            return self
+                .messages
+                .borrow(py)
+                .helpers
+                .bind(py)
+                .call_method1("resolve", (py.None(),));
+        }
         let result = if !self.legacy && !self.telethon {
             let mut args = vec![self.client.bind(py).clone(), update.clone()];
             if self.raw_pyro {

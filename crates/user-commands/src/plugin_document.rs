@@ -250,6 +250,29 @@ pub(super) async fn send_document(
     caption: impl Into<FormattedText>,
     purpose: &str,
 ) -> Result<()> {
+    prepare_document(event, host, name, mime, bytes, caption, purpose)
+        .await?
+        .finish()
+        .await
+}
+
+// The upload is safe to perform before the transient progress edit finishes.
+// Only finish() can publish the document or delete its triggering command.
+pub(super) struct PreparedDocument<'a> {
+    cmd: Command<'a>,
+    dialog: crate::peer::Dialog,
+    request: f::messages::SendMedia,
+}
+
+pub(super) async fn prepare_document<'a>(
+    event: &'a Event,
+    host: &'a dyn Host,
+    name: &str,
+    mime: &str,
+    bytes: &[u8],
+    caption: impl Into<FormattedText>,
+    purpose: &str,
+) -> Result<PreparedDocument<'a>> {
     let cmd = Command {
         event,
         host,
@@ -322,7 +345,7 @@ pub(super) async fn send_document(
         video_timestamp: None,
         ttl_seconds: None,
     };
-    cmd.rpc(&f::messages::SendMedia {
+    let request = f::messages::SendMedia {
         silent: false,
         background: false,
         clear_draft: false,
@@ -344,9 +367,22 @@ pub(super) async fn send_document(
         effect: None,
         allow_paid_stars: None,
         suggested_post: None,
+    };
+    Ok(PreparedDocument {
+        cmd,
+        dialog,
+        request,
     })
-    .await?;
-    // Historical safe_delete suppresses an error after the document was delivered.
-    let _ = cmd.delete_ids(&dialog, &[cmd.command_id()?]).await;
-    Ok(())
+}
+
+impl PreparedDocument<'_> {
+    pub(super) async fn finish(self) -> Result<()> {
+        self.cmd.rpc(&self.request).await?;
+        // Historical safe_delete suppresses an error after the document was delivered.
+        let _ = self
+            .cmd
+            .delete_ids(&self.dialog, &[self.cmd.command_id()?])
+            .await;
+        Ok(())
+    }
 }

@@ -1,5 +1,5 @@
 mod sudo;
-pub use sudo::sudo_reply_target;
+pub use sudo::{sudo_peer_label, sudo_reply_target};
 
 use anyhow::{Context, Result};
 use grammers_session::types::{PeerId, PeerKind};
@@ -231,7 +231,7 @@ impl Command<'_> {
 
     // Use packet entities or ask about this peer alone. Permission changes
     // must not enumerate other conversations to resolve a reply target.
-    async fn known_dialog(&self, id: i64) -> Result<Option<Dialog>> {
+    pub(super) async fn known_dialog(&self, id: i64) -> Result<Option<Dialog>> {
         let peer = PeerId::from_bot_api_dialog_id(id)
             .ok_or_else(|| profile_error("profile_e_nof", "Invalid Telegram peer ID."))?;
         if Some(id) == self.self_id() {
@@ -291,7 +291,10 @@ impl Command<'_> {
         Ok(None)
     }
 
-    fn entities<T: grammers_tl_types::Deserializable>(&self, key: &str) -> Result<Vec<T>> {
+    pub(super) fn entities<T: grammers_tl_types::Deserializable>(
+        &self,
+        key: &str,
+    ) -> Result<Vec<T>> {
         self.raw_field(key)
             .as_array()
             .into_iter()

@@ -842,20 +842,20 @@ impl Files<'_> {
 
     /// The historical synchronous helper also forgets an orphaned install
     /// record. Preserve independently configured loader choices.
-    pub fn forget_missing(
+    pub fn stage_removal(
         &self,
         name: &str,
         qualifier: Option<Dialect>,
         sources: &[CatalogSource],
-    ) -> Result<bool> {
+    ) -> Result<Option<(LocalPlugin, RestorePoint)>> {
         let mut maps = Manifests::read(self)?;
         let snapshot = self.inspect(name, &maps)?;
         if snapshot.local.is_some() {
-            return Ok(false);
+            return self.remove_snapshot(maps, snapshot, qualifier, Some(sources), false).map(Some);
         }
         let origin = snapshot.origin()?;
         if origin.is_none() && snapshot.records.version.is_none() {
-            return Ok(true);
+            return Ok(None);
         }
         let kind = origin
             .as_ref()
@@ -877,7 +877,7 @@ impl Files<'_> {
         let mut tx = Transaction::default();
         maps.stage(&mut tx, self)?;
         tx.commit()?;
-        Ok(true)
+        Ok(None)
     }
 
     fn clear_records(
@@ -908,8 +908,20 @@ impl Files<'_> {
         catalogs: Option<&[CatalogSource]>,
         catalog_only: bool,
     ) -> Result<(LocalPlugin, RestorePoint)> {
-        let mut maps = Manifests::read(self)?;
+        let maps = Manifests::read(self)?;
         let snapshot = self.inspect(name, &maps)?;
+        self.remove_snapshot(maps, snapshot, qualifier, catalogs, catalog_only)
+    }
+
+    fn remove_snapshot(
+        &self,
+        mut maps: Manifests,
+        snapshot: Snapshot,
+        qualifier: Option<Dialect>,
+        catalogs: Option<&[CatalogSource]>,
+        catalog_only: bool,
+    ) -> Result<(LocalPlugin, RestorePoint)> {
+        let name = snapshot.name.as_str();
         let plugin = snapshot
             .local
             .as_ref()

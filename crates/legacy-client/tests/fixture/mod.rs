@@ -46,6 +46,12 @@ pub fn run(root: &Path) {
                  "sudo":false,"priority":-3,"aliases":["pong"]},
                 {"plugin":"plugin","handler":"1","dialect":"modify","command":null,"kind":"edited","sudo":true}
             ]});
+            if mode.starts_with("unload-") {
+                ready["plugin_unload_v1"] = json!(true);
+            }
+            if mode.starts_with("reconcile-") {
+                ready["plugin_reconcile_v1"] = json!(true);
+            }
             if mode == "slow-pre" {
                 ready["reload_hooks"] = json!(true);
             }
@@ -56,6 +62,111 @@ pub fn run(root: &Path) {
             }
             send(ready);
             match mode {
+                "reconcile-agree"
+                | "reconcile-reject"
+                | "reconcile-unsupported"
+                | "reconcile-plan-error"
+                | "reconcile-wrong-token"
+                | "reconcile-commit-malformed"
+                | "reconcile-abandon"
+                | "reconcile-cancel-plan" => {
+                    let mut plan = line(&mut input);
+                    assert_eq!(
+                        plan,
+                        json!({"type":"plugin_reconcile","id":plan["id"],"owner":"plugin"})
+                    );
+                    let snapshot = json!({"registrations":[{"plugin":"plugin","handler":"99",
+                        "dialect":"modify","kind":"message","command":"updated","sudo":false}],"issues":[]});
+                    let planned = |plan: &Value, token: Value| {
+                        json!({"type":"result","id":plan["id"],
+                        "actions":[],"stop":false,
+                        "reconcile":{"phase":"planned","token":token,"snapshot":snapshot}})
+                    };
+                    if mode == "reconcile-cancel-plan" {
+                        fs::write(root.join("plan_received"), []).unwrap();
+                        wait_marker(root, "resume");
+                        send(planned(&plan, plan["id"].clone()));
+                        pong(ping(&mut input));
+                        let old = plan;
+                        plan = line(&mut input);
+                        assert_eq!(
+                            plan,
+                            json!({"type":"plugin_reconcile","id":plan["id"],"owner":"plugin"})
+                        );
+                        assert_ne!(plan["id"], old["id"]);
+                    }
+                    if mode == "reconcile-unsupported" {
+                        send(
+                            json!({"type":"result","id":plan["id"],"actions":[],"stop":false,
+                            "reconcile":{"phase":"unsupported"}}),
+                        );
+                    } else if mode == "reconcile-plan-error" {
+                        send(json!({"type":"error","id":plan["id"],"error":"invalid candidate"}));
+                    } else if mode == "reconcile-wrong-token" {
+                        send(planned(&plan, json!(plan["id"].as_u64().unwrap() + 1)));
+                    } else {
+                        send(planned(&plan, plan["id"].clone()));
+                        let commit = line(&mut input);
+                        assert_eq!(
+                            commit,
+                            json!({"type":"plugin_reconcile","owner":"plugin",
+                            "id":commit["id"],"token":plan["id"]})
+                        );
+                        if mode == "reconcile-abandon" {
+                            fs::write(root.join("commit_received"), []).unwrap();
+                            let mut tail = String::new();
+                            assert_eq!(input.read_line(&mut tail).unwrap(), 0);
+                            return;
+                        }
+                        if mode == "reconcile-commit-malformed" {
+                            send(
+                                json!({"type":"result","id":commit["id"],"actions":[],"stop":false}),
+                            );
+                        } else {
+                            send(
+                                json!({"type":"result","id":commit["id"],"actions":[],"stop":false,
+                                "reconcile":{"phase":"committed","applied":mode!="reconcile-reject"}}),
+                            );
+                        }
+                    }
+                    if !matches!(mode, "reconcile-wrong-token" | "reconcile-commit-malformed") {
+                        complete(&request(&mut input, "after"), None);
+                    }
+                }
+                "unload-agree" | "unload-reject" | "unload-malformed" | "unload-abandon" => {
+                    let plan = line(&mut input);
+                    assert_eq!(
+                        plan,
+                        json!({"type":"plugin_unload","id":plan["id"],
+                        "owner":"plugin","commit":false})
+                    );
+                    send(
+                        json!({"type":"result","id":plan["id"],"actions":[],"stop":false,"unload":true}),
+                    );
+                    let commit = line(&mut input);
+                    assert_eq!(
+                        commit,
+                        json!({"type":"plugin_unload","id":commit["id"],
+                        "owner":"plugin","commit":true})
+                    );
+                    if mode == "unload-abandon" {
+                        fs::write(root.join("commit_received"), []).unwrap();
+                        // Wait for the parent to abandon an already-submitted commit.
+                        let mut tail = String::new();
+                        assert_eq!(input.read_line(&mut tail).unwrap(), 0);
+                        return;
+                    }
+                    let mut receipt =
+                        json!({"type":"result","id":commit["id"],"actions":[],"stop":false});
+                    if mode != "unload-malformed" {
+                        receipt["unload"] = json!(mode == "unload-agree");
+                    }
+                    send(receipt);
+                    if mode != "unload-malformed" {
+                        let call = request(&mut input, "after");
+                        complete(&call, Some("still alive"));
+                    }
+                }
                 "startup-issue" => {
                     let good = request(&mut input, "0");
                     call_send(&mut input, 12, 1);

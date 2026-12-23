@@ -6,7 +6,7 @@ use pagermaid_model::{Action, FormattedText, TextStyle};
 
 use crate::{
     invalid,
-    peer::{chat_matches, Dialog},
+    peer::{chat_matches, marked, Dialog},
     profile_error, Command,
 };
 
@@ -195,9 +195,23 @@ impl Command<'_> {
         if let Some(id) = self.reply_id()? {
             let dialog = self.dialog(self.event.chat_id).await?;
             let reply = self.reply(&dialog, id).await?;
-            let sender = self
-                .author(&reply.message)
-                .ok_or_else(|| profile_error("profile_e_no", "Unknown message sender."))?;
+            // A forwarded message names its original source explicitly. Respect
+            // Telegram's hidden-source choice; never guess from a display name.
+            let sender = if profile {
+                if let Some(e::MessageFwdHeader::Header(forward)) = &reply.message.fwd_from {
+                    self.check_forward(&reply)?;
+                    self.check_media_source(&dialog, &reply).await?;
+                    forward.from_id.as_ref().and_then(marked).ok_or_else(|| {
+                        profile_error("profile_e_hidden", "The original sender is hidden.")
+                    })?
+                } else {
+                    self.author(&reply.message)
+                        .ok_or_else(|| profile_error("profile_e_no", "Unknown message sender."))?
+                }
+            } else {
+                self.author(&reply.message)
+                    .ok_or_else(|| profile_error("profile_e_no", "Unknown message sender."))?
+            };
             self.reply_peer(&dialog, &reply, sender)
         } else if let Some(id) = self.mentioned_user()? {
             self.dialog(id).await

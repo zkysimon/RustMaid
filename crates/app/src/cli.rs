@@ -46,6 +46,8 @@ pub enum Command {
         #[arg(long)]
         responses: Option<PathBuf>,
     },
+    /// Load installed packages and validate their registrations in a stopped instance.
+    Reload,
     /// Install and manage packages and their software sources.
     #[command(alias = "plugin")]
     Apt {
@@ -75,8 +77,6 @@ pub enum AptCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Load the installed packages and validate their registrations.
-    Reload,
     /// List installed packages and packages available from configured sources.
     List,
     /// Search available packages by name.

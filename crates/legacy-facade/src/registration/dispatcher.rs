@@ -28,7 +28,7 @@ pub(crate) struct DispatcherState {
 }
 
 impl DispatcherState {
-    pub(super) fn pending_cutoff(&self) -> Option<u64> {
+    pub(crate) fn pending_cutoff(&self) -> Option<u64> {
         self.pending.lock().unwrap().values().max().copied()
     }
 }

@@ -67,6 +67,11 @@ int: integer
 rmpfp_p: Removed
 rmpfp_l: profile picture(s).
 ## profile
+account_progress_read: "Getting Telegram information…"
+account_progress_repeat: "Repeating the selected message…"
+account_progress_log: "Saving the selected message…"
+account_progress_select: "Checking the messages to delete…"
+account_progress_unconfirmed: "Could not confirm the result. Check before retrying."
 profile_des: "Show a profile by username, ID or reply. With no target, show your own profile."
 user_target_parameters: "[username | ID]"
 profile_process: Generating user profile summary . . .
@@ -287,6 +292,17 @@ id_des: Get various information about a message.
 id_hint: The following is the information of the reply message
 id_is_bot_yes: "Yes"
 id_da: dead number
+id_bot_label: "Bot"
+id_protected_label: "Protected"
+id_topic_title: "Topic title"
+id_reply_message: "Reply message"
+id_reply_sender: "Reply sender"
+id_forward_source: "Forward source"
+id_forward_message: "Forward message"
+id_forward_timestamp: "Forward timestamp"
+id_photo_id: "Photo ID"
+id_document_id: "Document ID"
+id_hidden_origin: "Hidden"
 ## uslog
 uslog_des: "Send text or forward the replied-to message to Saved Messages."
 uslog_success: Logged.
@@ -330,7 +346,7 @@ hitokoto_type_meme: trembling
 #plugin
 ## apt
 apt_des: Used to manage plugins installed to RustMaid.
-apt_parameters: "[list|update|search|show|status|install|remove|enable|disable|upload|export|reload|source|setting]"
+apt_parameters: "[list|update|search|show|status|install|remove|enable|disable|upload|export|source|setting]"
 apt_name: "RustMaid Plugins Manager"
 apt_processing: Installing plugins...
 apt_no_py: Something went wrong ~ Failed to get the plug-in file from the attachment.
@@ -478,6 +494,8 @@ pingdc_3: DC3(Miami FL,USA)
 pingdc_4: DC4(Amsterdam,NL)
 pingdc_5: DC5(Singapore)
 ## ping
+ping_probe_failed: "Telegram ping failed or timed out; MSG was not measured."
+ping_unavailable: "unavailable"
 ping_des: Estimate ping between Telegram and RustMaid (Message and Packet)
 ## topcloud
 topcloud_des: Generate a word cloud picture of resource usage.
@@ -623,7 +641,8 @@ sb_exist: This group exists in the automatic banned list.
 sb_no_exist: This group does't exist in the automatic banned list.
 sb_channel: Successfully blocked this channel in this group.
 #reload
-reload_des: Reload the RustMaid instance.
+reload_des: "Reload all plugins, or reload one installed plugin."
+reload_parameters: "[name]"
 reload_ok: Successfully reloaded.
 #conversation
 conversation_already_in_error: Another conversation is already in progress.
@@ -637,3 +656,19 @@ health_isolated: "Isolated plugins"
 health_watchdog: "Event loop watchdog"
 health_on: "enabled"
 health_off: "disabled"
+
+# Plugin reload command
+reload_all_success: "Reloaded {count} handlers."
+reload_one_success: "Reloaded plugin:"
+reload_full_fallback: "Reloaded all plugins because targeted reload is unavailable for:"
+reload_failed: "Could not reload the selected plugin."
+
+# Transient plugin command progress
+progress_apt_update: "Updating plugins…"
+progress_apt_check: "Checking plugin…"
+progress_apt_install: "Installing plugins…"
+progress_apt_read: "Reading plugin information…"
+progress_apt_source: "Updating plugin sources…"
+progress_apt_change: "Applying plugin changes…"
+progress_reload: "Reloading plugins…"
+progress_failed: "Could not complete this command."

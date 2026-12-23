@@ -14,6 +14,8 @@ use pagermaid_services::{i18n::Catalog, Services};
 use pagermaid_user_commands::{invoke, local_operation, registrations, Host};
 use serde_json::{json, Value};
 
+#[path = "offline/identity_cases.rs"]
+mod identity_cases;
 #[path = "offline/log_notes.rs"]
 mod log_notes;
 #[path = "offline/plugin_document.rs"]

@@ -1995,3 +1995,276 @@ async def probe(client, message):
         Ok(())
     });
 }
+
+#[test]
+#[ignore = "requires both pinned SDKs and the legacy service dependencies"]
+fn retire_passive_single_file_commands_without_replacing_shared_services() {
+    run(|py| {
+        let root = tempfile::tempdir()?;
+        let plugins = root.path().join("plugins");
+        fs::create_dir(&plugins)?;
+        fs::create_dir(root.path().join("data"))?;
+        fs::write(
+            root.path().join("data/plugin_dialects.json"),
+            r#"{"p":"pyro","m":"modify","other":"pyro"}"#,
+        )?;
+        for (id, body) in [
+            ("p", "from pagermaid.listener import listener\n@listener(command='p')\nasync def p(message):\n    pass\n"),
+            ("m", "from pagermaid.listener import listener\n@listener(command='m')\nasync def m(context):\n    pass\n"),
+            ("other", "from pagermaid.listener import listener\nfrom pagermaid.services import bot\n@listener(command='other')\nasync def other(message):\n    bot.kept_counter = 7\n"),
+        ] {
+            fs::write(plugins.join(format!("{id}.py")), body)?;
+        }
+        let clients = clients(py)?;
+        let runtime = install(py, root.path(), &clients.bridge)?.into_bound(py);
+        assert!(!runtime.hasattr("unload")?);
+        assert!(!runtime.hasattr("can_unload")?);
+        let shared = runtime.getattr("shared")?;
+        let scheduler = shared.get_item("scheduler")?;
+        let listed = shared.get_item("_legacy_active_plugins")?;
+        let other = row(&runtime, "other", "message", Some("other"))?;
+        assert!(!crate::can_unload(&runtime, "other")?);
+        for (id, kind) in [("p", "pyro"), ("m", "modify")] {
+            let old = row(&runtime, id, "message", Some(id))?;
+            assert!(old.get_item("dialect")?.eq(kind)?);
+            let text = format!("-{id}");
+            let message = if id == "p" {
+                pyro_message(py, &clients, &text)?
+            } else {
+                modify_event(py, &clients, &text)?
+            };
+            // Ordinary facade dispatch is a tracked host lease, unlike a
+            // plugin retaining a raw CommandHandler callable.
+            dispatch(&runtime, &clients, &old, &message)?;
+            assert!(crate::can_unload(&runtime, id)?);
+            assert!(!crate::unload(&runtime, id)?);
+            assert!(listed.contains(id)?);
+            fs::write(plugins.join("other.py"), "# a different entrypoint")?;
+            assert!(!crate::can_unload(&runtime, id)?);
+            fs::write(plugins.join("other.py"), "from pagermaid.listener import listener\nfrom pagermaid.services import bot\n@listener(command='other')\nasync def other(message):\n    bot.kept_counter = 7\n")?;
+            if id == "p" {
+                fs::remove_file(plugins.join(format!("{id}.py")))?;
+            } else {
+                fs::rename(
+                    plugins.join(format!("{id}.py")),
+                    plugins.join(format!("{id}.py.disabled")),
+                )?;
+            }
+            assert!(crate::unload(&runtime, id)?);
+            assert!(!listed.contains(id)?);
+            assert!(!crate::can_unload(&runtime, id)?);
+            assert!(dispatch(&runtime, &clients, &old, py.None().bind(py))?.eq("skipped")?);
+            assert!(row(&runtime, id, "message", Some(id)).is_err());
+            assert!(row(&runtime, "other", "message", Some("other"))?.eq(&other)?);
+            assert!(shared.get_item("scheduler")?.is(&scheduler));
+            assert_eq!(
+                runtime.call_method0("_wire_registrations")?.len()?,
+                if id == "p" { 4 } else { 2 },
+            );
+        }
+        clients.drive(runtime.call_method0("shutdown")?)?;
+        clients.event_loop.call_method0("close")?;
+        Ok(())
+    });
+}
+
+#[test]
+#[ignore = "requires both pinned SDKs and the legacy service dependencies"]
+fn retire_declines_importers_and_packages() {
+    run(|py| {
+        let root = tempfile::tempdir()?;
+        let plugins = root.path().join("plugins");
+        fs::create_dir(&plugins)?;
+        fs::create_dir(root.path().join("data"))?;
+        fs::write(plugins.join("a.py"), "from pagermaid.listener import listener\n@listener(command='a')\nasync def a(message):\n    pass\n")?;
+        fs::write(plugins.join("b.py"), "from plugins.a import a\n")?;
+        let clients = clients(py)?;
+        let runtime = install(py, root.path(), &clients.bridge)?.into_bound(py);
+        let before = runtime.call_method0("_wire_registrations")?;
+        assert!(!crate::can_unload(&runtime, "a")?);
+        assert!(before.eq(runtime.call_method0("_wire_registrations")?)?);
+        clients.drive(runtime.call_method0("shutdown")?)?;
+        clients.event_loop.call_method0("close")?;
+        Ok(())
+    });
+}
+
+#[test]
+#[ignore = "requires both pinned SDKs and the legacy service dependencies"]
+fn retire_pristine_command_declines_after_first_dispatch_even_before_callback() {
+    run(|py| {
+        let root = tempfile::tempdir()?;
+        let plugins = root.path().join("plugins");
+        fs::create_dir(&plugins)?;
+        fs::create_dir(root.path().join("data"))?;
+        for id in ["unused", "used"] {
+            fs::write(
+                plugins.join(format!("{id}.py")),
+                format!(
+                    "import asyncio\nfrom pagermaid.listener import listener\n\n@listener(command='{id}', ignore_edited=True)\nasync def command(message):\n    await asyncio.sleep(0)\n"
+                ),
+            )?;
+        }
+        let clients = clients(py)?;
+        let runtime = install(py, root.path(), &clients.bridge)?.into_bound(py);
+        assert!(crate::can_unload(&runtime, "unused")?);
+        assert!(crate::can_unload(&runtime, "used")?);
+        let registration = row(&runtime, "used", "message", Some("used"))?;
+        // Construct a dispatch coroutine but don't run its filter, demonstrating
+        // admission permanently fences the opaque-body lane.
+        let future = runtime.call_method1(
+            "dispatch",
+            (
+                "used",
+                registration.get_item("handler")?,
+                pyro_message(py, &clients, "never matches")?,
+            ),
+        )?;
+        future.call_method0("close")?;
+        assert!(!crate::can_unload(&runtime, "used")?);
+        fs::remove_file(plugins.join("unused.py"))?;
+        assert!(crate::unload(&runtime, "unused")?);
+        assert!(row(&runtime, "used", "message", Some("used")).is_ok());
+        clients.drive(runtime.call_method0("shutdown")?)?;
+        clients.event_loop.call_method0("close")?;
+        Ok(())
+    });
+}
+
+#[test]
+#[ignore = "requires pinned real SDKs"]
+fn reconcile_stages_fresh_module_and_preserves_order_and_peer() {
+    run(|py| {
+        let root = tempfile::tempdir()?;
+        let plugins = root.path().join("plugins");
+        fs::create_dir(&plugins)?;
+        fs::create_dir(root.path().join("data"))?;
+        fs::write(
+            root.path().join("data/plugin_dialects.json"),
+            r#"{"a":"pyro","z":"pyro","m":"modify","n":"modify"}"#,
+        )?;
+        let source = "from pagermaid.listener import listener\n@listener(command='same')\nasync def equivalent(message): pass\n";
+        for name in ["a", "z", "m"] {
+            fs::write(plugins.join(format!("{name}.py")), source)?;
+        }
+        let clients = clients(py)?;
+        let runtime = install(py, root.path(), &clients.bridge)?.into_bound(py);
+        let entries = || runtime.call_method0("_wire_registrations");
+        let original = entries()?;
+        let old = row(&runtime, "a", "message", Some("same"))?;
+        let peer = row(&runtime, "z", "message", Some("same"))?;
+        let original_handler = old.get_item("handler")?.extract::<String>()?;
+        let owned = runtime.downcast::<crate::registration::Facade>()?;
+        let old_route = owned
+            .borrow()
+            .callbacks
+            .bind(py)
+            .get_item(("a", &original_handler))?
+            .unwrap();
+        // Abandonment and syntax rejection do not mutate the live registry or
+        // lose any previous callable, even when candidate bytes differ.
+        let modules = py.import("sys")?.getattr("modules")?;
+        let private_names = || -> PyResult<Vec<String>> {
+            Ok(modules
+                .call_method0("keys")?
+                .try_iter()?
+                .filter_map(|key| {
+                    let key: String = key.ok()?.extract().ok()?;
+                    key.starts_with("_pagermaid_plugins_").then_some(key)
+                })
+                .collect())
+        };
+        let before_private = private_names()?;
+        let plan = crate::prepare_reconcile(&runtime, "a")?.expect("passive prepare");
+        assert!(entries()?.eq(&original)?);
+        assert_eq!(private_names()?, before_private);
+        fs::write(
+            plugins.join("a.py"),
+            source.replace("command='same'", "command='changed'"),
+        )?;
+        assert!(!crate::commit_reconcile(&runtime, plan.bind(py))?);
+        assert!(entries()?.eq(&original)?);
+        drop(plan);
+        assert_eq!(private_names()?, before_private);
+        fs::write(plugins.join("a.py"), "this is not valid (")?;
+        assert!(crate::prepare_reconcile(&runtime, "a").is_err());
+        assert!(entries()?.eq(&original)?);
+        fs::write(plugins.join("a.py"), source)?;
+        let plan = crate::prepare_reconcile(&runtime, "a")?.expect("same-source prepare");
+        let preview = crate::reconcile_snapshot(&runtime, plan.bind(py))?;
+        assert_eq!(preview["registrations"][0]["plugin"], "a");
+        assert!(crate::commit_reconcile(&runtime, plan.bind(py))?);
+        let fresh = row(&runtime, "a", "message", Some("same"))?;
+        assert_ne!(
+            fresh.get_item("handler")?.extract::<String>()?,
+            original_handler
+        );
+        assert!(dispatch(&runtime, &clients, &old, py.None().bind(py))?.eq("skipped")?);
+        assert!(row(&runtime, "z", "message", Some("same"))?.eq(&peer)?);
+        // Retaining an old internal route never remaps its handler ID to the
+        // replacement callback. Its original module identity is distinct.
+        let active_route = owned
+            .borrow()
+            .callbacks
+            .bind(py)
+            .get_item(("a", fresh.get_item("handler")?))?
+            .unwrap();
+        assert!(!old_route.is(&active_route));
+        assert!(clients
+            .drive(old_route.call_method1("view", (py.None(),))?)?
+            .is_none());
+        assert!(clients
+            .drive(old_route.call_method1("call", (py.None(), py.None()))?)?
+            .is_none());
+        fs::write(plugins.join("n.py"), source)?;
+        let plan = crate::prepare_reconcile(&runtime, "n")?.expect("new modify install");
+        assert!(crate::commit_reconcile(&runtime, plan.bind(py))?);
+        assert!(row(&runtime, "n", "message", Some("same"))?
+            .get_item("dialect")?
+            .eq("modify")?);
+        fs::remove_file(plugins.join("n.py"))?;
+        assert!(crate::unload(&runtime, "n")?);
+        fs::write(plugins.join("n.py"), source)?;
+        let plan = crate::prepare_reconcile(&runtime, "n")?.expect("reinstall same name");
+        assert!(crate::commit_reconcile(&runtime, plan.bind(py))?);
+        clients.drive(runtime.call_method0("shutdown")?)?;
+        clients.event_loop.call_method0("close")?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires pinned real SDKs"]
+fn reconcile_pristine_replacement_uses_fresh_real_callback() {
+    run(|py| {
+        let root = tempfile::tempdir()?;
+        let plugins = root.path().join("plugins");
+        fs::create_dir(&plugins)?;
+        fs::create_dir(root.path().join("data"))?;
+        let old = "import asyncio\nfrom pagermaid.listener import listener\n@listener(command='probe')\nasync def probe(message): message.reconciled = 'old'\n";
+        fs::write(plugins.join("probe.py"), old)?;
+        let clients = clients(py)?;
+        let runtime = install(py, root.path(), &clients.bridge)?.into_bound(py);
+        let row_before = row(&runtime, "probe", "message", Some("probe"))?;
+        fs::write(
+            plugins.join("probe.py"),
+            old.replace("command='probe'", "command='newprobe'")
+                .replace("'old'", "'new'"),
+        )?;
+        let plan = crate::prepare_reconcile(&runtime, "probe")?.expect("pristine replacement");
+        assert!(crate::commit_reconcile(&runtime, plan.bind(py))?);
+        let row_after = row(&runtime, "probe", "message", Some("newprobe"))?;
+        assert!(row_before
+            .get_item("handler")?
+            .ne(row_after.get_item("handler")?)?);
+        assert!(dispatch(&runtime, &clients, &row_before, py.None().bind(py))?.eq("skipped")?);
+        let msg = pyro_message(py, &clients, "-newprobe")?;
+        msg.setattr("_pagermaid_match", ("-", "newprobe"))?;
+        dispatch(&runtime, &clients, &row_after, &msg)?;
+        assert!(msg.getattr("reconciled")?.eq("new")?);
+        assert!(!crate::can_unload(&runtime, "probe")?);
+        clients.drive(runtime.call_method0("shutdown")?)?;
+        clients.event_loop.call_method0("close")?;
+        Ok(())
+    })
+}

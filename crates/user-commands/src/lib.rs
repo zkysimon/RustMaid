@@ -4,9 +4,11 @@ mod account;
 mod avoid;
 mod backup;
 mod media;
+mod identity;
 mod message;
 mod peer;
 mod plugin_document;
+mod progress;
 mod prune;
 mod rpc;
 mod status;
@@ -23,7 +25,7 @@ pub use backup::{
     confirm_backup_command, confirm_update_command, original_saved_diagnostic, original_saved_text,
 };
 pub use message::{complete_restart_receipt, complete_saved_restart, RestartBody, RestartDialog};
-pub use peer::sudo_reply_target;
+pub use peer::{sudo_peer_label, sudo_reply_target};
 pub use plugin_document::{
     is_package_component, original_package_reply, package_document_stem, read_package_document,
     read_plugin_document, send_package_document, send_plugin_document, send_titled_package_document,
@@ -332,7 +334,9 @@ pub async fn invoke(
         cmd.lang = host.language().await?;
         cmd.command_id()?;
         cmd.topic()?;
-        return Ok(Some(cmd.status(handler, args).await));
+        return Ok(Some(cmd.with_progress(progress::Stage::Read, async {
+            Ok(cmd.status(handler, args).await)
+        }).await?));
     }
     if event.kind != "message" {
         return Ok(None);
@@ -357,10 +361,11 @@ pub async fn invoke(
         "name" | "username" | "bio" => cmd.update_profile(handler, args).await,
         "pfp" => cmd.set_photo(args).await,
         "rmpfp" => cmd.remove_photos(args).await,
-        "profile" => cmd.profile(args).await,
+        "profile" => cmd.with_progress(progress::Stage::Read, cmd.profile(args)).await,
+        "id" => cmd.with_progress(progress::Stage::Read, cmd.identity(args)).await,
         "block" | "unblock" => cmd.block(handler == "block", args).await,
-        "re" => cmd.repeat(args).await,
-        "log" | "uslog" => cmd.log_command(handler == "log", args).await,
+        "re" => cmd.with_progress(progress::Stage::Repeat, cmd.repeat(args)).await,
+        "log" | "uslog" => cmd.with_progress(progress::Stage::Log, cmd.log_command(handler == "log", args)).await,
         "del" => cmd.delete_reply(args).await,
         "prune" | "selfprune" | "yourprune" => cmd.prune(handler, args).await,
         "ghost" | "deny" => cmd.rule(handler, args).await,

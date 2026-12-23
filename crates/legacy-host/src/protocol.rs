@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
@@ -86,6 +86,16 @@ enum Request {
     Ping {
         id: u64,
     },
+    PluginUnload {
+        id: u64,
+        owner: String,
+        commit: bool,
+    },
+    PluginReconcile {
+        id: u64,
+        owner: String,
+        token: Option<u64>,
+    },
     Dispatch {
         id: u64,
         plugin: String,
@@ -142,9 +152,12 @@ struct Registration {
 
 type Routes = HashMap<(String, String), (Dialect, String)>;
 
-fn registry(runtime: &Bound<'_, PyAny>) -> PyResult<(Value, Routes)> {
-    let registrations: Value = from_python(&runtime.call_method0("_wire_registrations")?)?;
-    let rows: Vec<Registration> = serde_json::from_value(registrations.clone()).map_err(invalid)?;
+fn snapshot_routes(snapshot: &Value) -> PyResult<Routes> {
+    let rows: Vec<Registration> =
+        serde_json::from_value(snapshot["registrations"].clone()).map_err(invalid)?;
+    if snapshot["issues"].as_array().is_none() {
+        return Err(PyValueError::new_err("invalid legacy issues snapshot"));
+    }
     let mut routes = Routes::with_capacity(rows.len());
     for row in rows {
         if routes
@@ -154,17 +167,41 @@ fn registry(runtime: &Bound<'_, PyAny>) -> PyResult<(Value, Routes)> {
             return Err(PyValueError::new_err("duplicate legacy handler ID"));
         }
     }
+    Ok(routes)
+}
+
+fn registry(runtime: &Bound<'_, PyAny>) -> PyResult<(Value, Routes)> {
+    let registrations: Value = from_python(&runtime.call_method0("_wire_registrations")?)?;
     let issues: Vec<Value> = from_python(&runtime.call_method0("issues")?)?;
-    Ok((
-        json!({"registrations":registrations,"issues":issues}),
-        routes,
-    ))
+    let snapshot = json!({"registrations":registrations,"issues":issues});
+    let routes = snapshot_routes(&snapshot)?;
+    Ok((snapshot, routes))
+}
+
+struct ReconcilePlan {
+    token: u64,
+    owner: String,
+    baseline: Value,
+    candidate: Value,
+    staged: Py<PyAny>,
+}
+
+fn unaffected(snapshot: &Value, owner: &str) -> PyResult<Value> {
+    let mut filtered = snapshot.clone();
+    for key in ["registrations", "issues"] {
+        filtered[key]
+            .as_array_mut()
+            .ok_or_else(|| PyValueError::new_err("invalid legacy reconcile snapshot"))?
+            .retain(|row| row["plugin"].as_str() != Some(owner));
+    }
+    Ok(filtered)
 }
 
 struct Pending {
     future: Py<PyAny>,
     decoder: Option<(Dialect, Py<PyAny>)>,
     boxed_reply: bool,
+    registration: bool,
 }
 
 // Synchronous helpers return on the SDK thread. The protocol reader delivers
@@ -188,6 +225,14 @@ struct Running {
     bridge: Py<PyAny>,
     runtime: Py<PyAny>,
     routes: Routes,
+    retired_routes: HashSet<(String, String)>,
+    unload_plan: Option<(String, Value)>,
+    reconcile_plan: Option<ReconcilePlan>,
+    registration_failed: bool,
+    // None denotes a global lifecycle operation. Ordinary observations
+    // only wake conversations, and a passive target has no conversation
+    // waiters. Never block retirement just because its apt packet is observed.
+    task_owners: HashMap<u64, Option<String>>,
     tasks: HashMap<u64, Py<PyAny>>,
     pending: HashMap<u64, Pending>,
     closed: Py<PyAny>,
@@ -218,6 +263,35 @@ impl Running {
                     == Some(false)
             })
             .map(|_| cap.packet_id))
+    }
+
+    // Only the parent control path uses this. Ordinary conversation
+    // observation does not create target tasks for eligible plugin shapes.
+    fn can_mutate_owner(&self, py: Python<'_>, owner: &str) -> PyResult<bool> {
+        if owner.is_empty()
+            || owner.len() > 1024
+            || owner.contains(['.', '/', '\\', ':'])
+            || owner.chars().any(char::is_control)
+            || self
+                .startup
+                .as_ref()
+                .map(|task| {
+                    task.call_method0(py, "done")
+                        .and_then(|v| v.bind(py).is_truthy())
+                })
+                .transpose()?
+                != Some(true)
+            || self
+                .task_owners
+                .values()
+                .any(|id| id.as_ref().map_or(true, |id| id == owner))
+            || self.registration_failed
+            || self.pending.values().any(|pending| pending.registration)
+            || self.runtime.bind(py).getattr("in_lifecycle")?.is_truthy()?
+        {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     fn check_id(&self, id: u64) -> PyResult<()> {
@@ -303,6 +377,7 @@ impl Wire {
         self.next_rpc = id
             .checked_add(1)
             .ok_or_else(|| PyRuntimeError::new_err("RPC id overflow"))?;
+        let registration = action.op == "pagermaid.registrations";
         self.output
             .emit(json!({"type":"rpc","id":id,"action":action}))?;
         self.running()?.pending.insert(
@@ -311,6 +386,7 @@ impl Wire {
                 future: future.clone_ref(py),
                 decoder,
                 boxed_reply,
+                registration,
             },
         );
         Ok(future)
@@ -348,6 +424,15 @@ impl Wire {
             return Ok(());
         };
         let future = pending.future.bind(py);
+        if pending.registration
+            && (body.get("value") != Some(&Value::Null)
+                || body.contains_key("error")
+                || future.call_method0("done")?.is_truthy()?)
+        {
+            // A declined or abandoned additive publication means the host
+            // can no longer prove the parent and worker snapshots agree.
+            self.running()?.registration_failed = true;
+        }
         if future.call_method0("done")?.is_truthy()? {
             return Ok(()); // A cancelled callback can race a genuine backend response.
         }
@@ -419,6 +504,18 @@ impl Wire {
         } else {
             None
         };
+        let owner = route.as_ref().map(|key| key.0.clone());
+        if route
+            .as_ref()
+            .is_some_and(|key| running.retired_routes.contains(key))
+        {
+            // A packet retained an old immutable app route snapshot. It must
+            // never invoke a new callback, nor claim SDK propagation.
+            return wire
+                .output
+                .emit(json!({"type":"result","id":id,"actions":[],
+                "stop":false,"propagation":"skipped"}));
+        }
         let coroutine = if let Some(key) = route {
             let (dialect, kind) = running.routes.get(&key).ok_or_else(|| {
                 PyKeyError::new_err(format!("unknown handler {}/{}", key.0, key.1))
@@ -454,7 +551,11 @@ impl Wire {
         if let Some(scope) = scope {
             running.scopes.insert(id, scope);
         }
-        running.track(slf, id, task)
+        running.track(slf, id, task)?;
+        if owner.is_some() {
+            running.task_owners.insert(id, owner);
+        }
+        Ok(())
     }
 
     fn schedule_reload(slf: &Bound<'_, Self>, id: u64, phase: ReloadPhase) -> PyResult<()> {
@@ -462,6 +563,8 @@ impl Wire {
         let mut wire = slf.borrow_mut();
         let running = wire.running()?;
         running.check_id(id)?;
+        running.unload_plan = None;
+        running.reconcile_plan = None;
         let method = match (phase, running.startup.is_some()) {
             (ReloadPhase::ReloadPre, true) => "reload_pre",
             (ReloadPhase::Reloaded, false) => "reloaded",
@@ -475,7 +578,192 @@ impl Wire {
             running.bridge.setattr(py, "starting", &task)?;
             running.startup = Some(task.clone_ref(py));
         }
-        running.track(slf, id, task)
+        running.track(slf, id, task)?;
+        running.task_owners.insert(id, None);
+        Ok(())
+    }
+
+    fn plugin_unload(slf: &Bound<'_, Self>, id: u64, owner: String, commit: bool) -> PyResult<()> {
+        let py = slf.py();
+        let mut wire = slf.borrow_mut();
+        let accepted = {
+            let running = wire.running()?;
+            running.check_id(id)?;
+            running.reconcile_plan = None;
+            let previous_plan = running.unload_plan.take();
+            // No Python code execution interleaves these checks and commit:
+            // the control frame is processed synchronously on the worker loop.
+            // Other plugins may still have ongoing callbacks and tasks.
+            (|| -> PyResult<bool> {
+                const MAX_RETIRED: usize = 65_536;
+                if !running.can_mutate_owner(py, &owner)? {
+                    return Ok(false);
+                }
+                let runtime = running.runtime.bind(py);
+                let (snapshot, routes) = registry(runtime)?;
+                if routes != running.routes
+                    || running.retired_routes.len()
+                        + routes.keys().filter(|key| key.0 == owner).count()
+                        > MAX_RETIRED
+                    || !pagermaid_legacy_facade::can_unload(runtime, &owner)?
+                {
+                    return Ok(false);
+                }
+                if !commit {
+                    running.unload_plan = Some((owner, snapshot));
+                    return Ok(true);
+                }
+                if !previous_plan
+                    .as_ref()
+                    .is_some_and(|(planned_owner, planned_snapshot)| {
+                        planned_owner == &owner && planned_snapshot == &snapshot
+                    })
+                {
+                    return Ok(false);
+                }
+                if !pagermaid_legacy_facade::unload(runtime, &owner)? {
+                    return Ok(false);
+                }
+                // Validate all descriptors and issues, not just route names:
+                // releasing one owner cannot mutate another owner's authority.
+                let (after, after_routes) = registry(runtime)?;
+                let mut expected = snapshot;
+                for key in ["registrations", "issues"] {
+                    expected[key]
+                        .as_array_mut()
+                        .expect("registry array")
+                        .retain(|row| row["plugin"].as_str() != Some(owner.as_str()));
+                }
+                if after != expected {
+                    return Err(PyRuntimeError::new_err(
+                        "owner unload changed unrelated registrations",
+                    ));
+                }
+                running
+                    .retired_routes
+                    .extend(routes.into_keys().filter(|key| key.0 == owner));
+                running.routes = after_routes;
+                Ok(true)
+            })()
+        }?;
+        wire.output
+            .emit(json!({"type":"result","id":id,"actions":[],"stop":false,"unload":accepted}))
+    }
+    fn plugin_reconcile(
+        slf: &Bound<'_, Self>,
+        id: u64,
+        owner: String,
+        token: Option<u64>,
+    ) -> PyResult<()> {
+        let py = slf.py();
+        let mut wire = slf.borrow_mut();
+        let mut corrupt = false;
+        let outcome = {
+            let running = wire.running()?;
+            running.check_id(id)?;
+            running.unload_plan = None;
+            let prior = running.reconcile_plan.take();
+            let rejected = if token.is_none() {
+                json!({"phase":"unsupported"})
+            } else {
+                json!({"phase":"committed","applied":false})
+            };
+            // The entire operation runs synchronously on the owner loop.
+            // The opaque candidate is not installed until every check passes.
+            (|| -> PyResult<Value> {
+                const MAX_RETIRED: usize = 65_536;
+                if !running.can_mutate_owner(py, &owner)? {
+                    return Ok(rejected);
+                }
+                let runtime = running.runtime.bind(py);
+                let (baseline, old_routes) = registry(runtime)?;
+                if old_routes != running.routes
+                    || running.retired_routes.len()
+                        + old_routes.keys().filter(|key| key.0 == owner).count()
+                        > MAX_RETIRED
+                {
+                    return Ok(rejected);
+                }
+                if let Some(token) = token {
+                    let Some(plan) = prior
+                        .filter(|p| p.token == token && p.owner == owner && p.baseline == baseline)
+                    else {
+                        return Ok(rejected);
+                    };
+                    // Source, dependency and owner eligibility are rechecked
+                    // by the facade. Commit false leaves the old runtime intact.
+                    let applied =
+                        pagermaid_legacy_facade::commit_reconcile(runtime, plan.staged.bind(py))?;
+                    let (after, routes) = registry(runtime)?;
+                    if !applied {
+                        if after != baseline {
+                            return Err(PyRuntimeError::new_err(
+                                "declined plugin reconcile changed the worker",
+                            ));
+                        }
+                        return Ok(rejected);
+                    }
+                    if after != plan.candidate {
+                        return Err(PyRuntimeError::new_err(
+                            "plugin reconcile differs from prepared snapshot",
+                        ));
+                    }
+                    running
+                        .retired_routes
+                        .extend(old_routes.into_keys().filter(|key| key.0 == owner));
+                    running.routes = routes;
+                    return Ok(json!({"phase":"committed","applied":true}));
+                }
+
+                let prepared = pagermaid_legacy_facade::prepare_reconcile(runtime, &owner);
+                if !registry(runtime).is_ok_and(|(snapshot, _)| snapshot == baseline) {
+                    corrupt = true;
+                    return Err(PyRuntimeError::new_err(
+                        "plugin reconcile preparation changed the worker",
+                    ));
+                }
+                let Some(staged) = prepared? else {
+                    return Ok(rejected);
+                };
+                let candidate =
+                    pagermaid_legacy_facade::reconcile_snapshot(runtime, staged.bind(py));
+                if !registry(runtime).is_ok_and(|(snapshot, _)| snapshot == baseline) {
+                    corrupt = true;
+                    return Err(PyRuntimeError::new_err(
+                        "plugin reconcile inspection changed the worker",
+                    ));
+                }
+                let candidate = candidate?;
+                let candidate_routes = snapshot_routes(&candidate)?;
+                if unaffected(&baseline, &owner)? != unaffected(&candidate, &owner)?
+                    || candidate_routes.keys().any(|key| {
+                        running.retired_routes.contains(key)
+                            || (key.0 == owner && old_routes.contains_key(key))
+                    })
+                {
+                    return Err(PyRuntimeError::new_err(
+                        "invalid plugin reconcile scope or reused handler",
+                    ));
+                }
+                // Token is the plan request ID. A cancelled caller cannot
+                // accidentally apply this candidate via an unrelated commit.
+                let result = json!({"phase":"planned","token":id,"snapshot":candidate});
+                running.reconcile_plan = Some(ReconcilePlan {
+                    token: id,
+                    owner,
+                    baseline,
+                    candidate,
+                    staged,
+                });
+                Ok(result)
+            })()
+        };
+        if corrupt {
+            wire.eof(py)?;
+        }
+        let receipt = outcome?;
+        wire.output
+            .emit(json!({"type":"result","id":id,"actions":[],"stop":false,"reconcile":receipt}))
     }
 }
 
@@ -519,6 +807,11 @@ impl Wire {
             runtime,
             bridge,
             routes,
+            retired_routes: HashSet::new(),
+            unload_plan: None,
+            reconcile_plan: None,
+            registration_failed: false,
+            task_owners: HashMap::new(),
             tasks: HashMap::new(),
             pending: HashMap::new(),
             closed: closed.clone_ref(py),
@@ -535,6 +828,8 @@ impl Wire {
         let event_loop = event_loop.unbind();
         ready["type"] = "ready".into();
         ready["reload_hooks"] = true.into();
+        ready["plugin_unload_v1"] = true.into();
+        ready["plugin_reconcile_v1"] = true.into();
         if ready["issues"].as_array().is_some_and(Vec::is_empty) {
             ready.as_object_mut().unwrap().remove("issues");
         }
@@ -565,6 +860,12 @@ impl Wire {
             .ok_or_else(|| PyRuntimeError::new_err("frame already delivered"))?;
         let (id, result) = match request {
             Request::Lifecycle { id, phase } => (id, Self::schedule_reload(slf, id, phase)),
+            Request::PluginUnload { id, owner, commit } => {
+                (id, Self::plugin_unload(slf, id, owner, commit))
+            }
+            Request::PluginReconcile { id, owner, token } => {
+                (id, Self::plugin_reconcile(slf, id, owner, token))
+            }
             Request::Ping { id } => {
                 return slf
                     .borrow()
@@ -616,6 +917,7 @@ impl Wire {
             return Ok(());
         };
         running.tasks.remove(&id);
+        running.task_owners.remove(&id);
         running.scopes.remove(&id);
         // Always retrieve the exception, including while draining cancelled tasks.
         let result = task
@@ -760,10 +1062,17 @@ impl Wire {
     fn publish_registrations(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let running = self.running()?;
         let (snapshot, routes) = registry(running.runtime.bind(py))?;
-        if !running
-            .routes
-            .iter()
-            .all(|(id, old)| routes.get(id) == Some(old))
+        // Plans are invalidated even on an additive report that presents
+        // identical rows. A receipt must arrive before another plan.
+        running.unload_plan = None;
+        running.reconcile_plan = None;
+        if routes
+            .keys()
+            .any(|key| running.retired_routes.contains(key))
+            || !running
+                .routes
+                .iter()
+                .all(|(id, old)| routes.get(id) == Some(old))
         {
             return Err(PyValueError::new_err(
                 "load_all cannot replace an existing handler",
@@ -892,9 +1201,13 @@ impl Wire {
         if !matches!(operation, "move" | "remove") {
             return Err(PyValueError::new_err("unknown plugin file helper"));
         }
-        let packet = slf.borrow_mut().running()?.packet(slf.py())?.ok_or_else(|| {
-            PyPermissionError::new_err("plugin file helper needs an active owner command")
-        })?;
+        let packet = slf
+            .borrow_mut()
+            .running()?
+            .packet(slf.py())?
+            .ok_or_else(|| {
+                PyPermissionError::new_err("plugin file helper needs an active owner command")
+            })?;
         let action = json!({"op":"pagermaid.command","chat_id":0,"extra":{
             "method":format!("apt.{operation}"),"packet_id":packet,"params":{"arguments":selection,"parameters":[selection],"stage_file":true}
         }});

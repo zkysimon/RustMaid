@@ -325,3 +325,71 @@ fn directory_that_replaces_a_verified_file_during_publication_stays_at_its_origi
     assert_eq!(fs::read_dir(&plugins)?.count(), 1);
     Ok(())
 }
+
+#[test]
+fn selected_receipt_checks_do_not_authorize_a_different_or_corrupt_entry() -> Result<()> {
+    let root = fixture()?;
+    let root = root.path();
+    fs::write(root.join("packages/target.py"), b"# selected owner")?;
+    stage(root, &lookup(root, "target")?.unwrap(), false)?.accept();
+    let corrupt = root.join("plugins").join(Receipt::key("other"));
+    fs::write(&corrupt, b"invalid JSON")?;
+    assert!(managed_names(root).is_err());
+    assert!(is_managed(root, "target")?);
+    assert!(is_managed(root, "other").is_err());
+    assert!(!is_managed(root, "unknown")?);
+    assert!(stage_remove(root, "other").is_err());
+    fs::write(root.join("plugins/version.json"), b"{\"target\":1}")?;
+    assert!(stage_remove(root, "target").is_err());
+    assert!(root.join("plugins/target.py").exists());
+    fs::remove_file(root.join("plugins/version.json"))?;
+    let receipt = fs::read(root.join("plugins").join(Receipt::key("target")))?;
+    let removal = stage_remove(root, "target")?.unwrap();
+    removal.rollback()?;
+    assert_eq!(fs::read(root.join("plugins").join(Receipt::key("target")))?, receipt);
+    assert_eq!(fs::read(corrupt)?, b"invalid JSON");
+    Ok(())
+}
+
+#[test]
+#[ignore = "offline, repeated same-fixture stage/rollback benchmark"]
+fn selected_remove_receipt_and_inventory_benchmark() -> Result<()> {
+    use std::time::Instant;
+    let root = fixture()?;
+    let root = root.path();
+    for i in 0..28 {
+        let name = format!("peer_{i:02}");
+        let dir = root.join("packages").join(&name);
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("__init__.py"), b"# fixture, not executed")?;
+        stage(root, &lookup(root,&name)?.unwrap(), false)?.accept();
+        packages::set_enabled(&root.join("plugins"), &name, false)?;
+    }
+    fs::write(root.join("packages/selected.py"), b"# selected owner")?;
+    stage(root, &lookup(root,"selected")?.unwrap(), false)?.accept();
+    let versions: serde_json::Map<String, serde_json::Value> =
+        (0..1_000).map(|i| (format!("old_{i}"), serde_json::json!(1))).collect();
+    fs::write(root.join("plugins/version.json"), serde_json::to_vec(&versions)?)?;
+    let iterations=31;
+    let mut baseline=Vec::new();
+    let mut optimized=Vec::new();
+    for i in 0..iterations {
+        for old in if i%2==0 { [true,false] } else { [false,true] } {
+            let start=Instant::now();
+            let _selected=packages::find(&root.join("plugins"),"selected")?;
+            if old {
+                assert!(managed_names(root)?.contains("selected"));
+                assert!(!pagermaid_catalog::local_versions(root)?.contains_key("selected"));
+                assert!(!pagermaid_catalog::local_versions(root)?.contains_key("selected"));
+            }
+            let removal=stage_remove(root,"selected")?.unwrap();
+            removal.rollback()?;
+            let elapsed=start.elapsed();
+            if old { baseline.push(elapsed); } else {optimized.push(elapsed);}
+        }
+    }
+    baseline.sort();
+    optimized.sort();
+    println!("same fixture 28 disabled managed dirs + 1000 historical version rows, n={iterations}: old checks={:?}, new checks={:?}; receipt parses 30->1, historical index parses 3->1, rollback both", baseline[iterations/2], optimized[iterations/2]);
+    Ok(())
+}

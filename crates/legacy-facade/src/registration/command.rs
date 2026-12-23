@@ -273,8 +273,34 @@ fn initialize(
     instance.setattr("_pgp_raw_handler", instance.py().None())
 }
 
+// A direct SDK/compatibility handler escape is not represented by a parent
+// dispatch lease. Retire only commands whose callables never escaped after
+// registration; ordinary in-import self-access by the standard listener is safe.
+fn guard_direct_access(instance: &Bound<'_, PyAny>, invoked: bool) -> PyResult<()> {
+    if let Ok(handler) = instance.downcast::<CommandHandler>() {
+        if let Some(owner) = &handler.borrow().owner {
+            let owner = owner.borrow(instance.py());
+            if owner.retired.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(PyRuntimeError::new_err("legacy owner detached"));
+            }
+            if owner.staging.is_some() {
+                return Ok(());
+            }
+            let facade = owner.facade.borrow(instance.py());
+            if facade.state.retired(&owner.id) {
+                facade.state.check(&owner.id)?;
+            }
+            if invoked || facade.state.executing().as_deref() != Some(owner.id.as_str()) {
+                facade.state.mark_escaped(&owner.id);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[pyfunction(text_signature = "(self)")]
 fn func<'py>(instance: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    guard_direct_access(instance, false)?;
     instance.getattr("_pgp_func__")
 }
 
@@ -284,6 +310,7 @@ fn call<'py>(
     args: &Bound<'py, PyTuple>,
     kwargs: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    guard_direct_access(instance, true)?;
     instance.call_method0("func")?.call(args, kwargs)
 }
 
@@ -294,6 +321,7 @@ fn set_handler(instance: &Bound<'_, PyAny>, handler: &Bound<'_, PyAny>) -> PyRes
 
 #[pyfunction(text_signature = "(self)")]
 fn get_handler<'py>(instance: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    guard_direct_access(instance, false)?;
     instance.getattr("_pgp_raw_handler")
 }
 
@@ -322,6 +350,7 @@ fn invoke<'py>(
     client: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = module.py();
+    guard_direct_access(instance, true)?;
     let function = instance.call_method0("func")?;
     let module = scope(module, instance);
     let data = module.call_method1("inject", (message, &function))?;
@@ -559,6 +588,7 @@ fn dispatch_raw<'py>(
     client: &Bound<'py, PyTuple>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = event.py();
+    guard_direct_access(command.bind(py).as_any(), true)?;
     let route = registration_ref
         .call0()?
         .downcast_into::<Route>()

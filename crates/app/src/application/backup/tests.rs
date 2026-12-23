@@ -30,6 +30,9 @@ impl Transport for Account {
                 (action.chat_id, action.message_id),
                 (42, step["edit"].as_i64())
             );
+            if let Some(text) = step["text"].as_str() {
+                assert_eq!(action.text, text);
+            }
         }
         Ok(step["value"].clone())
     }
@@ -178,5 +181,30 @@ async fn verified_owner_receipt_stages_one_restore_and_never_writes_live_files()
     assert!(Instance::acquire(temp.path()).is_err());
     staged.archive.restore()?;
     assert_eq!(std::fs::read(&asset)?, b"approved");
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_verification_progress_precedes_only_the_safe_failure_receipt() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let account = Arc::new(Account::default());
+    let runtime = Runtime::open(Instance::open(dir.path())?, None, account.clone())?;
+    let (event, _) = fixture::packet(30, ",recovery", Some(19));
+    let owner = Owner {
+        transport: account.as_ref(),
+        id: 42,
+    };
+    account.0.lock().unwrap().extend([
+        json!({"edit":30,"text":"Verifying the local backup…"}),
+        json!({"edit":30,"text":OFFLINE}),
+    ]);
+    let rejected = verify_recovery(&runtime, &event, &owner, async {
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        anyhow::bail!("synthetic internal archive path")
+    })
+    .await;
+    assert!(rejected.is_err());
+    assert!(account.0.lock().unwrap().is_empty());
+    assert!(runtime.take_restore().await.is_none());
     Ok(())
 }

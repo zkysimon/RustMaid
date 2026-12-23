@@ -67,6 +67,24 @@ pub struct DispatchResult {
     /// Supplied when the worker distinguishes an SDK filter miss or an explicit continue.
     #[serde(default)]
     pub propagation: Option<Propagation>,
+    /// Present only in a negotiated owner-specific unload response.
+    #[serde(default)]
+    unload: Option<bool>,
+    #[serde(default)]
+    reconcile: Option<ReconcileReceipt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
+enum ReconcileReceipt {
+    Unsupported,
+    Planned {
+        token: u64,
+        snapshot: RegistrationSnapshot,
+    },
+    Committed {
+        applied: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -128,6 +146,8 @@ pub(crate) enum RequestTiming {
     Callback(Option<Instant>),
     Heartbeat(Duration),
     Lifecycle,
+    PluginUnload(Option<Instant>),
+    PluginReconcile(Option<Instant>, bool),
 }
 
 impl RequestTiming {
@@ -144,8 +164,22 @@ struct Client {
     callbacks: Capacity,
     heartbeats: Capacity,
     lifecycle: Capacity,
+    reconcile_plan: tokio::sync::Mutex<Option<(String, u64)>>,
     next_id: Mutex<u64>,
     timeouts: Timeouts,
+}
+
+struct UncertainUnload<'a> {
+    stop: &'a watch::Sender<bool>,
+    armed: bool,
+}
+
+impl Drop for UncertainUnload<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.stop.send_replace(true);
+        }
+    }
 }
 
 impl LegacyClient {
@@ -224,7 +258,8 @@ impl LegacyClient {
             // A ping with a u64 ID fits in 42 bytes. Allow an acknowledged
             // frame to finish flushing while the next probe is admitted.
             heartbeats: Capacity::new(MAX_HEARTBEATS, 128),
-            lifecycle: Capacity::new(MAX_LIFECYCLES, 256),
+            lifecycle: Capacity::new(MAX_LIFECYCLES, 4096),
+            reconcile_plan: tokio::sync::Mutex::new(None),
             next_id: Mutex::new(1),
             timeouts,
         })))
@@ -402,12 +437,153 @@ impl LegacyClient {
         let response = tokio::time::timeout(self.0.timeouts.startup, hook)
             .await
             .map_err(|_| ClientError::Timeout("lifecycle hook"))??;
-        if !response.actions.is_empty() || response.stop || response.propagation.is_some() {
+        if !response.actions.is_empty()
+            || response.stop
+            || response.propagation.is_some()
+            || response.unload.is_some()
+        {
             return Err(ClientError::Protocol(
                 "expected an empty lifecycle result".into(),
             ));
         }
         Ok(())
+    }
+
+    /// Ask whether this worker can conservatively retire this owner. Older
+    /// workers and temporarily busy workers may decline without mutation.
+    pub async fn plan_unload(&self, owner: &str) -> Result<bool, ClientError> {
+        self.plugin_unload(owner, false).await
+    }
+
+    /// Commit the immediately preceding unload plan for this owner. A false
+    /// receipt means no mutation occurred. A lost/invalid commit receipt is
+    /// uncertain, so close admission to this worker and let the app restore
+    /// the authoritative disk state before building a fresh generation.
+    pub async fn commit_unload(&self, owner: &str) -> Result<bool, ClientError> {
+        self.plugin_unload(owner, true).await
+    }
+
+    async fn plugin_unload(&self, owner: &str, commit: bool) -> Result<bool, ClientError> {
+        if !self.0.startup.plugin_unload_v1 {
+            return Ok(false);
+        }
+        if owner.is_empty()
+            || owner.len() > 1024
+            || owner.contains(['.', '/', '\\', ':'])
+            || owner.chars().any(char::is_control)
+        {
+            return Err(ClientError::Protocol("invalid legacy unload owner".into()));
+        }
+        // Unlike a normal pre-hook, a control operation has a hard deadline:
+        // a submitted commit must never be retried against an uncertain worker.
+        let mut uncertain = UncertainUnload {
+            stop: &self.0.stop,
+            armed: commit,
+        };
+        let response = self
+            .request(
+                RequestTiming::PluginUnload(Instant::now().checked_add(self.0.timeouts.startup)),
+                |id| wire::Outgoing::PluginUnload { id, owner, commit },
+            )
+            .await
+            .and_then(|response| {
+                if !response.actions.is_empty() || response.stop || response.propagation.is_some() {
+                    Err(ClientError::Protocol(
+                        "invalid plugin unload receipt".into(),
+                    ))
+                } else {
+                    response.unload.ok_or_else(|| {
+                        ClientError::Protocol("missing plugin unload receipt".into())
+                    })
+                }
+            });
+        if response.is_ok() {
+            uncertain.armed = false;
+        }
+        response
+    }
+
+    /// Prepare one source replacement, installation, or retirement without
+    /// changing the live worker's registrations. Hold the app's mutation lock
+    /// through the matching commit. An older or ineligible worker returns None.
+    pub async fn plan_reconcile(
+        &self,
+        owner: &str,
+    ) -> Result<Option<RegistrationSnapshot>, ClientError> {
+        if !self.0.startup.plugin_reconcile_v1 {
+            return Ok(None);
+        }
+        check_reconcile_owner(owner)?;
+        let mut pending = self.0.reconcile_plan.lock().await;
+        *pending = None;
+        let response = self
+            .request(
+                RequestTiming::PluginReconcile(
+                    Instant::now().checked_add(self.0.timeouts.startup),
+                    false,
+                ),
+                |id| wire::Outgoing::PluginReconcile {
+                    id,
+                    owner,
+                    token: None,
+                },
+            )
+            .await?;
+        let receipt = reconcile_receipt(response)?;
+        match receipt {
+            ReconcileReceipt::Unsupported => Ok(None),
+            ReconcileReceipt::Planned { token, snapshot } => {
+                *pending = Some((owner.to_owned(), token));
+                Ok(Some(snapshot))
+            }
+            _ => Err(ClientError::Protocol(
+                "invalid plugin reconcile plan receipt".into(),
+            )),
+        }
+    }
+
+    /// Commit solely the plan returned to this client. A false receipt
+    /// promises no live change; an uncertain response closes the worker.
+    pub async fn commit_reconcile(&self, owner: &str) -> Result<bool, ClientError> {
+        if !self.0.startup.plugin_reconcile_v1 {
+            return Ok(false);
+        }
+        check_reconcile_owner(owner)?;
+        let mut pending = self.0.reconcile_plan.lock().await;
+        let Some((planned_owner, token)) = pending.take() else {
+            return Ok(false);
+        };
+        if planned_owner != owner {
+            return Ok(false);
+        }
+        let mut uncertain = UncertainUnload {
+            stop: &self.0.stop,
+            armed: true,
+        };
+        let response = self
+            .request(
+                RequestTiming::PluginReconcile(
+                    Instant::now().checked_add(self.0.timeouts.startup),
+                    true,
+                ),
+                |id| wire::Outgoing::PluginReconcile {
+                    id,
+                    owner,
+                    token: Some(token),
+                },
+            )
+            .await
+            .and_then(reconcile_receipt)
+            .and_then(|receipt| match receipt {
+                ReconcileReceipt::Committed { applied } => Ok(applied),
+                _ => Err(ClientError::Protocol(
+                    "invalid plugin reconcile commit receipt".into(),
+                )),
+            });
+        if response.is_ok() {
+            uncertain.armed = false;
+        }
+        response
     }
 
     /// Probe the worker's event loop on one reserved slot. A concurrent probe
@@ -442,7 +618,9 @@ impl LegacyClient {
         let capacity = match timing {
             RequestTiming::Callback(_) => &client.callbacks,
             RequestTiming::Heartbeat(_) => &client.heartbeats,
-            RequestTiming::Lifecycle => &client.lifecycle,
+            RequestTiming::Lifecycle
+            | RequestTiming::PluginUnload(_)
+            | RequestTiming::PluginReconcile(_, _) => &client.lifecycle,
         };
         let slot = capacity
             .slots
@@ -491,4 +669,32 @@ impl LegacyClient {
             .map_err(|_| ClientError::Closed)?;
         Ok(status.as_ref().expect("waited for worker exit").clone())
     }
+}
+
+fn check_reconcile_owner(owner: &str) -> Result<(), ClientError> {
+    if owner.is_empty()
+        || owner.len() > 1024
+        || owner.contains(['.', '/', '\\', ':'])
+        || owner.chars().any(char::is_control)
+    {
+        return Err(ClientError::Protocol(
+            "invalid legacy reconcile owner".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn reconcile_receipt(response: DispatchResult) -> Result<ReconcileReceipt, ClientError> {
+    if !response.actions.is_empty()
+        || response.stop
+        || response.propagation.is_some()
+        || response.unload.is_some()
+    {
+        return Err(ClientError::Protocol(
+            "invalid plugin reconcile receipt".into(),
+        ));
+    }
+    response
+        .reconcile
+        .ok_or_else(|| ClientError::Protocol("missing plugin reconcile receipt".into()))
 }

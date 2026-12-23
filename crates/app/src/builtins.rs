@@ -38,6 +38,7 @@ pub struct Builtins {
 enum LiveInput {
     Status(StatusSnapshot),
     SudoTarget(i64),
+    SudoLabels(BTreeMap<i64, String>),
 }
 
 impl Builtins {
@@ -56,14 +57,14 @@ impl Builtins {
         Self::registrations_for(&self.services.language().unwrap_or_default())
     }
 
-    /// Load instance catalog files off the async account executor during reload.
+    #[cfg(test)]
     pub async fn configured_registrations(&self) -> Result<Vec<Value>> {
         let services = self.services.clone();
         tokio::task::spawn_blocking(move || Ok(Self::registrations_for(&services.language()?)))
             .await?
     }
 
-    fn registrations_for(language: &Catalog) -> Vec<Value> {
+    pub(crate) fn registrations_for(language: &Catalog) -> Vec<Value> {
         localized_builtin_registrations(language).into_iter().map(|row| json!({
             "plugin": BUILTINS, "handler": row.handler, "dialect": "pm", "command": row.command, "parent": row.parent,
             "kind": row.kind, "sudo": row.sudo, "permission": row.permission,
@@ -141,6 +142,23 @@ impl Builtins {
         .await
     }
 
+    pub async fn sudo_list_with_labels(
+        &self,
+        event: &Event,
+        arguments: &str,
+        commands: &Commands,
+        labels: BTreeMap<i64, String>,
+    ) -> Result<CallbackResult> {
+        self.run(
+            "sudo.list",
+            event,
+            arguments,
+            commands,
+            Some(LiveInput::SudoLabels(labels)),
+        )
+        .await
+    }
+
     async fn run(
         &self,
         handler: &str,
@@ -160,6 +178,9 @@ impl Builtins {
             }
             Some(LiveInput::SudoTarget(peer)) => {
                 services.invoke_sudo_with_target(&event, &handler, &args, &rows, peer)
+            }
+            Some(LiveInput::SudoLabels(labels)) => {
+                services.invoke_sudo_list_with_labels(&event, &args, &rows, &labels)
             }
             None => services.invoke_builtin(&event, &handler, &args, &rows),
         })

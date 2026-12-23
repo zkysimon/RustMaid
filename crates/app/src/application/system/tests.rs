@@ -7,6 +7,7 @@ struct Account {
     edits: StdMutex<HashMap<(i64, i64), String>>,
     calls: StdMutex<Vec<Action>>,
     lose_next: std::sync::atomic::AtomicBool,
+    delay_next_raw: std::sync::atomic::AtomicBool,
     uploads: StdMutex<Vec<Value>>,
 }
 
@@ -21,6 +22,12 @@ impl Transport for Account {
         ensure!(owner == 42, "switched account");
         self.calls.lock().unwrap().push(action.clone());
         if action.op == "raw" {
+            if self
+                .delay_next_raw
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                tokio::time::sleep(Duration::from_millis(1300)).await;
+            }
             let step = self
                 .uploads
                 .lock()
@@ -471,7 +478,13 @@ async fn refused_diagnostics_issue_no_outbound_actions() -> Result<()> {
     let mut media = original.clone();
     media.media = Some(grammers_tl_types::enums::MessageMedia::Empty);
     for mut msg in [
-        forwarded, delegated, subdialog, saved_subdialog, foreign, edited, media,
+        forwarded,
+        delegated,
+        subdialog,
+        saved_subdialog,
+        foreign,
+        edited,
+        media,
     ] {
         rejected.push(with_telegram_message(&source, msg.clone()));
         msg.out = false;
@@ -706,5 +719,67 @@ async fn send_log_rejects_configured_external_chats_before_reading_and_sends_onl
             .collect::<Vec<_>>(),
         [("raw", 42); 3]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn slow_filtered_log_export_edits_once_then_preserves_the_document_receipt() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("config.yml"), "application_language: en\n")?;
+    let account = Arc::new(Account::default());
+    let app = open(dir.path(), account.clone())?;
+    app.start_plugins().await?;
+    fs::write(
+        dir.path().join("data/pagermaid.log.txt"),
+        "[1] Restart confirmation is pending\n[2] token=synthetic-private\n",
+    )?;
+    *account.uploads.lock().unwrap() = vec![
+        json!({"tl":"hZHRhAAAAAAAAAAA"}),
+        json!({"tl":"fq8X4w=="}),
+        json!({"tl":"tXVymQ=="}),
+    ];
+    account
+        .delay_next_raw
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let generation = app.generation().await?;
+    let delivery = app
+        .deliveries
+        .pin(Arc::new(event(",send_log", 42, 10)), generation.clone())?;
+    let endpoint = WorkerEndpoint {
+        worker_updates: generation.worker_updates.clone(),
+        runtime: Arc::downgrade(&app),
+        account: account.clone(),
+    };
+    let (native, sdk) = tokio::join!(
+        app.run_system(delivery.id, "send_log", None),
+        endpoint.invoke(command(delivery.id, "send_log")),
+    );
+    native?;
+    assert_eq!(sdk?["handled"], true);
+    assert!(account.uploads.lock().unwrap().is_empty());
+    let calls = account.calls.lock().unwrap();
+    assert_eq!(
+        calls.iter().map(|a| a.op.as_str()).collect::<Vec<_>>(),
+        ["raw", "edit", "raw", "raw"]
+    );
+    assert_eq!(calls[1].chat_id, 42);
+    assert_eq!(calls[1].message_id, Some(10));
+    assert_eq!(calls[1].text, "Preparing the filtered log file…");
+    assert!(!calls[1].text.contains("synthetic-private"));
+    drop(calls);
+    account.calls.lock().unwrap().clear();
+    account
+        .delay_next_raw
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // A missing upload receipt fails preparation before any visible file.
+    assert!(app.dispatch(event(",send_log", 42, 11)).await.is_err());
+    let calls = account.calls.lock().unwrap();
+    assert_eq!(
+        calls.iter().map(|a| a.op.as_str()).collect::<Vec<_>>(),
+        ["raw", "edit", "edit"]
+    );
+    assert_eq!(calls[2].text, "Could not prepare the filtered log file.");
+    assert_eq!(calls[2].message_id, Some(11));
+
     Ok(())
 }

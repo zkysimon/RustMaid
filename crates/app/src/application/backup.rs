@@ -235,25 +235,49 @@ impl Runtime {
             return owner.reject(event, OFFLINE).await;
         };
         let receipt = receipt.clone();
-        let verified = tokio::task::spawn_blocking(move || receipt.verify()).await?;
-        let archive = match verified {
-            Ok(archive) => archive,
-            Err(error) => {
-                owner.edit(event, OFFLINE).await?;
-                return Err(error.context("verify the original local backup"));
-            }
-        };
-        owner
-            .edit(
-                event,
-                "Backup verified. Stopping the account, plugins and Web console before recovery.",
-            )
-            .await?;
+        // The original receipt and owner checks have already succeeded.
+        let archive = verify_recovery(self, event, &owner, async {
+            tokio::task::spawn_blocking(move || receipt.verify()).await?
+        })
+        .await?;
         state.pending = Some(Restore {
             owner: origin.owner,
             archive,
             notice: event.response("Local backup restored. RustMaid restarted."),
         });
         Ok(())
+    }
+}
+
+// The operation verifies the private archive without producing any Telegram
+// effects. Wait for any delayed progress edit before the final receipt.
+async fn verify_recovery(
+    runtime: &Runtime,
+    event: &Event,
+    owner: &Owner<'_>,
+    operation: impl std::future::Future<Output = Result<Verified>>,
+) -> Result<Verified> {
+    let (verified, _) = super::progress::run(
+        runtime,
+        event,
+        Some(owner.id),
+        Some(super::progress::Notice::delayed(
+            "recovery_verify_progress",
+            "Verifying the local backup…",
+        )),
+        operation,
+    )
+    .await;
+    match verified {
+        Ok(archive) => {
+            owner.edit(event,
+                "Backup verified. Stopping the account, plugins and Web console before recovery."
+            ).await?;
+            Ok(archive)
+        }
+        Err(error) => {
+            owner.edit(event, OFFLINE).await?;
+            Err(error.context("verify the original local backup"))
+        }
     }
 }

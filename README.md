@@ -26,4 +26,6 @@ git clone --depth 1 https://github.com/zkysimon/RustMaid.git rustmaid && cd rust
 
 官方镜像首次换到支持容器内更新的版本后，账号本人发送 `-update` 即可从 GitHub Releases 更新应用。Core 仍是 Core，Legacy 会同时更新对应的 Python 工作进程；不会重新拉镜像或覆盖插件和会话。[更新与回退](utils/docker.md#在容器内更新应用)
 
+手动改了某个插件？在 Telegram 发送 `-reload 插件名` 重新加载它。只发 `-reload` 会重新加载全部插件。用 `-apt install`、`-apt update` 或 `-apt remove` 更改插件后会自动生效，不用再发一次 `-reload`。只有需要重启 RustMaid 主程序时，才用 `-restart`。这里的 `-` 可换成你配置的命令前缀。
+
 [Linux x64 / ARM64 安装包](https://github.com/zkysimon/RustMaid/releases) · [二进制安装与源码编译](INSTALL.md) · [Docker 完整指南](utils/docker.md) · [Wasm 插件示例](examples/ping/)

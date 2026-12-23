@@ -3,6 +3,9 @@ mod apt;
 mod apt_cli;
 pub(crate) mod backup;
 mod framework;
+mod progress;
+mod reconcile;
+use reconcile::Activation;
 #[cfg(test)]
 mod status_tests;
 mod sudo;
@@ -10,6 +13,7 @@ mod system;
 mod update;
 mod web_lifecycle;
 mod web_replies;
+mod ping;
 
 use std::{
     path::{Path, PathBuf},
@@ -279,25 +283,7 @@ impl Runtime {
     /// Revalidate changed, enabled packages, without letting an unchanged,
     /// already-failed package block updates to the rest of the generation.
     async fn activate_package_update(&self, changes: Changes) -> Result<()> {
-        let updated = changes.updated_packages().clone();
-        changes
-            .activate(|| async move {
-                if self.current.read().await.is_none() {
-                    return Ok(());
-                }
-                let directory = self.root().join("plugins");
-                let required = tokio::task::spawn_blocking(move || -> Result<UpdatedPackages> {
-                    Ok(packages::discover(&directory)?
-                        .into_iter()
-                        .filter(|package| package.enabled)
-                        .map(|package| (package.family, package.name))
-                        .filter(|key| updated.contains(key))
-                        .collect())
-                })
-                .await??;
-                self.reload_with_known_failures(required).await
-            })
-            .await
+        self.activate_changes(changes, Activation::Update).await
     }
 
     async fn publish_locked(&self, mode: Loading) -> Result<()> {
@@ -353,14 +339,28 @@ impl Runtime {
         for issue in &issues {
             self.record(format!("Plugin load: {issue}"));
         }
-        let mut registrations = self.builtins.configured_registrations().await?;
-        registrations.extend(
-            crate::user_commands::configured_registrations(self.builtins.services()).await?,
-        );
-        registrations.extend(apt::registrations());
+        // Load one fresh catalog on every generation build. All built-in
+        // modules see the same locale even when the on-disk catalog is edited
+        // during reload, and custom YAML is decoded only once per generation.
+        let services = self.builtins.services().clone();
+        let language = tokio::task::spawn_blocking(move || services.language()).await??;
+        let mut registrations = Builtins::registrations_for(&language);
+        registrations.extend(crate::user_commands::registrations_for(&language));
+        let mut apt_rows = apt::registrations();
+        for row in &mut apt_rows {
+            if row["handler"] == "reload" && row["parent"].is_null() {
+                row["description"] = language
+                    .text(
+                        "reload_des",
+                        "Reload all plugins, or reload one installed plugin.",
+                    )
+                    .into();
+            }
+        }
+        registrations.extend(apt_rows);
         registrations.extend(backup::registrations());
         registrations.push(update::registration());
-        registrations.extend(system::registrations(self.builtins.services().clone()).await?);
+        registrations.extend(system::registrations(&language));
         for registration in extensions.registrations() {
             let name = registration["plugin"]
                 .as_str()
@@ -623,6 +623,14 @@ impl Runtime {
     }
 
     async fn toggle(&self, name: &str, enabled: bool) -> Result<()> {
+        let runtime = self.identity.upgrade().context("plugin runtime closed")?;
+        let name = name.to_owned();
+        tokio::spawn(async move { runtime.toggle_owned(&name, enabled).await })
+            .await
+            .context("plugin mutation task")?
+    }
+
+    async fn toggle_owned(&self, name: &str, enabled: bool) -> Result<()> {
         let _guard = self.reload_lock.lock().await;
         let package = self.catalog_package(name)?;
         if self.local_receipt_version(&package, name)?.is_some() {
@@ -634,8 +642,8 @@ impl Runtime {
                 .await?
                 .set_enabled_reversible(checked, enabled)
                 .await?;
-            return crate::catalog_admin::Changes::from(change)
-                .activate(|| self.reload_after_change(!enabled))
+            return self
+                .activate_packages(Changes::from(change), !enabled)
                 .await;
         }
         self.toggle_locked(name, enabled).await
@@ -643,14 +651,24 @@ impl Runtime {
 
     async fn toggle_locked(&self, name: &str, enabled: bool) -> Result<()> {
         let directory = self.root().join("plugins");
+        let package = packages::find(&directory, name)?;
         if let Some(change) = packages::StateChange::stage(&directory, name, enabled)? {
-            self.reload_after_change(!enabled).await?;
-            change.commit();
+            let mut changes = Changes::default();
+            changes.push_state(change, package.family, package.name);
+            self.activate_packages(changes, !enabled).await?;
         }
         Ok(())
     }
 
     async fn remove(&self, name: &str) -> Result<()> {
+        let runtime = self.identity.upgrade().context("plugin runtime closed")?;
+        let name = name.to_owned();
+        tokio::spawn(async move { runtime.remove_owned(&name).await })
+            .await
+            .context("plugin mutation task")?
+    }
+
+    async fn remove_owned(&self, name: &str) -> Result<()> {
         let _guard = self.reload_lock.lock().await;
         let package = self.catalog_package(name)?;
         if self.local_receipt_version(&package, name)?.is_some() {
@@ -662,22 +680,18 @@ impl Runtime {
                 .await?
                 .remove_local_reversible(checked)
                 .await?;
-            return crate::catalog_admin::Changes::from(change)
-                .activate(|| self.reload_after_change(true))
-                .await;
+            return self.activate_packages(Changes::from(change), true).await;
         }
         self.remove_locked(name).await
     }
 
     async fn remove_locked(&self, name: &str) -> Result<()> {
-        let removed = packages::Removal::stage(&self.root().join("plugins"), name)?;
-        if let Err(e) = self.reload_after_change(true).await {
-            removed
-                .rollback()
-                .with_context(|| format!("rollback after removal failed: {e:#}"))?;
-            return Err(e);
-        }
-        removed.commit()
+        let directory = self.root().join("plugins");
+        let package = packages::find(&directory, name)?;
+        let removed = packages::Removal::stage(&directory, name)?;
+        let mut changes = Changes::default();
+        changes.push_removal(removed, package.family, package.name);
+        self.activate_packages(changes, true).await
     }
 
     pub async fn admin(&self, operation: &str, params: Value) -> Result<Value> {
@@ -743,7 +757,18 @@ impl Runtime {
     async fn manage(&self, handler: &str, event: &Event) -> Result<CallbackResult> {
         ensure!(handler == "reload", "unknown management handler");
         apt::owner(event)?;
-        self.reload().await?;
+        let (result, attempted) = progress::run(self,event,None,
+            Some(progress::Notice::delayed("progress_reload", "Reloading plugins…")),
+            self.reload()).await;
+        if let Err(error) = result {
+            if attempted {
+                self.record(format!("reload: {error:#}"));
+                // Replace the transient notice on failure; retain the original
+                // error result for health accounting and SDK callers.
+                progress::failed(self,event,None).await;
+            }
+            return Err(error);
+        }
         let reply = format!("Reloaded {} handlers.", self.registered().await.len());
         Ok(CallbackResult::handled(vec![event.response(reply)]))
     }
@@ -823,8 +848,14 @@ impl Invoke for ActiveCallbacks<'_> {
         }
         // Saved Messages refers to the session executing the RPC. Keep every log
         // operation bound to the account that issued the command across a session change.
-        let log_owner = (plugin == crate::contract::ACCOUNT_COMMANDS
-            && matches!(handler, "log" | "uslog"))
+        let detailed_id = plugin == BUILTINS
+            && handler == "id"
+            && system::owner(event).is_ok()
+            && event.raw.as_ref().is_some_and(|r| {
+                r["tl"].is_string() || r["reply_to_message_id"].is_i64()
+            });
+        let log_owner = (detailed_id || (plugin == crate::contract::ACCOUNT_COMMANDS
+            && matches!(handler, "log" | "uslog")))
         .then(|| system::owner(event))
         .transpose()?;
         let management_transport = crate::user_commands::CommandTransport::new(
@@ -832,17 +863,31 @@ impl Invoke for ActiveCallbacks<'_> {
             self.runtime.builtins.services(),
             log_owner,
         );
-        let transport: &dyn Transport = if plugin == crate::contract::ACCOUNT_COMMANDS {
+        let transport: &dyn Transport = if detailed_id || plugin == crate::contract::ACCOUNT_COMMANDS {
             &management_transport
         } else {
             self.runtime.transport.as_ref()
         };
+        // Pin the target's admission through callback execution AND deferred
+        // Telegram actions. A stale packet can otherwise run old code after a
+        // successful targeted unload or send a reply computed before cutover.
+        let _legacy_admission =
+            if matches!(registration["dialect"].as_str(), Some("pyro" | "modify")) {
+                let guard = self
+                    .generation
+                    .extensions
+                    .legacy_owner_gate(plugin)?
+                    .read_owned()
+                    .await;
+                if guard.contains(handler) {
+                    return Ok(CallbackResult::default());
+                }
+                Some(guard)
+            } else {
+                None
+            };
         let mut result = match plugin {
-            MANAGEMENT => {
-                self.runtime
-                    .manage(handler, event)
-                    .await?
-            }
+            MANAGEMENT => self.runtime.manage(handler, event).await?,
             BUILTINS if handler == "status" => {
                 let snapshot = self.runtime.health.status_snapshot();
                 self.runtime
@@ -870,13 +915,37 @@ impl Invoke for ActiveCallbacks<'_> {
                 if outcome.handled
                     && self.runtime.builtins.admin("config.get", key).await? != before
                 {
-                    let _guard = self.runtime.reload_lock.lock().await;
-                    self.runtime
-                        .reload_available_locked()
-                        .await
-                        .context("load the selected plugin language")?;
+                    let (result, attempted) = progress::run(
+                        self.runtime, event, None,
+                        Some(progress::Notice::delayed("progress_reload","Reloading plugins…")),
+                        async {
+                            let _guard = self.runtime.reload_lock.lock().await;
+                            self.runtime.reload_available_locked().await
+                        }
+                    ).await;
+                    if let Err(error) = result {
+                        if attempted {
+                            progress::failed(self.runtime,event,None).await;
+                        }
+                        return Err(error.context("load the selected plugin language"));
+                    }
                 }
                 outcome
+            }
+            BUILTINS if detailed_id => {
+                let mut account = registration.clone();
+                account["plugin"] = crate::contract::ACCOUNT_COMMANDS.into();
+                crate::user_commands::invoke(&account, event, arguments, transport).await?
+            }
+            BUILTINS if handler == "ping" => {
+                let mut approved = self.runtime.builtins
+                    .invoke(registration, event, arguments, &self.generation.commands)
+                    .await?;
+                if let Some(progress) = approved.actions.pop() {
+                    let lang = self.runtime.builtins.services().language()?;
+                    ping::measure(event, progress, self.runtime.transport.as_ref(), &lang).await?;
+                }
+                approved
             }
             BUILTINS => {
                 self.runtime
@@ -969,6 +1038,7 @@ pub async fn execute(instance: Instance, worker: Option<&Path>, command: Command
             let closed = runtime.close_plugins().await;
             result.and(closed)
         }
+        Command::Reload => apt_cli::reload(instance, worker).await,
         Command::Apt { operation } => apt_cli::execute(instance, worker, operation).await,
         Command::Plugins => {
             apt_cli::execute(instance, worker, AptCommand::Status { json: true }).await
@@ -988,8 +1058,64 @@ pub async fn execute(instance: Instance, worker: Option<&Path>, command: Command
 }
 
 #[cfg(test)]
+mod identity_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locale_generation_uses_one_fresh_consistent_snapshot() -> Result<()> {
+        use pagermaid_services::i18n::Catalog;
+        let root=tempfile::tempdir()?;
+        let dir=root.path().join("languages/built-in");
+        std::fs::create_dir_all(&dir)?;
+        let file=dir.join("custom.yml");
+        std::fs::write(&file,"help_des: 'old help'\nbio_des: 'old bio'\nrestart_des: 'old restart'\n")?;
+        let old=Catalog::load(root.path(),Some("custom"));
+        std::fs::write(&file,"help_des: 'new help'\nbio_des: 'new bio'\nrestart_des: 'new restart'\n")?;
+        let lookup=|rows:Vec<Value>,command:&str| {
+            rows.into_iter().find(|r| r["command"]==command).unwrap()["description"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(lookup(Builtins::registrations_for(&old),"help"),"old help");
+        assert_eq!(lookup(crate::user_commands::registrations_for(&old),"bio"),"old bio");
+        assert_eq!(lookup(system::registrations(&old).to_vec(),"restart"),"old restart");
+        let next=Catalog::load(root.path(),Some("custom"));
+        assert_eq!(lookup(Builtins::registrations_for(&next),"help"),"new help");
+        assert_eq!(lookup(crate::user_commands::registrations_for(&next),"bio"),"new bio");
+        assert_eq!(lookup(system::registrations(&next).to_vec(),"restart"),"new restart");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "offline fresh custom-language generation benchmark"]
+    fn locale_generation_snapshot_benchmark() -> Result<()> {
+        use pagermaid_services::i18n::Catalog;
+        use std::time::Instant;
+        let root=tempfile::tempdir()?;
+        let dir=root.path().join("languages/built-in");
+        std::fs::create_dir_all(&dir)?;
+        let mut content=String::from("help_des: 'fixture help'\nbio_des: 'fixture bio'\nrestart_des: 'fixture restart'\n");
+        for i in 0..1000 {content.push_str(&format!("extra_{i}: 'sample translation for local benchmark'\n"));}
+        std::fs::write(dir.join("custom.yml"),content)?;
+        let load=|| Catalog::load(root.path(),Some("custom"));
+        let mut old=Vec::new(); let mut new=Vec::new();
+        for n in 0..31 {
+            for baseline in if n%2==0 {[true,false]} else {[false,true]} {
+                let start=Instant::now();
+                let lang=load();
+                let builtins=Builtins::registrations_for(&lang);
+                let users=if baseline {crate::user_commands::registrations_for(&load())} else {crate::user_commands::registrations_for(&lang)};
+                let sys=if baseline {system::registrations(&load())} else {system::registrations(&lang)};
+                assert!(!builtins.is_empty()&&!users.is_empty()&&!sys.is_empty());
+                if baseline {old.push(start.elapsed());} else {new.push(start.elapsed());}
+            }
+        }
+        old.sort(); new.sort();
+        println!("same custom locale 1003 rows n=31: three independent loads {:?}, one generation snapshot {:?}; custom YAML file loads/parses 3->1",old[15],new[15]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn retiring_generation_finishes_its_packets_and_is_drained_on_shutdown() -> Result<()> {
         let root = tempfile::tempdir()?;

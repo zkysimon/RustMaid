@@ -284,7 +284,15 @@ impl Command<'_> {
             sender,
             own_only: kind == "selfprune",
         };
-        let selected = self.select(&dialog, &selection).await?;
+        // Only range operations lack the existing count-based mutation
+        // receipt. Wrap selection, not deletion/receipt cleanup: by then the
+        // original command may already have been deleted.
+        let selection_work = self.select(&dialog, &selection);
+        let selected = if range {
+            self.with_progress(crate::progress::Stage::Select, selection_work).await?
+        } else {
+            selection_work.await?
+        };
         if selected.values().any(|&own| !own) {
             self.require_delete_rights(&dialog).await?;
         }

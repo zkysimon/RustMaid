@@ -169,7 +169,9 @@ impl Drop for Applied {
 }
 
 struct Inner {
-    client: Client,
+    // Local inventory and removal only need filesystem authorization. Delay
+    // TLS/proxy/client initialization until an actual remote feed/download.
+    client: OnceLock<Client>,
     sources: Vec<CatalogSource>,
     native_sources: Vec<Result<reqwest::Url>>,
     store: Store,
@@ -178,6 +180,18 @@ struct Inner {
 }
 
 impl Inner {
+    fn client(&self) -> Result<&Client> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let client = Client::builder()
+            .user_agent(concat!("pagermaid-catalog/", env!("CARGO_PKG_VERSION")))
+            .redirect(feed::redirect_policy())
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        Ok(self.client.get_or_init(|| client))
+    }
+
     fn with_files<T>(&self, operation: impl FnOnce(&Files<'_>) -> Result<T>) -> Result<T> {
         let _guard = self
             .files_lock
@@ -239,14 +253,9 @@ impl Catalog {
             !sources.is_empty(),
             "at least one catalog source is required"
         );
-        let client = Client::builder()
-            .user_agent(concat!("pagermaid-catalog/", env!("CARGO_PKG_VERSION")))
-            .redirect(feed::redirect_policy())
-            .timeout(Duration::from_secs(30))
-            .build()?;
         Ok(Self {
             inner: Arc::new(Inner {
-                client,
+                client: OnceLock::new(),
                 sources,
                 native_sources: settings.native_sources(),
                 store,
@@ -267,6 +276,16 @@ impl Catalog {
             .context("instance catalog operation failed")?
     }
 
+    async fn remote_client(&self) -> Result<Client> {
+        if let Some(client) = self.inner.client.get() {
+            return Ok(client.clone());
+        }
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || inner.client().cloned())
+            .await
+            .context("catalog HTTP client initialization failed")?
+    }
+
     async fn index(&self, force: bool) -> Result<Arc<Index>> {
         let mut cache = self.inner.index.lock().await;
         if let Some((at, index)) = cache.as_ref() {
@@ -276,7 +295,8 @@ impl Catalog {
         }
         // A forced refresh invalidates the old generation even if every feed is down.
         *cache = None;
-        let index = Arc::new(Index::fetch(&self.inner.client, &self.inner.sources).await?);
+        let client = self.remote_client().await?;
+        let index = Arc::new(Index::fetch(&client, &self.inner.sources).await?);
         *cache = Some((Instant::now(), index.clone()));
         Ok(index)
     }
@@ -479,7 +499,8 @@ impl Catalog {
             );
         }
         snapshot.check_contents()?;
-        let contents = entry.download(&self.inner.client).await?;
+        let client = self.remote_client().await?;
+        let contents = entry.download(&client).await?;
         ensure!(
             document.is_none_or(|expected| expected == contents),
             "attachment differs from the configured catalog package"
@@ -546,11 +567,10 @@ impl Catalog {
         let qualified_name = selector.to_owned();
         let catalog = self.clone();
         self.disk(move |files| {
-            if files.forget_missing(&name, dialect, &catalog.inner.sources)? {
-                return Ok(None);
-            }
-            let (plugin, restore) =
-                files.remove(&name, dialect, Some(&catalog.inner.sources), false)?;
+            let Some((plugin, restore)) =
+                files.stage_removal(&name, dialect, &catalog.inner.sources)? else {
+                    return Ok(None);
+                };
             Ok(Some(Applied {
                 plugin,
                 qualified_name,
@@ -648,4 +668,42 @@ fn numeric(value: &serde_json::Value) -> Option<f64> {
         .as_f64()
         .or_else(|| value.as_str()?.trim().parse::<f64>().ok())
         .filter(|n| n.is_finite())
+}
+
+
+#[cfg(test)]
+mod local_client_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn offline_removal_does_not_initialize_remote_client() -> Result<()> {
+        let root=tempfile::tempdir()?;
+        let catalog=Catalog::new(root.path())?;
+        std::fs::write(root.path().join("plugins/local.py"),b"# local fixture")?;
+        assert!(catalog.inner.client.get().is_none());
+        let removed=catalog.remove_local_reversible("local").await?;
+        assert!(catalog.inner.client.get().is_none());
+        removed.rollback().await?;
+        assert!(catalog.inner.client.get().is_none());
+        assert!(root.path().join("plugins/local.py").is_file());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "offline HTTP client initialization comparison, no requests"]
+    fn local_catalog_open_client_benchmark() -> Result<()> {
+        let root=tempfile::tempdir()?;
+        let mut old=Vec::new(); let mut new=Vec::new();
+        for n in 0..31 {
+            for baseline in if n%2==0 { [true,false] } else { [false,true] } {
+                let start=Instant::now();
+                let catalog=Catalog::new(root.path())?;
+                if baseline { let _=catalog.inner.client()?; }
+                if baseline { old.push(start.elapsed()); } else { new.push(start.elapsed()); }
+            }
+        }
+        old.sort(); new.sort();
+        println!("same local catalog n=31: eager HTTP client {:?}, deferred {:?}; HTTP client initializations 1->0, requests 0 both",old[15],new[15]);
+        Ok(())
+    }
 }

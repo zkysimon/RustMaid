@@ -47,6 +47,16 @@ fn main() {
             )
             .await;
             case("a slow pre-hook leaves the predecessor serving", slow_pre()).await;
+            case(
+                "negotiated plugin unload and uncertain receipts",
+                plugin_unload(),
+            )
+            .await;
+            case(
+                "negotiated reconcile, stale plans and malformed receipts",
+                plugin_reconcile(),
+            )
+            .await;
             case("duplex dispatch, RPC and fragmented frames", duplex()).await;
             case(
                 "matched alias and conversation observation",
@@ -120,6 +130,134 @@ where
 {
     LegacyClient::start_with_timeouts(env::current_exe().unwrap(), root.path(), timeouts, invoke)
         .await
+}
+
+async fn plugin_unload() {
+    let old_root = root("ready-file");
+    std::fs::write(
+        old_root.path().join("ready.json"),
+        b"{\"type\":\"ready\",\"registrations\":[]}\n",
+    )
+    .unwrap();
+    let old = start(&old_root, limits(), unused).await.unwrap();
+    assert!(!old.plan_unload("plugin").await.unwrap());
+    assert!(!old.commit_unload("plugin").await.unwrap());
+    old.shutdown().await.unwrap();
+
+    for mode in [
+        "unload-agree",
+        "unload-reject",
+        "unload-malformed",
+        "unload-abandon",
+    ] {
+        let setup = root(mode);
+        let client = start(&setup, limits(), unused).await.unwrap();
+        assert!(client.plan_unload("plugin").await.unwrap());
+        if mode == "unload-abandon" {
+            let cloned = client.clone();
+            let commit = tokio::spawn(async move { cloned.commit_unload("plugin").await });
+            while !setup.path().join("commit_received").exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            commit.abort();
+            assert!(commit.await.unwrap_err().is_cancelled());
+            assert!(client.is_closed());
+        } else {
+            let receipt = client.commit_unload("plugin").await;
+            if mode == "unload-malformed" {
+                assert!(receipt.is_err());
+                assert!(client.is_closed());
+            } else {
+                assert_eq!(receipt.unwrap(), mode == "unload-agree");
+                assert!(!client.is_closed());
+                assert!(client.dispatch("plugin", "after", &event(1)).await.is_ok());
+            }
+        }
+        client.shutdown().await.unwrap();
+    }
+}
+
+async fn plugin_reconcile() {
+    let old_root = root("ready-file");
+    std::fs::write(
+        old_root.path().join("ready.json"),
+        b"{\"type\":\"ready\",\"registrations\":[]}\n",
+    )
+    .unwrap();
+    let old = start(&old_root, limits(), unused).await.unwrap();
+    assert!(old.plan_reconcile("plugin").await.unwrap().is_none());
+    assert!(!old.commit_reconcile("plugin").await.unwrap());
+    old.shutdown().await.unwrap();
+    for mode in [
+        "reconcile-agree",
+        "reconcile-reject",
+        "reconcile-unsupported",
+        "reconcile-plan-error",
+        "reconcile-wrong-token",
+        "reconcile-commit-malformed",
+        "reconcile-abandon",
+        "reconcile-cancel-plan",
+    ] {
+        let setup = root(mode);
+        let client = start(&setup, limits(), unused).await.unwrap();
+        if mode == "reconcile-cancel-plan" {
+            let cloned = client.clone();
+            let task = tokio::spawn(async move { cloned.plan_reconcile("plugin").await });
+            while !setup.path().join("plan_received").exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert!(!client.commit_reconcile("plugin").await.unwrap());
+            std::fs::write(setup.path().join("resume"), []).unwrap();
+            client.heartbeat(Duration::from_secs(5)).await.unwrap();
+        }
+        let plan = client.plan_reconcile("plugin").await;
+        if mode == "reconcile-wrong-token" {
+            assert!(plan.is_err());
+        } else if mode == "reconcile-unsupported" {
+            assert!(plan.unwrap().is_none());
+            assert!(!client.commit_reconcile("plugin").await.unwrap());
+        } else if mode == "reconcile-plan-error" {
+            assert!(matches!(plan, Err(ClientError::Remote(_))));
+            assert!(!client.is_closed());
+            assert!(!client.commit_reconcile("plugin").await.unwrap());
+        } else {
+            let snapshot = plan.unwrap().unwrap();
+            assert_eq!(snapshot.registrations[0].handler, "99");
+            assert_eq!(
+                snapshot.registrations[0].command.as_deref(),
+                Some("updated")
+            );
+            assert!(snapshot.issues.is_empty());
+            if mode == "reconcile-abandon" {
+                let cloned = client.clone();
+                let task = tokio::spawn(async move { cloned.commit_reconcile("plugin").await });
+                while !setup.path().join("commit_received").exists() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+                assert!(client.is_closed());
+            } else {
+                let committed = client.commit_reconcile("plugin").await;
+                if mode == "reconcile-commit-malformed" {
+                    assert!(committed.is_err());
+                    assert!(client.is_closed());
+                } else {
+                    assert_eq!(committed.unwrap(), mode != "reconcile-reject");
+                    assert!(!client.commit_reconcile("plugin").await.unwrap());
+                }
+            }
+        }
+        if !matches!(
+            mode,
+            "reconcile-wrong-token" | "reconcile-commit-malformed" | "reconcile-abandon"
+        ) {
+            assert!(client.dispatch("plugin", "after", &event(1)).await.is_ok());
+        }
+        client.shutdown().await.unwrap();
+    }
 }
 
 async fn unused(_: Action) -> Result<Value, String> {

@@ -116,7 +116,14 @@ if [[ $flavor == core ]]; then
         }
     }
     "$stage/bin/$program$suffix" --root "$work/check" init
-    check_ping edit 'Pong!'
+    cat >"$work/ping-rpc.ndjson" <<'EOF'
+{"expect":{"op":"raw","chat_id":23,"extra":{"tl":"7He+egAAAAAAAAAA"}},"value":{"tl":"xXN3NBAAAAAAAAAAAAAAAAAAAAA="}}
+{"expect":{"op":"edit","chat_id":23,"message_id":7,"text":"Pong!"}}
+{"expect":{"op":"edit","chat_id":23,"message_id":7}}
+EOF
+    printf '%s\n' '{"id":7,"chat_id":23,"sender_id":1,"outgoing":true,"text":",ping"}' |
+        "$stage/bin/$program$suffix" --root "$work/check" replay - --responses "$work/ping-rpc.ndjson" >"$work/actions"
+    jq -es 'length == 3 and (.[2].action.text | test("^Pong! [|] PING: [0-9.]+ ms [|] MSG: [0-9.]+ ms$"))' "$work/actions" >/dev/null
     "$stage/bin/$program$suffix" --root "$work/check" apt install ping
     cmp -- "$stage/examples/ping/plugin.toml" "$work/check/plugins/ping/plugin.toml"
     cmp -- "$stage/examples/ping/plugin.wasm" "$work/check/plugins/ping/plugin.wasm"

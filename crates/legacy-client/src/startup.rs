@@ -22,7 +22,7 @@ pub struct StartupIssue {
 
 /// Explicit full table sent by an existing worker after loading additional entrypoints.
 /// Both lists are required here. The ready handshake also supports older workers without issues.
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 pub struct RegistrationSnapshot {
     #[serde(deserialize_with = "registrations")]
     pub registrations: Vec<Registration>,
@@ -38,6 +38,10 @@ pub(crate) struct Startup {
     pub registrations: Vec<Registration>,
     #[serde(default)]
     pub reload_hooks: bool,
+    #[serde(default)]
+    pub plugin_unload_v1: bool,
+    #[serde(default)]
+    pub plugin_reconcile_v1: bool,
     #[serde(default, deserialize_with = "issues")]
     pub issues: Vec<StartupIssue>,
 }

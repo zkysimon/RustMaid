@@ -162,3 +162,77 @@ pub async fn sudo_reply_target(event: &Event, host: &dyn Host) -> Result<i64> {
     cmd.author(target)
         .context("Telegram omitted the reply sender")
 }
+
+/// Lookup a single admitted numeric sudo member using the active account.
+/// Never enumerate unrelated dialogs or change membership on a missing entity.
+pub async fn sudo_peer_label(event: &Event, host: &dyn Host, id: i64) -> Option<String> {
+    use grammers_session::types::{PeerId, PeerKind};
+    use grammers_tl_types::functions as f;
+    let cmd = Command {
+        event,
+        host,
+        lang: Default::default(),
+    };
+    let peer = PeerId::from_bot_api_dialog_id(id)?;
+    let bare = peer.bare_id()?;
+    let label = |users: &[e::User], chats: &[e::Chat]| -> Option<String> {
+        match peer.kind() {
+            PeerKind::User => users.iter().find_map(|user| match user {
+                e::User::User(u) if u.id == bare && !u.deleted => Some(
+                    [u.first_name.as_deref(), u.last_name.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                _ => None,
+            }),
+            PeerKind::Chat | PeerKind::Channel => chats.iter().find_map(|chat| {
+                if !super::chat_matches(chat, id) {
+                    return None;
+                }
+                match chat {
+                    e::Chat::Chat(c) => Some(c.title.clone()),
+                    e::Chat::Channel(c) => Some(c.title.clone()),
+                    _ => None,
+                }
+            }),
+        }
+    };
+    // Use the original packet's decoded Telegram entities when available.
+    let users = cmd.entities("users").ok()?;
+    let chats = cmd.entities("chats").ok()?;
+    let existing = label(&users, &chats);
+    let name = if let Some(name) = existing.filter(|name| !name.trim().is_empty()) {
+        name
+    } else if peer.kind() == PeerKind::Chat {
+        let page = cmd
+            .rpc(&f::messages::GetChats { id: vec![bare] })
+            .await
+            .ok()?;
+        let rows = match page {
+            e::messages::Chats::Chats(c) => c.chats,
+            e::messages::Chats::Slice(c) => c.chats,
+        };
+        label(&[], &rows)?
+    } else {
+        let e::messages::PeerDialogs::Dialogs(rows) = cmd
+            .rpc(&f::messages::GetPeerDialogs {
+                peers: vec![t::InputDialogPeer {
+                    peer: peer.to_ambient_ref().into(),
+                }
+                .into()],
+            })
+            .await
+            .ok()?;
+        label(&rows.users, &rows.chats)?
+    };
+    // Membership rows remain single-line literal text even for unusual names.
+    // Drop display-control and bidi-override characters, and cap output size.
+    let safe: String = name.chars().filter(|c| {
+        !c.is_control() && !matches!(*c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }).take(96).collect();
+    let safe = safe.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!safe.is_empty()).then_some(safe)
+}

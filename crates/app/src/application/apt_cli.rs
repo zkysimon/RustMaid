@@ -29,7 +29,6 @@ pub(super) async fn execute(
     let root = &instance.root;
     let operation = match operation {
         AptCommand::Status { json } => return status(instance, worker, json).await,
-        AptCommand::Reload => return reload(instance, worker).await,
         AptCommand::Setting {
             plugin,
             key,
@@ -69,13 +68,13 @@ pub(super) async fn execute(
         AptCommand::Source { operation } => {
             sources(root, &catalog, operation.unwrap_or(SourceCommand::List)).await
         }
-        AptCommand::Setting { .. } | AptCommand::Status { .. } | AptCommand::Reload => {
+        AptCommand::Setting { .. } | AptCommand::Status { .. } => {
             unreachable!()
         }
     }
 }
 
-async fn reload(instance: Instance, worker: Option<&Path>) -> Result<()> {
+pub(super) async fn reload(instance: Instance, worker: Option<&Path>) -> Result<()> {
     let runtime = Runtime::open(instance, worker, Arc::new(Replay::new(None)?))?;
     let loaded = runtime.reload().await;
     let count = runtime.registered().await.len();
