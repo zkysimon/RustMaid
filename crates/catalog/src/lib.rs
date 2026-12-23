@@ -33,6 +33,16 @@ pub use native::{NativeRemote, SourceProbe};
 pub use store::local_versions;
 use store::{Files, RestorePoint, Store};
 
+/// User-facing install selects a package by name. Qualified selectors remain
+/// internal (for provenance) and work for existing package-management lookups.
+pub fn check_install_selector(name: &str) -> Result<()> {
+    ensure!(
+        !matches!(name.split_once(':'), Some(("pyro" | "modify", _))),
+        "install by plugin name without a source-type prefix"
+    );
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Dialect {

@@ -549,6 +549,7 @@ fn write_remote(
     let catalog = remote_catalog(module, manager)?;
     let selector = qualified_name(p)?;
     let url = p.getattr("remote_source")?.extract::<String>()?;
+    let name = p.getattr("name")?.extract::<String>()?;
     let changed = run(module.py(), async move {
         // A constructed or stale RemotePlugin cannot redirect an install to a
         // different mirror. The canonical install also checks file ownership.
@@ -562,7 +563,15 @@ fn write_remote(
         let applied = if update {
             catalog.update_reversible(&selector).await?
         } else {
-            catalog.install_reversible(&selector).await?
+            // A catalog object can describe an alternate source, but its
+            // install method may act only on the same winner as a bare name.
+            let Some(entry) = catalog.lookup(&name).await? else {
+                return Ok(false);
+            };
+            if entry.qualified_name != selector || entry.remote_source != url {
+                return Ok(false);
+            }
+            catalog.install_reversible(&name).await?
         };
         if applied
             .plugin
@@ -598,6 +607,9 @@ fn install_remote_plugin(
     this: &Bound<'_, PyAny>,
     name: &str,
 ) -> PyResult<bool> {
+    if pagermaid_catalog::check_install_selector(name).is_err() {
+        return Ok(false);
+    }
     let Some(p) = get_remote_plugin(module, this, name)? else {
         return Ok(false);
     };

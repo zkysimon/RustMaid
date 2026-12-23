@@ -166,6 +166,9 @@ where
             .context("catalog mutation requires a name")?,
         _ => bail!("unsupported catalog operation"),
     };
+    if operation == "catalog.install" {
+        pagermaid_catalog::check_install_selector(argument)?;
+    }
     let catalog = open(root).await?;
     let applied = match operation {
         "catalog.list" => return Ok(serde_json::to_value(catalog.list().await?)?),
@@ -243,7 +246,7 @@ mod tests {
                 }
                 let body: &[u8] = match path.as_str() {
                     "/pyro/list.json" | "/modify/list.json" => br#"{"list":[{"name":"dupe","version":"1","section":"chat","maintainer":"fixture","size":"tiny","supported":true}]}"#,
-                    "/modify/dupe/main.py" => b"# inert fixture bytes",
+                    "/pyro/dupe/main.py" => b"# inert fixture bytes",
                     _ => panic!("unexpected request {path}"),
                 };
                 let mut connection = request.into_inner();
@@ -268,7 +271,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found.as_array().unwrap().len(), 1);
-        let params = json!({"name":"modify:dupe"});
+        for selector in ["modify:dupe", "pyro:dupe"] {
+            assert!(request(root, "catalog.install", json!({"name":selector}))
+                .await
+                .is_err());
+        }
+        let params = json!({"name":"dupe"});
         let rejected = request_checked(root, "catalog.install", params.clone(), || async {
             assert_eq!(
                 fs::read(root.join("plugins/dupe.py"))?,
@@ -288,7 +296,7 @@ mod tests {
         let installed = request(root, "catalog.install", params.clone())
             .await
             .unwrap();
-        assert_eq!(installed["qualified_name"], "modify:dupe");
+        assert_eq!(installed["qualified_name"], "pyro:dupe");
         assert_eq!(installed["plugin"]["dialect"], "pyro");
         assert_eq!(installed["changed"], true);
         let current = request_checked(root, "catalog.update", params.clone(), || async {
@@ -297,12 +305,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(current["changed"], false);
+        let removal = json!({"name":"pyro:dupe"});
         let active = root.join("plugins/dupe.py");
         let disabled = root.join("plugins/dupe.py.disabled");
         fs::rename(&active, &disabled).unwrap();
         let versions = root.join("plugins/version.json");
         let metadata = fs::read(&versions).unwrap();
-        let rejected = request_checked(root, "catalog.remove", params.clone(), || async {
+        let rejected = request_checked(root, "catalog.remove", removal.clone(), || async {
             assert!(!disabled.exists() && !active.exists());
             bail!("test uninstall reload rejection")
         })
@@ -310,13 +319,13 @@ mod tests {
         assert!(rejected.is_err());
         assert_eq!(fs::read(&disabled).unwrap(), b"# inert fixture bytes");
         assert_eq!(fs::read(&versions).unwrap(), metadata);
-        cancel_during_reload(root, "catalog.remove", params.clone()).await;
+        cancel_during_reload(root, "catalog.remove", removal.clone()).await;
         assert_eq!(fs::read(&disabled).unwrap(), b"# inert fixture bytes");
         assert!(!active.exists());
         assert_eq!(fs::read(&versions).unwrap(), metadata);
-        let removed = request(root, "catalog.remove", params).await.unwrap();
+        let removed = request(root, "catalog.remove", removal).await.unwrap();
         assert_eq!(removed["removed"], true);
-        assert_eq!(removed["qualified_name"], "modify:dupe");
+        assert_eq!(removed["qualified_name"], "pyro:dupe");
         assert!(removed["plugin"].is_null());
         assert!(!disabled.exists() && !active.exists());
         fixture.abort();

@@ -304,6 +304,8 @@ pub(crate) async fn stage(
     if update {
         let (local_selector, _) = super::local_selector(selector);
         packages::find(&root.join("plugins"), &local_selector)?;
+    } else {
+        pagermaid_catalog::check_install_selector(selector)?;
     }
     let offer = resolve(root, catalog, selector, !update)
         .await

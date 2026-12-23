@@ -307,6 +307,78 @@ async fn update_preserves_disabled_file_installed_url_and_explicit_loader_choice
 }
 
 #[tokio::test]
+async fn verified_python_infers_backend_independently_from_the_pinned_download_source() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let server = Fixture::new().await;
+    let primary = "/pyro/same/main.py";
+    let alternate = "/modify/same/main.py";
+    let original = b"from telethon import events\n";
+    let new = b"from pyrogram import filters\n";
+    server.feed("pyro", vec![row("same", 1)]);
+    server.feed("modify", vec![row("same", 99)]);
+    server.put(primary, 200, original);
+    server.put(alternate, 200, b"# alternate catalog files");
+    let manager = server.manager(root);
+    let installed = manager.install("same").await.unwrap();
+    assert_eq!(installed.dialect, Some(Dialect::Modify));
+    let origin = installed.origin.unwrap();
+    assert_eq!(origin.dialect, Dialect::Pyro);
+    assert_eq!(
+        origin.url.as_deref(),
+        Some(format!("{}/pyro/", server.base).as_str())
+    );
+    let bytes_before = tree(root);
+    assert!(manager
+        .install_matching_document("same", new)
+        .await
+        .is_err());
+    assert!(manager.installed_file("modify:same").await.is_err());
+    assert_eq!(tree(root), bytes_before);
+    assert_eq!(
+        read_json(root, "data/plugin_catalog_sources.json")["same"]["dialect"],
+        "pyro"
+    );
+    assert_eq!(
+        read_json(root, "data/plugin_dialects.json")["same"],
+        "modify"
+    );
+    manager.set_enabled("same", false).await.unwrap();
+    let before_update = tree(root);
+
+    server.feed("pyro", vec![row("same", 2)]);
+    server.put(primary, 200, new);
+    manager.refresh().await.unwrap();
+    let applied = manager.update_reversible("same").await.unwrap();
+    assert_eq!(applied.plugin.dialect, Some(Dialect::Pyro));
+    assert_eq!(applied.plugin.origin.as_ref(), Some(&origin));
+    assert!(!applied.plugin.status);
+    assert_eq!(read_json(root, "data/plugin_dialects.json")["same"], "pyro");
+    applied.rollback().await.unwrap();
+    assert_eq!(tree(root), before_update);
+
+    server.feed("pyro", vec![row("same", 3)]);
+    server.put(primary, 200, b"# no strong dialect hints");
+    manager.refresh().await.unwrap();
+    let applied = manager.update("same").await.unwrap().unwrap();
+    assert_eq!(applied.dialect, Some(Dialect::Modify));
+    assert_eq!(applied.origin.unwrap(), origin);
+    assert!(!applied.status);
+    assert_eq!(server.count(alternate), 0);
+    let active_source = manager.installed_file("pyro:same").await.unwrap();
+    assert_eq!(active_source.1, b"# no strong dialect hints");
+    fs::write(root.join("plugins/same.py.disabled"), original).unwrap();
+    assert!(manager.installed_file("same").await.is_err());
+    server.feed("pyro", vec![row("same", 4)]);
+    manager.refresh().await.unwrap();
+    assert!(manager.update("same").await.is_err());
+    assert_eq!(
+        fs::read(root.join("plugins/same.py.disabled")).unwrap(),
+        original
+    );
+}
+
+#[tokio::test]
 async fn flat_layout_uses_encoded_segment_only_after_404_and_failed_fetch_changes_nothing() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();

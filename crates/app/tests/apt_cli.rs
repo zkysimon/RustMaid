@@ -184,6 +184,18 @@ async fn sources_and_named_transactions_use_the_same_namespace() -> Result<()> {
     assert_eq!(filtered, [details]);
     assert!(!run(root, &["update", "alpha"]).await?.status.success());
 
+    for args in [
+        ["install", "pyro:alpha"].as_slice(),
+        ["install", "alpha", "modify:alpha"].as_slice(),
+        ["fetch", "modify:alpha"].as_slice(),
+    ] {
+        let result = run(root, args).await?;
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("install by plugin name"));
+        assert!(!root.join("plugins/alpha.py").exists());
+        assert!(!root.join("plugins/version.json").exists());
+    }
+
     // A failure after both package formats have staged restores files and catalog manifests.
     assert!(
         !run(root, &["install", "services-test", "alpha", "unavailable"])

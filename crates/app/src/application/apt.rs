@@ -10,6 +10,7 @@ use pagermaid_catalog::{Applied, Catalog};
 use pagermaid_model::{Event, FormattedText, TextStyle};
 use pagermaid_services::i18n::Catalog as Language;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::Runtime;
 use crate::{
@@ -206,6 +207,15 @@ pub(super) fn owner(event: &Event) -> Result<()> {
     Ok(())
 }
 
+fn saved_attachment_owner(event: &Event) -> Option<i64> {
+    let owner = event.raw.as_ref()?.get("self_id")?.as_i64()?;
+    (owner > 0
+        && event.outgoing
+        && event.sender_id == owner
+        && pagermaid_user_commands::original_saved_text(event, owner))
+    .then_some(owner)
+}
+
 impl Runtime {
     async fn activate_packages(&self, changes: Changes, allow_repair: bool) -> Result<()> {
         changes
@@ -318,6 +328,9 @@ impl Runtime {
         spelling: &str,
     ) -> Result<()> {
         owner(event)?;
+        let attachment_owner = (handler == "apt.install" && args.is_empty())
+            .then(|| saved_attachment_owner(event))
+            .flatten();
         let sensitive = sensitive(handler, args);
         let state = sensitive
             .then(|| self.deliveries.package(packet_id))
@@ -409,14 +422,15 @@ impl Runtime {
             } else {
                 action
             };
-            self.transport
-                .invoke(action)
-                .await
-                .map(|_| ())
-                .map_err(|error| {
-                    self.record(format!("deliver {handler} result: {error:#}"));
-                    anyhow!("Could not deliver the plugin command result.")
-                })
+            match attachment_owner {
+                Some(owner) => self.transport.invoke_as_owner(owner, action).await,
+                None => self.transport.invoke(action).await,
+            }
+            .map(|_| ())
+            .map_err(|error| {
+                self.record(format!("deliver {handler} result: {error:#}"));
+                anyhow!("Could not deliver the plugin command result.")
+            })
         };
         if let Some(packet) = &state {
             let result = packet
@@ -740,13 +754,56 @@ impl Apt<'_> {
     }
 
     async fn install_document(&self) -> Result<FormattedText> {
-        let host = crate::user_commands::Managed(self.runtime.transport.as_ref());
+        let private_transport = crate::user_commands::CommandTransport::new(
+            self.runtime.transport.as_ref(),
+            self.runtime.builtins.services(),
+            saved_attachment_owner(self.event),
+        );
+        let host = crate::user_commands::Managed(&private_transport);
         let Some((filename, bytes)) =
             pagermaid_user_commands::read_package_document(self.event, &host).await?
         else {
             return Ok(self.text("apt_no_py", "Select a plugin attachment.").into());
         };
-        self.install_snapshot(&filename, bytes).await
+        match self.install_snapshot(&filename, bytes).await {
+            Err(error) if error.is::<crate::package_exchange::UnapprovedCatalogDocument>() => {
+                self.runtime.record(format!("apt.install: {error:#}"));
+                Ok(self.text(
+                    "apt_attachment_unverified",
+                    "No trusted package source verified this attachment. It was not installed. In Saved Messages, reply to the file for local approval instructions.",
+                ).into())
+            }
+            result => result,
+        }
+    }
+
+    fn can_preview_attachment(&self, name: &str) -> bool {
+        saved_attachment_owner(self.event).is_some()
+            && packages::valid_name(name).is_ok()
+            && !name.ends_with("__init__")
+            && matches!(
+                packages::find(&self.runtime.root().join("plugins"), name),
+                Err(error) if error.is::<packages::NotInstalled>()
+            )
+    }
+
+    fn preview_attachment(&self, bytes: &[u8]) -> FormattedText {
+        let mut reply = self.heading();
+        reply.push("\n\n");
+        reply.push(self.text(
+            "apt_attachment_preview",
+            "This attachment is not installed. Review it on the RustMaid host before approving it.",
+        ));
+        reply.push("\nSHA-256: ");
+        reply.styled(TextStyle::Code, &format!("{:x}", Sha256::digest(bytes)));
+        reply.push("\n\n");
+        reply.push(self.text(
+            "apt_attachment_approve",
+            "If you trust the reviewed file, place that exact file in the instance's packages/ directory on the host, then reply to the original document with:",
+        ));
+        reply.push("\n");
+        reply.styled(TextStyle::Code, &format!("{} install", self.example()));
+        reply
     }
 
     async fn install_snapshot(&self, filename: &str, bytes: Vec<u8>) -> Result<FormattedText> {
@@ -780,13 +837,27 @@ impl Apt<'_> {
                     .await?;
                 name
             } else {
-                let applied = package_exchange::install_catalog_document(
+                let applied = match package_exchange::install_catalog_document(
                     root,
                     &self.catalog,
                     filename,
                     &bytes,
                 )
-                .await?;
+                .await
+                {
+                    // This is a preview only. No path, approval or executable
+                    // file is created in response to an unmatched document.
+                    Err(error)
+                        if !tracked
+                            && !managed
+                            && error.is::<package_exchange::UnapprovedCatalogDocument>()
+                            && self.can_preview_attachment(name) =>
+                    {
+                        self.runtime.record(format!("apt.install: {error:#}"));
+                        return Ok(self.preview_attachment(&bytes));
+                    }
+                    result => result?,
+                };
                 let name = applied.plugin.name.clone();
                 changes.push(applied);
                 name
@@ -830,6 +901,24 @@ impl Apt<'_> {
     }
 
     async fn install_locked(&self, names: &[&str], update: bool) -> Result<FormattedText> {
+        if !update
+            && names
+                .iter()
+                .any(|name| pagermaid_catalog::check_install_selector(name).is_err())
+        {
+            let mut text = self.heading();
+            text.push("\n");
+            text.push(self.text(
+                "apt_install_name_only",
+                "Install by plugin name without a source-type prefix:",
+            ));
+            text.push("\n");
+            text.styled(
+                TextStyle::Code,
+                &format!("{} install <name>", self.example()),
+            );
+            return Ok(text);
+        }
         let mut changes = Changes::default();
         let mut installed = Vec::new();
         let mut failed = Vec::new();

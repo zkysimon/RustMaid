@@ -120,6 +120,13 @@ $env:PYTHONHOME = $pythonHome
 
 `PYTHONHOME` 指向基础解释器，以便嵌入式 CPython 找到标准库，这对可移动的 CPython 安装尤其重要。`VIRTUAL_ENV` 指向专用虚拟环境，工作进程从中读取 site-packages。Linux 使用非系统解释器时，还要将其 `lib` 目录加入动态链接器的搜索路径。如果工作进程安装在其他目录，设置 `PAGERMAID_LEGACY_HOST` 为它的完整路径。将历史插件及其依赖分别装入实例的 `plugins/` 和该专用环境。插件需要的额外 Python 包、外部程序和动态库按插件说明安装。旧实例配置了 Redis 时，可在此虚拟环境中另装 `redis==7.4.1`。可用 `apt install /path/to/plugin.py` 安装本地文件。以 `.py.disabled` 结尾的文件保留在磁盘上，直到启用。
 
+### 在 Telegram 里安装私有 Python 插件
+
+回复 `.py` 附件并发送 `-apt install` 时，RustMaid 只安装与已配置来源逐字节一致的插件。附件如果不在目录源中，可在自己的 Telegram 收藏夹里回复它并发送同一个命令。RustMaid 会显示 SHA-256，但不会安装或执行这个附件。
+
+在运行 RustMaid 的机器上审阅插件，确认可信后，把**同一份文件**放到实例的 `packages/` 中（官方 Docker 引导的默认目录是 `instance/packages/`），不要修改文件名或内容。再回复原附件发送 `-apt install`。RustMaid 会比较经过审阅的本地文件和附件，自动选择兼容层并加载本地来源中的版本；不需要把私有插件发布到公共仓库。从目录源安装时直接使用 `-apt install 插件名`，不需要额外批准，也不用指定兼容层。RustMaid 按配置选取来源，再从核验过的插件代码判断兼容层。已安装的同名插件仍只从原来的来源更新。
+
+
 ## systemd 与 runit
 
 Linux systemd 安装脚本使用已构建的二进制。先用服务账号完成首次配置和前台授权，停止前台进程，再将实例交给 systemd。以下示例假定 `/srv/rustmaid/account` 已归服务账号所有。

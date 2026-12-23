@@ -544,38 +544,47 @@ fn both_dialects_share_instance_records_and_operate_on_catalog_files() {
             wait(&event_loop, selected.call_method0("download")?)?.extract::<Vec<u8>>()?,
             b"value = 'modify fixture'\n"
         );
+        for name in ["modify:fixture", "pyro:fixture"] {
+            assert!(!wait(
+                &event_loop,
+                manager.call_method1("install_remote_plugin", (name,))?
+            )?
+            .is_truthy()?);
+        }
+        assert!(!wait(&event_loop, selected.call_method0("install")?)?.is_truthy()?);
+        assert!(!root.join("plugins/fixture.py").exists());
         assert!(wait(
             &event_loop,
-            manager.call_method1("install_remote_plugin", ("modify:fixture",))?
+            manager.call_method1("install_remote_plugin", ("fixture",))?
         )?
         .is_truthy()?);
         assert_eq!(
             fs::read(root.join("plugins/fixture.py")).unwrap(),
-            b"value = 'modify fixture'\n"
+            b"value = 'pyro fixture'\n"
         );
         assert!(!py
             .import("sys")?
             .getattr("modules")?
             .contains("plugins.fixture")?);
         assert!(!manager
-            .call_method1("remove_plugin", ("pyro:fixture",))?
+            .call_method1("remove_plugin", ("modify:fixture",))?
             .is_truthy()?);
         manager.call_method1("set_local_version", ("fixture", 1.))?;
         assert!(manager
-            .call_method1("plugin_need_update", ("modify:fixture",))?
+            .call_method1("plugin_need_update", ("pyro:fixture",))?
             .is_truthy()?);
         assert!(wait(
             &event_loop,
-            manager.call_method1("update_remote_plugin", ("modify:fixture",))?
+            manager.call_method1("update_remote_plugin", ("pyro:fixture",))?
         )?
         .is_truthy()?);
         assert!(!wait(
             &event_loop,
-            manager.call_method1("update_remote_plugin", ("modify:fixture",))?
+            manager.call_method1("update_remote_plugin", ("pyro:fixture",))?
         )?
         .is_truthy()?);
         assert!(manager
-            .call_method1("remove_plugin", ("modify:fixture",))?
+            .call_method1("remove_plugin", ("pyro:fixture",))?
             .is_truthy()?);
         assert!(!root.join("plugins/fixture.py").exists());
 

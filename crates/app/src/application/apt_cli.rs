@@ -370,6 +370,11 @@ async fn change_named(
     names: &[String],
     update: bool,
 ) -> Result<()> {
+    if !update {
+        for name in names {
+            pagermaid_catalog::check_install_selector(name)?;
+        }
+    }
     let mut changes = catalog_admin::Changes::default();
     let mut results = Vec::new();
     for name in names {

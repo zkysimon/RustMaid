@@ -613,11 +613,25 @@ impl Files<'_> {
         let configured = self.overrides.get(name).copied();
         let manual = current.records.manual_loader(configured)?;
         let legacy_choice = current.records.legacy.as_ref().and_then(dialect);
-        let recorded_choice = manual.as_ref().and_then(dialect).or_else(|| {
-            legacy_choice.filter(|choice| Some(*choice) != origin.as_ref().map(|o| o.dialect))
+        let same_origin = origin.as_ref().is_some_and(|origin| {
+            origin.dialect == entry.source.dialect
+                && origin.url.as_deref() == Some(entry.source.url())
         });
+        // The URL/type pair identifies the catalog for future updates; it is
+        // not evidence that a particular plugin imports that catalog's SDK.
         let loader = configured
-            .or(recorded_choice)
+            .or_else(|| manual.as_ref().and_then(dialect))
+            .or_else(|| legacy::verified_source_dialect(&contents))
+            .or_else(|| {
+                legacy_choice.filter(|choice| Some(*choice) != origin.as_ref().map(|o| o.dialect))
+            })
+            .or_else(|| {
+                if same_origin {
+                    current.local.as_ref().and_then(|plugin| plugin.dialect)
+                } else {
+                    None
+                }
+            })
             .unwrap_or(entry.source.dialect);
         let mut source = current
             .records

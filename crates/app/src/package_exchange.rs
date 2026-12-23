@@ -285,6 +285,23 @@ pub(crate) fn match_local_document(
     match_local_artifact(root, name, document)
 }
 
+/// No configured source supplied these bytes; this is not installation or
+/// activation authorization. Retain the original diagnostics for local logs.
+#[derive(Debug)]
+pub(crate) struct UnapprovedCatalogDocument(anyhow::Error);
+
+impl std::fmt::Display for UnapprovedCatalogDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no configured source verified the Python attachment")
+    }
+}
+
+impl std::error::Error for UnapprovedCatalogDocument {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
 /// Match an installed historical origin first. For a new installation, try the
 /// configured HTTP sources in order and pin the first matching distribution.
 pub(crate) async fn install_catalog_document(
@@ -343,7 +360,10 @@ pub(crate) async fn install_catalog_document(
             }
         }
     }
-    Err(first_error.unwrap_or_else(|| anyhow::anyhow!("no approved source for this package")))
+    Err(UnapprovedCatalogDocument(
+        first_error.unwrap_or_else(|| anyhow::anyhow!("no approved source for this package")),
+    )
+    .into())
 }
 
 /// Shared by chat and CLI. Only the offer returned by this comparison is staged.

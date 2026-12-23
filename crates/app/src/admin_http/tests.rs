@@ -198,6 +198,10 @@ async fn browser_uses_one_catalog_and_rolls_back_rejected_generations() -> Resul
     assert_eq!(console.show_plugin("solo").await.unwrap(), named("solo")[0]);
 
     let plugins = root.join("plugins");
+    for selector in ["modify:solo", "pyro:solo"] {
+        assert!(console.apply(remote(selector, true)).await.is_err());
+        assert!(!plugins.join("solo.py").exists());
+    }
     console.apply(remote("solo", true)).await.unwrap();
     assert_eq!(fs::read_to_string(plugins.join("solo.py"))?, "# version 1");
     console.apply(enable("solo", false)).await.unwrap();

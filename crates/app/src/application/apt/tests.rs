@@ -325,8 +325,11 @@ async fn configured_feeds_drive_catalog_reads_source_changes_batch_install_updat
         assert_eq!(selected.origin.unwrap().dialect, Dialect::Pyro);
         client.change_local("tie", "apt.remove").await?;
     }
+    let rejected = apt.install_locked(&["modify:same", "extra"], false).await?;
+    assert!(rejected.as_str().contains("install <name>"));
+    assert!(!root.path().join("plugins/extra.py").exists());
     let result = ev.formatted_response(
-        apt.install_locked(&["modify:same", "__missing__", "extra"], false)
+        apt.install_locked(&["same", "__missing__", "extra"], false)
             .await?,
     );
     assert!(
@@ -338,7 +341,7 @@ async fn configured_feeds_drive_catalog_reads_source_changes_batch_install_updat
     assert_eq!(spans(&result, "bold"), [apt.title()]);
     assert_eq!(
         fs::read(root.path().join("plugins/same.py"))?,
-        b"# inert modify sample\n"
+        b"# inert first source\n"
     );
     assert_eq!(apt.export().await?, "-packages install extra same");
     let versions = root.path().join("plugins/version.json");
@@ -349,16 +352,16 @@ async fn configured_feeds_drive_catalog_reads_source_changes_batch_install_updat
         2.0
     );
     assert!(apt
-        .change_local("modify:same", "apt.disable")
+        .change_local("pyro:same", "apt.disable")
         .await?
         .contains("disabled"));
     assert!(root.path().join("plugins/same.py.disabled").is_file());
     assert!(apt
-        .change_local("modify:same", "apt.enable")
+        .change_local("pyro:same", "apt.enable")
         .await?
         .contains("enabled"));
     fs::write(root.path().join("plugins/same.py"), b"# private edits\n")?;
-    assert!(apt.change_local("modify:same", "apt.remove").await.is_err());
+    assert!(apt.change_local("pyro:same", "apt.remove").await.is_err());
     assert!(apt.catalog.installed_file("same").await.is_err());
     fs::create_dir(root.path().join("plugins/component"))?;
     fs::write(
@@ -475,6 +478,7 @@ async fn attachment_and_export_stay_within_direct_ordinary_package_files() -> Re
     Ok(())
 }
 
+mod attachments;
 mod mixed;
 mod repair;
 
