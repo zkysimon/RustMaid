@@ -181,6 +181,11 @@ impl Views {
 
 #[pymethods]
 impl Views {
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.bridge)?;
+        visit.call(&self.glue)
+    }
+
     #[pyo3(signature=(cmd=DiagnosticInput::default()), text_signature="($self, cmd='')")]
     fn run_cmd<'py>(&self, py: Python<'py>, cmd: DiagnosticInput) -> PyResult<Bound<'py, PyAny>> {
         diagnostic_stream(py, cmd, diagnostics::capture)

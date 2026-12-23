@@ -452,6 +452,20 @@ impl Scope {
 
 #[pymethods]
 impl Scope {
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.owners)?;
+        visit.call(&self.owner)?;
+        visit.call(&self.views)?;
+        visit.call(&self.loaded)?;
+        visit.call(&self.imported_roots)?;
+        visit.call(&self.builtins)?;
+        visit.call(&self.sys_modules)?;
+        visit.call(&self.native_import)?;
+        visit.call(&self.dynamic_import)?;
+        visit.call(&self.resolve_name)?;
+        Ok(())
+    }
+
     fn detach(&self, py: Python<'_>) -> PyResult<()> {
         self.cleanup(py)
     }

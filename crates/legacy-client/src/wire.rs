@@ -12,18 +12,24 @@ use crate::{ClientError, DispatchResult, ReloadPhase, MAX_FRAME};
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Incoming {
+    GenerationExited {
+        generation: u64,
+    },
     Ready,
     Result {
         id: u64,
+        generation: Option<u64>,
         #[serde(flatten)]
         output: DispatchResult,
     },
     Error {
         id: u64,
+        generation: Option<u64>,
         error: String,
     },
     Rpc {
         id: u64,
+        generation: Option<u64>,
         action: Action,
     },
 }
@@ -31,6 +37,15 @@ pub(crate) enum Incoming {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Outgoing<'a> {
+    OpenGeneration {
+        id: u64,
+        target: u64,
+        staged: bool,
+    },
+    CloseGeneration {
+        id: u64,
+        target: u64,
+    },
     Lifecycle {
         id: u64,
         phase: ReloadPhase,
@@ -134,6 +149,7 @@ pub(crate) struct Frame {
 impl Frame {
     pub fn rpc_reply(
         id: u64,
+        generation: Option<u64>,
         result: Result<Value, String>,
         budget: &Arc<Semaphore>,
     ) -> Result<Self, ClientError> {
@@ -141,20 +157,38 @@ impl Frame {
             Ok(value) => Reply::Value { value },
             Err(error) => Reply::Error { error },
         };
-        Self::encode(&Outgoing::RpcResult { id, reply }, budget)
+        Self::encode(&Outgoing::RpcResult { id, reply }, generation, budget)
             .or_else(|error| {
                 // An action can already have taken effect even if its value
                 // will not fit in a response frame.
                 let reason = format!("cannot return worker RPC outcome: {error}");
                 let reply = Reply::Error { error: &reason };
-                Self::encode(&Outgoing::RpcResult { id, reply }, budget)
+                Self::encode(&Outgoing::RpcResult { id, reply }, generation, budget)
             })
             .map_err(|error| ClientError::Transport(format!("cannot queue RPC reply: {error}")))
     }
 
-    pub fn encode(message: &Outgoing<'_>, budget: &Arc<Semaphore>) -> Result<Self, ClientError> {
+    pub fn encode(
+        message: &Outgoing<'_>,
+        generation: Option<u64>,
+        budget: &Arc<Semaphore>,
+    ) -> Result<Self, ClientError> {
+        #[derive(Serialize)]
+        struct Envelope<'a, 'b> {
+            #[serde(flatten)]
+            message: &'a Outgoing<'b>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            generation: Option<u64>,
+        }
         let mut buffer = LimitedBuffer(Vec::new());
-        serde_json::to_writer(&mut buffer, message).map_err(|error| {
+        serde_json::to_writer(
+            &mut buffer,
+            &Envelope {
+                message,
+                generation,
+            },
+        )
+        .map_err(|error| {
             if error.is_io() {
                 ClientError::FrameTooLarge
             } else {

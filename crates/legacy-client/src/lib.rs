@@ -1,11 +1,13 @@
 //! App-side JSON-lines connection to one optional legacy worker process.
 //!
-//! Clones share that process. A hot reload awaits its pre-hook before starting
-//! the replacement. An already submitted handler can finish and make RPCs after its
-//! caller drops the dispatch future. Each connection writes a request at most
+//! Clones share one logical generation. Negotiated generations can share an
+//! interpreter process while retaining independent registries and RPC endpoints.
+//! A submitted handler can finish and make RPCs after its caller drops the
+//! dispatch future. Each connection writes a request at most
 //! once and never replays work. A timeout on a submitted dispatch retires the
 //! worker because the protocol cannot cancel or confirm its effects.
 
+mod generations;
 mod session;
 mod startup;
 mod wire;
@@ -38,6 +40,7 @@ const MAX_FRAME: usize = 16 * 1024 * 1024;
 const QUEUED_BYTES: usize = 32 * 1024 * 1024;
 
 type RpcFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
+type Endpoints = Arc<Mutex<std::collections::HashMap<u64, Invoker>>>;
 type Invoker = Arc<dyn Fn(Action) -> RpcFuture + Send + Sync>;
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -70,6 +73,8 @@ pub struct DispatchResult {
     /// Present only in a negotiated owner-specific unload response.
     #[serde(default)]
     unload: Option<bool>,
+    #[serde(default)]
+    generation_ready: Option<startup::Startup>,
     #[serde(default)]
     reconcile: Option<ReconcileReceipt>,
 }
@@ -125,7 +130,10 @@ pub enum ReloadPhase {
 }
 
 #[derive(Clone)]
-pub struct LegacyClient(Arc<Client>);
+pub struct LegacyClient {
+    process: Arc<Client>,
+    generation: Option<Arc<generations::Generation>>,
+}
 
 struct Capacity {
     slots: Arc<Semaphore>,
@@ -146,6 +154,7 @@ pub(crate) enum RequestTiming {
     Callback(Option<Instant>),
     Heartbeat(Duration),
     Lifecycle,
+    Generation { deadline: Instant, opening: bool },
     PluginUnload(Option<Instant>),
     PluginReconcile(Option<Instant>, bool),
 }
@@ -156,15 +165,30 @@ impl RequestTiming {
     }
 }
 
+struct Lifecycle {
+    capacity: Capacity,
+    plan: tokio::sync::Mutex<Option<(Option<String>, u64)>>,
+}
+
+impl Default for Lifecycle {
+    fn default() -> Self {
+        Self {
+            capacity: Capacity::new(MAX_LIFECYCLES, 4096),
+            plan: Default::default(),
+        }
+    }
+}
+
 struct Client {
     startup: startup::Startup,
+    endpoints: Endpoints,
+    control: Capacity,
     requests: mpsc::Sender<session::Request>,
     stop: watch::Sender<bool>,
     exit: watch::Receiver<Option<session::Exit>>,
     callbacks: Capacity,
     heartbeats: Capacity,
-    lifecycle: Capacity,
-    reconcile_plan: tokio::sync::Mutex<Option<(Option<String>, u64)>>,
+    lifecycle: Lifecycle,
     next_id: Mutex<u64>,
     timeouts: Timeouts,
 }
@@ -228,6 +252,11 @@ impl LegacyClient {
             WorkerStartup::Initial => command.env_remove(STAGED),
             WorkerStartup::StagedReload => command.env(STAGED, "1"),
         };
+        // Operators of main-thread-only Python plugins can select the original
+        // single-generation worker. Older workers ignore this negotiation.
+        if std::env::var_os("PAGERMAID_LEGACY_GENERATIONS").is_none() {
+            command.env("PAGERMAID_LEGACY_GENERATIONS", "1");
+        }
         let child = command
             .arg("--root")
             .arg(root.as_ref())
@@ -241,32 +270,57 @@ impl LegacyClient {
         let (requests, receiver) = mpsc::channel(MAX_DISPATCHES + MAX_HEARTBEATS + MAX_LIFECYCLES);
         let (stop, stopping) = watch::channel(false);
         let (finished, exit) = watch::channel(None);
+        let staged = matches!(startup, WorkerStartup::StagedReload);
         let (ready, startup) = oneshot::channel();
         let invoke: Invoker = Arc::new(move |action| Box::pin(invoke(action)));
-        let worker = session::Worker::new(receiver, invoke, timeouts);
+        let endpoints = Endpoints::default();
+        let worker = session::Worker::new(receiver, invoke.clone(), endpoints.clone(), timeouts);
 
         // Dropping the startup future also drops the last stop sender. The
         // supervisor owns the process until it has been stopped and reaped.
         tokio::spawn(worker.supervise(child, ready, stopping, finished));
-        let startup = startup.await.map_err(|_| ClientError::Closed)??;
-        Ok(Self(Arc::new(Client {
-            startup,
-            requests,
-            stop,
-            exit,
-            callbacks: Capacity::new(MAX_DISPATCHES, QUEUED_BYTES),
-            // A ping with a u64 ID fits in 42 bytes. Allow an acknowledged
-            // frame to finish flushing while the next probe is admitted.
-            heartbeats: Capacity::new(MAX_HEARTBEATS, 128),
-            lifecycle: Capacity::new(MAX_LIFECYCLES, 4096),
-            reconcile_plan: tokio::sync::Mutex::new(None),
-            next_id: Mutex::new(1),
-            timeouts,
-        })))
+        let hello = startup.await.map_err(|_| ClientError::Closed)??;
+        let hosted = hello.generation_host_v1;
+        let client = Self {
+            process: Arc::new(Client {
+                startup: hello,
+                endpoints,
+                control: Capacity::new(generations::LIMIT * 2, 65536),
+                requests,
+                stop,
+                exit,
+                callbacks: Capacity::new(MAX_DISPATCHES, QUEUED_BYTES),
+                // Keep room for two generation-tagged pings during a flush.
+                heartbeats: Capacity::new(MAX_HEARTBEATS, 256),
+                lifecycle: Lifecycle::default(),
+                next_id: Mutex::new(1),
+                timeouts,
+            }),
+            generation: None,
+        };
+        if hosted {
+            client
+                .open_generation(staged, timeouts.shutdown, invoke)
+                .await
+        } else {
+            Ok(client)
+        }
+    }
+
+    fn lifecycle(&self) -> &Lifecycle {
+        self.generation
+            .as_ref()
+            .map_or(&self.process.lifecycle, |g| &g.lifecycle)
+    }
+
+    fn startup(&self) -> &startup::Startup {
+        self.generation
+            .as_ref()
+            .map_or(&self.process.startup, |g| &g.startup)
     }
 
     pub fn registrations(&self) -> &[Registration] {
-        &self.0.startup.registrations
+        &self.startup().registrations
     }
 
     /// Per-plugin startup failures in wire order. An omitted issues list is
@@ -274,12 +328,14 @@ impl LegacyClient {
     /// The client accepts up to 4,096 issues, with 1 KiB per plugin ID and
     /// 16 KiB per error message, within the overall ready-frame limit.
     pub fn issues(&self) -> &[StartupIssue] {
-        &self.0.startup.issues
+        &self.startup().issues
     }
 
     /// True once this generation stops accepting work, including during cleanup.
     pub fn is_closed(&self) -> bool {
-        *self.0.stop.borrow() || self.0.requests.is_closed()
+        *self.process.stop.borrow()
+            || self.process.requests.is_closed()
+            || self.generation.as_ref().is_some_and(|g| *g.stop.borrow())
     }
 
     /// Queue one invocation. Busy means the frame was never submitted.
@@ -310,7 +366,7 @@ impl LegacyClient {
             event,
             (matched_prefix, matched_command),
             None,
-            Some(self.0.timeouts.dispatch),
+            Some(self.process.timeouts.dispatch),
         )
         .await
     }
@@ -333,7 +389,7 @@ impl LegacyClient {
             matched_prefix,
             matched_command,
             packet_id,
-            Some(self.0.timeouts.dispatch),
+            Some(self.process.timeouts.dispatch),
         )
         .await
     }
@@ -413,7 +469,7 @@ impl LegacyClient {
         packet_id: Option<u64>,
     ) -> Result<DispatchResult, ClientError> {
         self.request(
-            RequestTiming::callback(Some(self.0.timeouts.dispatch)),
+            RequestTiming::callback(Some(self.process.timeouts.dispatch)),
             |id| wire::Outgoing::Observe {
                 id,
                 packet_id,
@@ -425,7 +481,7 @@ impl LegacyClient {
 
     /// Await a lifecycle hook on the worker loop alongside pending callbacks and RPCs.
     pub async fn reload_phase(&self, phase: ReloadPhase) -> Result<(), ClientError> {
-        if !self.0.startup.reload_hooks {
+        if !self.startup().reload_hooks {
             return Ok(());
         }
         // Keep the predecessor serving if its pre-hook takes too long. Its one
@@ -434,7 +490,7 @@ impl LegacyClient {
             id,
             phase,
         });
-        let response = tokio::time::timeout(self.0.timeouts.startup, hook)
+        let response = tokio::time::timeout(self.process.timeouts.startup, hook)
             .await
             .map_err(|_| ClientError::Timeout("lifecycle hook"))??;
         if !response.actions.is_empty()
@@ -464,7 +520,7 @@ impl LegacyClient {
     }
 
     async fn plugin_unload(&self, owner: &str, commit: bool) -> Result<bool, ClientError> {
-        if !self.0.startup.plugin_unload_v1 {
+        if !self.startup().plugin_unload_v1 {
             return Ok(false);
         }
         if owner.is_empty()
@@ -477,12 +533,14 @@ impl LegacyClient {
         // Unlike a normal pre-hook, a control operation has a hard deadline:
         // a submitted commit must never be retried against an uncertain worker.
         let mut uncertain = UncertainUnload {
-            stop: &self.0.stop,
+            stop: &self.process.stop,
             armed: commit,
         };
         let response = self
             .request(
-                RequestTiming::PluginUnload(Instant::now().checked_add(self.0.timeouts.startup)),
+                RequestTiming::PluginUnload(
+                    Instant::now().checked_add(self.process.timeouts.startup),
+                ),
                 |id| wire::Outgoing::PluginUnload { id, owner, commit },
             )
             .await
@@ -510,16 +568,16 @@ impl LegacyClient {
         &self,
         owner: &str,
     ) -> Result<Option<RegistrationSnapshot>, ClientError> {
-        if !self.0.startup.plugin_reconcile_v1 {
+        if !self.startup().plugin_reconcile_v1 {
             return Ok(None);
         }
         check_reconcile_owner(owner)?;
-        let mut pending = self.0.reconcile_plan.lock().await;
+        let mut pending = self.lifecycle().plan.lock().await;
         *pending = None;
         let response = self
             .request(
                 RequestTiming::PluginReconcile(
-                    Instant::now().checked_add(self.0.timeouts.startup),
+                    Instant::now().checked_add(self.process.timeouts.startup),
                     false,
                 ),
                 |id| wire::Outgoing::PluginReconcile {
@@ -545,11 +603,11 @@ impl LegacyClient {
     /// Commit solely the plan returned to this client. A false receipt
     /// promises no live change; an uncertain response closes the worker.
     pub async fn commit_reconcile(&self, owner: &str) -> Result<bool, ClientError> {
-        if !self.0.startup.plugin_reconcile_v1 {
+        if !self.startup().plugin_reconcile_v1 {
             return Ok(false);
         }
         check_reconcile_owner(owner)?;
-        let mut pending = self.0.reconcile_plan.lock().await;
+        let mut pending = self.lifecycle().plan.lock().await;
         let Some((planned_owner, token)) = pending.take() else {
             return Ok(false);
         };
@@ -557,13 +615,13 @@ impl LegacyClient {
             return Ok(false);
         }
         let mut uncertain = UncertainUnload {
-            stop: &self.0.stop,
+            stop: &self.process.stop,
             armed: true,
         };
         let response = self
             .request(
                 RequestTiming::PluginReconcile(
-                    Instant::now().checked_add(self.0.timeouts.startup),
+                    Instant::now().checked_add(self.process.timeouts.startup),
                     true,
                 ),
                 |id| wire::Outgoing::PluginReconcile {
@@ -589,15 +647,15 @@ impl LegacyClient {
     /// Prepare a pure, whole-table same-worker reconciliation. The caller
     /// must hold the app mutation lock until its matching commit completes.
     pub async fn plan_reconcile_all(&self) -> Result<Option<RegistrationSnapshot>, ClientError> {
-        if !self.0.startup.plugin_reconcile_all_v1 {
+        if !self.startup().plugin_reconcile_all_v1 {
             return Ok(None);
         }
-        let mut pending = self.0.reconcile_plan.lock().await;
+        let mut pending = self.lifecycle().plan.lock().await;
         *pending = None;
         let response = self
             .request(
                 RequestTiming::PluginReconcile(
-                    Instant::now().checked_add(self.0.timeouts.startup),
+                    Instant::now().checked_add(self.process.timeouts.startup),
                     false,
                 ),
                 |id| wire::Outgoing::PluginReconcileAll { id, token: None },
@@ -619,21 +677,21 @@ impl LegacyClient {
     /// versa). False guarantees no mutation; an uncertain commit closes the
     /// worker and is never retried against that process.
     pub async fn commit_reconcile_all(&self) -> Result<bool, ClientError> {
-        if !self.0.startup.plugin_reconcile_all_v1 {
+        if !self.startup().plugin_reconcile_all_v1 {
             return Ok(false);
         }
-        let mut pending = self.0.reconcile_plan.lock().await;
+        let mut pending = self.lifecycle().plan.lock().await;
         let Some((None, token)) = pending.take() else {
             return Ok(false);
         };
         let mut uncertain = UncertainUnload {
-            stop: &self.0.stop,
+            stop: &self.process.stop,
             armed: true,
         };
         let response = self
             .request(
                 RequestTiming::PluginReconcile(
-                    Instant::now().checked_add(self.0.timeouts.startup),
+                    Instant::now().checked_add(self.process.timeouts.startup),
                     true,
                 ),
                 |id| wire::Outgoing::PluginReconcileAll {
@@ -664,7 +722,7 @@ impl LegacyClient {
                 wire::Outgoing::Ping { id }
             })
             .await;
-        if result.is_err() && self.0.requests.is_closed() {
+        if result.is_err() && self.process.requests.is_closed() {
             let exit = self.exit().await?;
             exit.cleanup?;
             return Err(exit.cause);
@@ -672,13 +730,23 @@ impl LegacyClient {
         result.map(|_| ())
     }
 
+    fn next_id(&self) -> Result<u64, ClientError> {
+        let mut next = self.process.next_id.lock().expect("dispatch ID lock");
+        let id = *next;
+        *next = id
+            .checked_add(1)
+            .ok_or_else(|| ClientError::Protocol("dispatch ID space exhausted".into()))?;
+        Ok(id)
+    }
+
     async fn request<'a>(
         &self,
         timing: RequestTiming,
         message: impl FnOnce(u64) -> wire::Outgoing<'a>,
     ) -> Result<DispatchResult, ClientError> {
-        let client = &self.0;
-        if *client.stop.borrow() {
+        let client = &self.process;
+        // Preserve the supervisor's transport/protocol error on an unexpected exit.
+        if *client.stop.borrow() || self.generation.as_ref().is_some_and(|g| *g.stop.borrow()) {
             return Err(ClientError::Closed);
         }
         if let Some(exit) = &*client.exit.borrow() {
@@ -687,51 +755,57 @@ impl LegacyClient {
         let capacity = match timing {
             RequestTiming::Callback(_) => &client.callbacks,
             RequestTiming::Heartbeat(_) => &client.heartbeats,
+            RequestTiming::Generation { .. } => &client.control,
             RequestTiming::Lifecycle
             | RequestTiming::PluginUnload(_)
-            | RequestTiming::PluginReconcile(_, _) => &client.lifecycle,
+            | RequestTiming::PluginReconcile(_, _) => &self.lifecycle().capacity,
         };
         let slot = capacity
             .slots
             .clone()
             .try_acquire_owned()
             .map_err(|_| ClientError::Busy)?;
-        let id = {
-            let mut next = client.next_id.lock().expect("dispatch ID lock");
-            let id = *next;
-            *next = id
-                .checked_add(1)
-                .ok_or_else(|| ClientError::Protocol("dispatch ID space exhausted".into()))?;
-            id
-        };
-        let frame = wire::Frame::encode(&message(id), &capacity.bytes)?;
+        let id = self.next_id()?;
+        let generation = self.generation.as_ref().map(|g| g.id);
+        let frame = wire::Frame::encode(&message(id), generation, &capacity.bytes)?;
         let (reply, result) = oneshot::channel();
         let request = session::Request {
+            generation,
             id,
             frame,
             reply,
             timing,
             slot,
         };
-        match client.requests.try_send(request) {
-            Ok(()) => match result.await {
-                Ok(result) => result,
-                Err(_) => Err(self.exit().await?.cause),
-            },
-            Err(mpsc::error::TrySendError::Full(_)) => Err(ClientError::Busy),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(self.exit().await?.cause),
+        if let RequestTiming::Generation { deadline, .. } = timing {
+            tokio::time::timeout_at(deadline, client.requests.send(request))
+                .await
+                .map_err(|_| ClientError::Timeout("generation control queue"))?
+                .map_err(|_| ClientError::Closed)?;
+        } else if let Err(error) = client.requests.try_send(request) {
+            return match error {
+                mpsc::error::TrySendError::Full(_) => Err(ClientError::Busy),
+                mpsc::error::TrySendError::Closed(_) => Err(self.exit().await?.cause),
+            };
+        }
+        match result.await {
+            Ok(result) => result,
+            Err(_) => Err(self.exit().await?.cause),
         }
     }
 
-    /// Stop admission, cancel RPC invocations, close the pipes, and reap the
-    /// child. All clones observe shutdown. Repeated calls await the same cleanup.
+    /// Stop this generation. Retirement of the last generation also reaps
+    /// the process. All clones observe the same cleanup.
     pub async fn shutdown(&self) -> Result<(), ClientError> {
-        self.0.stop.send_replace(true);
+        if let Some(generation) = &self.generation {
+            return generation.shutdown().await;
+        }
+        self.process.stop.send_replace(true);
         self.exit().await?.cleanup
     }
 
     async fn exit(&self) -> Result<session::Exit, ClientError> {
-        let mut exit = self.0.exit.clone();
+        let mut exit = self.process.exit.clone();
         let status = exit
             .wait_for(Option::is_some)
             .await

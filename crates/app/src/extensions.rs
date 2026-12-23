@@ -148,6 +148,7 @@ impl Legacy {
         transport: Arc<dyn Transport>,
         mode: LoadMode,
         startup: WorkerStartup,
+        predecessor: Option<&LegacyClient>,
     ) -> Result<(Self, LegacyReport)> {
         for name in &names {
             check_owner(name)?;
@@ -158,13 +159,23 @@ impl Legacy {
             shutdown: deadlines.shutdown,
             ..Timeouts::default()
         };
-        let client =
-            LegacyClient::start_generation(program, root, timeouts, startup, move |action| {
-                let transport = Arc::clone(&transport);
-                async move { transport.invoke(action).await.map_err(legacy_rpc_error) }
-            })
-            .await
-            .with_context(|| format!("start legacy plugin worker {}", program.display()))?;
+        let invoke = move |action| {
+            let transport = Arc::clone(&transport);
+            async move { transport.invoke(action).await.map_err(legacy_rpc_error) }
+        };
+        let staged = match predecessor {
+            Some(client) => client
+                .stage_generation(deadlines.shutdown, invoke.clone())
+                .await
+                .context("stage plugins in the running legacy interpreter")?,
+            None => None,
+        };
+        let client = match staged {
+            Some(client) => client,
+            None => LegacyClient::start_generation(program, root, timeouts, startup, invoke)
+                .await
+                .with_context(|| format!("start legacy plugin worker {}", program.display()))?,
+        };
 
         let registrations = client.registrations().to_vec();
         let reported = client.issues().to_vec();
@@ -201,7 +212,7 @@ impl Extensions {
         transport: Arc<dyn Transport>,
         startup: WorkerStartup,
     ) -> Result<Self> {
-        Self::build(root, worker, transport, LoadMode::Strict, startup).await
+        Self::build(root, worker, transport, LoadMode::Strict, startup, None).await
     }
 
     /// Build the first live generation with every available extension.
@@ -211,7 +222,24 @@ impl Extensions {
         transport: Arc<dyn Transport>,
         startup: WorkerStartup,
     ) -> Result<Self> {
-        Self::build(root, worker, transport, LoadMode::Initial, startup).await
+        Self::build(root, worker, transport, LoadMode::Initial, startup, None).await
+    }
+
+    pub(super) async fn reload(
+        &self,
+        root: &Path,
+        worker: Option<&Path>,
+        transport: Arc<dyn Transport>,
+    ) -> Result<Self> {
+        Self::build(
+            root,
+            worker,
+            transport,
+            LoadMode::Strict,
+            WorkerStartup::StagedReload,
+            self.legacy.as_ref().map(|legacy| &legacy.client),
+        )
+        .await
     }
 
     async fn build(
@@ -220,6 +248,7 @@ impl Extensions {
         transport: Arc<dyn Transport>,
         mode: LoadMode,
         startup: WorkerStartup,
+        predecessor: Option<&LegacyClient>,
     ) -> Result<Self> {
         let directory = root.to_owned();
         let (mut extensions, legacy_names) = native::blocking(move || {
@@ -271,8 +300,16 @@ impl Extensions {
         if !legacy_names.is_empty() {
             // The worker imports the enabled Python packages in one process. Only
             // publish its registrations after the entire ready frame is accepted.
-            let candidate =
-                Legacy::load(root, worker, legacy_names, transport, mode, startup).await;
+            let candidate = Legacy::load(
+                root,
+                worker,
+                legacy_names,
+                transport,
+                mode,
+                startup,
+                predecessor,
+            )
+            .await;
             if let Some((legacy, report)) =
                 mode.accept(candidate, Family::Legacy, None, &mut extensions.issues)?
             {

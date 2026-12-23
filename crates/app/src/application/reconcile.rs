@@ -258,7 +258,7 @@ impl Runtime {
         if result? {
             return Ok(true);
         }
-        self.load_locked().await?;
+        self.publish_locked(super::Loading::HotReload).await?;
         Ok(false)
     }
 }

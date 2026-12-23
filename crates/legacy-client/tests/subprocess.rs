@@ -46,6 +46,11 @@ fn main() {
                 startup_issue_limits(),
             )
             .await;
+            case(
+                "shared interpreter keeps generation RPC endpoints distinct",
+                generation_endpoints(),
+            )
+            .await;
             case("a slow pre-hook leaves the predecessor serving", slow_pre()).await;
             case(
                 "negotiated plugin unload and uncertain receipts",
@@ -135,6 +140,29 @@ where
 {
     LegacyClient::start_with_timeouts(env::current_exe().unwrap(), root.path(), timeouts, invoke)
         .await
+}
+
+async fn generation_endpoints() {
+    let setup = root("generation-endpoints");
+    let old = start(&setup, limits(), |_| async { Ok(json!("old")) })
+        .await
+        .unwrap();
+    let next = old
+        .stage_generation(limits().shutdown, |_| async { Ok(json!("new")) })
+        .await
+        .unwrap()
+        .expect("negotiated generation");
+    // Both generations have the same local handler ID and event.
+    let update = event(1);
+    let (a, b) = tokio::join!(
+        old.dispatch("plugin", "0", &update),
+        next.dispatch("plugin", "0", &update)
+    );
+    assert!(a.is_ok() && b.is_ok());
+    old.shutdown().await.unwrap();
+    assert!(old.is_closed());
+    next.heartbeat(Duration::from_secs(2)).await.unwrap();
+    next.shutdown().await.unwrap();
 }
 
 async fn plugin_unload() {

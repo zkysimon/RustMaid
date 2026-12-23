@@ -171,6 +171,11 @@ async def load_from_plugin(message):
 "#;
 
 const PYRO: &str = r#"
+import builtins
+import gc
+import os
+import weakref
+from pagermaid import _bridge
 from pyrogram import filters, raw
 
 @bot.on_message(filters.regex("^probe$"))
@@ -181,10 +186,35 @@ async def probe(client, message):
 
 @listener(command="replace_probes")
 async def replace_probes(message):
+    async def old_task():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            Path("old-task-finished").touch()
+
+    task = asyncio.create_task(old_task())
+    await asyncio.sleep(0)
+    builtins.previous_probe = os.getpid(), [weakref.ref(obj) for obj in (bot, _bridge, _bridge.runtime, task)]
     for source in Path("next").glob("*.py"):
         source.replace(Path("plugins") / source.name)
     assert await reload_all() is None
+    # This RPC still belongs to the old packet after the new routes go live.
+    state = await bot.invoke(raw.functions.updates.GetState())
+    assert state.pts == 7
     record(f"reload-return {message.id}")
+
+@listener(command="check_retirement")
+async def check_retirement(message):
+    pid, refs = builtins.previous_probe
+    assert os.getpid() == pid
+    # The triggering packet must finish before the parent can retire its generation.
+    for attempt in range(100):
+        await asyncio.sleep(.02)
+        gc.collect()
+        if Path("old-task-finished").exists() and all(ref() is None for ref in refs):
+            Path("retirement-verified").touch()
+            return
+    raise AssertionError("retired generation still owns SDK objects or background tasks")
 "#;
 
 const MODIFY: &str = r#"
@@ -228,10 +258,12 @@ async fn legacy_load_all_then_reload_dispatches_each_handler_once() -> Result<()
             "probe",
             "!!compatload_modify",
             "probe",
+            "!!check_retirement",
         ],
-        8,
+        9,
     )
     .await?;
+    assert!(root.join("retirement-verified").is_file());
     for (dialect, first_loads, second_loads) in [
         ("pyro", vec!["load-return 2", "reload-return 5"], vec![]),
         ("modify", vec!["load-return 3"], vec!["load-return 7"]),
@@ -301,7 +333,7 @@ async fn legacy_load_all_then_reload_dispatches_each_handler_once() -> Result<()
         println!("{dialect}: one module import per generation; handled IDs 1, 4 on v1 and 6, 8 on v2, once each");
     }
     println!(
-        "8 expected SDK requests; load-success/startup order and nested lifecycle calls verified"
+        "9 expected SDK requests; load-success/startup order and nested lifecycle calls verified"
     );
     Ok(())
 }

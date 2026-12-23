@@ -24,7 +24,7 @@ def digest(program):
     return h.hexdigest()
 
 
-def run(app, worker, n, dialect, samples):
+def run(app, worker, n, dialect, samples, lifecycle=False):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         plugins, data = root / "plugins", root / "data"
@@ -39,6 +39,25 @@ def run(app, worker, n, dialect, samples):
                 'async def probe(message):\n'
                 f'    with open("calls", "a") as file: print("{name}", monotonic_ns(), file=file)\n'
             )
+        if lifecycle:
+            # A real pre-hook and post-hook force the full generation transaction.
+            with (plugins / (names[0] + ".py")).open("a") as plugin:
+                plugin.write("""
+import os
+from pagermaid.hook import Hook
+
+def mark(phase):
+    with open("hooks", "a") as out:
+        print(phase, os.getpid(), file=out)
+
+@Hook.reload_preprocessor()
+async def before():
+    mark("pre")
+
+@Hook.load_success()
+async def loaded():
+    mark("loaded")
+""")
         (data / "plugin_dialects.json").write_text(json.dumps(dict.fromkeys(names, dialect)))
         (data / "config.yml").write_text(
             "git_source: 'http://127.0.0.1:9/'\n"
@@ -79,14 +98,25 @@ def run(app, worker, n, dialect, samples):
                 raise RuntimeError("missing confirmed global reload, not timing a failure or progress edit")
             elapsed.append((int(block[1][1]) - int(block[0][1])) / 1_000_000)
         warm = elapsed[1:]
-        return dict(dialect=dialect, plugins=n, samples_ms=[round(t, 2) for t in warm],
-                    median_ms=round(statistics.median(warm), 2), final_reply=reply)
+        pids = []
+        if lifecycle:
+            hooks = [line.split() for line in (root / "hooks").read_text().splitlines()]
+            if [phase for phase, _ in hooks] != ["loaded"] + ["pre", "loaded"] * (samples + 1):
+                raise RuntimeError("missing or duplicate reload hooks")
+            pids = [int(pid) for phase, pid in hooks if phase == "loaded"]
+        result = dict(dialect=dialect, plugins=n, samples_ms=[round(t, 2) for t in warm],
+                      median_ms=round(statistics.median(warm), 2), final_reply=reply)
+        if lifecycle:
+            result["worker_pids"] = pids
+        return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
     parser.add_argument("worker", type=Path)
+    parser.add_argument("--lifecycle", action="store_true",
+                        help="time full reloads with hooks and report each generation's worker PID")
     parser.add_argument("--sizes", type=int, nargs="+", default=[4, 28])
     parser.add_argument("--samples", type=int, default=7)
     args = parser.parse_args()
@@ -97,7 +127,7 @@ def main():
     print(json.dumps(dict(app_sha256=pinned[0], worker_sha256=pinned[1])), flush=True)
     for n in args.sizes:
         for dialect in ["modify", "pyro"]:
-            print(json.dumps(run(app, worker, n, dialect, args.samples)), flush=True)
+            print(json.dumps(run(app, worker, n, dialect, args.samples, args.lifecycle)), flush=True)
     if pinned != [digest(app), digest(worker)]:
         raise RuntimeError("binary changed during benchmark; discard results")
 

@@ -86,10 +86,18 @@ fn main() -> Result<()> {
                 pyo3::ffi::c_str!("pagermaid_legacy_sdk.py"),
                 pyo3::ffi::c_str!("_pagermaid_legacy_sdk"),
             )?;
-            let wire = Py::new(py, protocol::Wire::new(root, input, writer.clone()))?;
-            let worker = sdk.getattr("serve")?.call1((wire,))?;
-            py.import("asyncio")?.call_method1("run", (worker,))?;
-            Ok(())
+            let serve = sdk.getattr("serve")?.unbind();
+            if std::env::var("PAGERMAID_LEGACY_GENERATIONS").as_deref() == Ok("1") {
+                py.allow_threads(|| protocol::generations::serve(root, input, &writer, serve))
+            } else {
+                protocol::generations::run(
+                    py,
+                    &serve,
+                    root,
+                    protocol::generations::Input::Stdio(input),
+                    writer.clone(),
+                )
+            }
         };
         // Display the traceback while retaining control of the worker exit status for SystemExit.
         run().inspect_err(|error| error.display(py))

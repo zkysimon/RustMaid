@@ -664,12 +664,31 @@ fn partial<'py>(
 
 #[pymethods]
 impl Owner {
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.client)?;
+        visit.call(&self.services)?;
+        visit.call(&self.commands)?;
+        visit.call(&self.active)?;
+        visit.call(&self.claims)?;
+        visit.call(&self.lock)?;
+        visit.call(&self.alias)?;
+        visit.call(&self.permission_name)?;
+        visit.call(&self.messages)?;
+        visit.call(&self.hooks)?;
+        visit.call(&self.facade)?;
+        if let Some(staged) = &self.staging {
+            visit.call(&staged.entries)?;
+            visit.call(&staged.callbacks)?;
+        }
+        Ok(())
+    }
+
     #[pyo3(signature=(func, command))]
     fn _builtin_command<'py>(
         slf: &Bound<'py, Self>,
         func: &Bound<'py, PyAny>,
         command: Option<&str>,
-    ) -> PyResult<Bound<'py, CommandHandler>> {
+    ) -> PyResult<Bound<'py, PyAny>> {
         CommandHandler::builtin(slf, func, command)
     }
 
@@ -707,7 +726,7 @@ impl Owner {
         slf: Bound<'py, Self>,
         options: &Bound<'py, PyDict>,
         function: Bound<'py, PyAny>,
-    ) -> PyResult<Py<CommandHandler>> {
+    ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
         let owner = slf.borrow();
         let mut priority: i32 = options
@@ -746,7 +765,10 @@ impl Owner {
         let name = top.and(expression.as_deref());
         let handler = CommandHandler::owned(&slf, &function, name)?;
         if let (Some(logical), Some(effective)) = (top, name) {
-            handler.borrow_mut().remember_parent(logical, effective);
+            CommandHandler::state(&handler)?
+                .expect("owned command")
+                .borrow_mut()
+                .remember_parent(logical, effective);
         }
         for kind in ["message", "edited"] {
             if kind == "edited" && flag(options, "ignore_edited", false)? {
@@ -1246,6 +1268,25 @@ impl Route {
 
 #[pymethods]
 impl Route {
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.callback)?;
+        visit.call(&self.client)?;
+        visit.call(&self.checker)?;
+        visit.call(&self.pyro_updates)?;
+        visit.call(&self.services)?;
+        visit.call(&self.active)?;
+        visit.call(&self.claims)?;
+        visit.call(&self.lock)?;
+        visit.call(&self.hooks)?;
+        visit.call(&self.messages)?;
+        visit.call(&self.options)?;
+        visit.call(&self.matcher)?;
+        for parameter in &self.parameters {
+            visit.call(&parameter.default_value)?;
+        }
+        Ok(())
+    }
+
     fn view<'py>(slf: Bound<'py, Self>, event: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
         let route = slf.borrow();

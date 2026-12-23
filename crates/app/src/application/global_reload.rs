@@ -201,7 +201,7 @@ impl Runtime {
         let mut uncertain = false;
         match self.try_global_reload_locked(&mut uncertain).await {
             Ok(true) => Ok(()),
-            Ok(false) => self.load_locked().await,
+            Ok(false) => self.publish_locked(super::Loading::HotReload).await,
             Err(error) => {
                 if uncertain {
                     if let Err(recovery) = self.load_locked().await {

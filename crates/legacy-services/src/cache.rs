@@ -20,6 +20,16 @@ struct Cached {
 
 #[pymethods]
 impl Cached {
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.function)?;
+        visit.call(&self.signature)?;
+        visit.call(&self.glue)?;
+        for (_, value) in self.entries.values() {
+            visit.call(value)?;
+        }
+        Ok(())
+    }
+
     #[pyo3(signature=(*args, **kwargs))]
     fn __call__<'py>(
         slf: &Bound<'py, Self>,

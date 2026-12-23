@@ -11,7 +11,7 @@ use tokio::time::{sleep, sleep_until, timeout, Instant};
 use crate::startup::Startup;
 use crate::wire::{Frame, Incoming, Reader};
 use crate::{
-    ClientError, DispatchResult, Invoker, ReconcileReceipt, RequestTiming, Timeouts,
+    ClientError, DispatchResult, Endpoints, Invoker, ReconcileReceipt, RequestTiming, Timeouts,
     MAX_DISPATCHES, MAX_RPCS, QUEUED_BYTES,
 };
 
@@ -21,6 +21,7 @@ const MAX_WRITES: usize = MAX_DISPATCHES + 2 * MAX_RPCS;
 const RPC_ID_WINDOW: usize = 1024;
 
 pub(crate) struct Request {
+    pub generation: Option<u64>,
     pub id: u64,
     pub frame: Frame,
     pub reply: Response,
@@ -29,6 +30,8 @@ pub(crate) struct Request {
 }
 
 struct Pending {
+    generation: Option<u64>,
+    generation_control: Option<bool>,
     reply: Response,
     deadline: Option<Instant>,
     heartbeat_timeout: Option<Duration>,
@@ -74,6 +77,8 @@ pub(crate) struct Worker {
     writes: VecDeque<Write>,
     reply_bytes: Arc<Semaphore>,
     invoke: Invoker,
+    endpoints: Endpoints,
+    hosted: bool,
     rpcs: JoinSet<Result<Frame, ClientError>>,
     // The host allocates increasing IDs. Allow reordering while retaining
     // bounded replay protection, including after an RPC is already complete.
@@ -83,7 +88,12 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    pub fn new(requests: mpsc::Receiver<Request>, invoke: Invoker, timeouts: Timeouts) -> Self {
+    pub fn new(
+        requests: mpsc::Receiver<Request>,
+        invoke: Invoker,
+        endpoints: Endpoints,
+        timeouts: Timeouts,
+    ) -> Self {
         Self {
             requests,
             pending: HashMap::new(),
@@ -92,6 +102,8 @@ impl Worker {
             // that the invoker has already performed.
             reply_bytes: Arc::new(Semaphore::new(QUEUED_BYTES)),
             invoke,
+            endpoints,
+            hosted: false,
             rpcs: JoinSet::new(),
             rpc_ids: BTreeSet::new(),
             retired_through: None,
@@ -148,6 +160,7 @@ impl Worker {
         let startup = timeout(self.timeouts.startup, output.read::<Startup>())
             .await
             .map_err(|_| ClientError::Timeout("startup"))??;
+        self.hosted = startup.generation_host_v1;
         ready
             .take()
             .expect("single handshake")
@@ -220,16 +233,27 @@ impl Worker {
             | RequestTiming::PluginReconcile(deadline, _) => {
                 (WriteKind::Callback(request.id), deadline, None)
             }
+            RequestTiming::Generation { deadline, .. } => {
+                (WriteKind::Callback(request.id), Some(deadline), None)
+            }
             RequestTiming::Lifecycle => (WriteKind::Callback(request.id), None, None),
             RequestTiming::Heartbeat(timeout) => (WriteKind::Ping(request.id), None, Some(timeout)),
         };
-        if matches!(kind, WriteKind::Callback(_)) && self.regular_queue_full() {
+        if matches!(kind, WriteKind::Callback(_))
+            && !matches!(request.timing, RequestTiming::Generation { .. })
+            && self.regular_queue_full()
+        {
             let _ = request.reply.send(Err(ClientError::Busy));
             return;
         }
         self.pending.insert(
             request.id,
             Pending {
+                generation: request.generation,
+                generation_control: match request.timing {
+                    RequestTiming::Generation { opening, .. } => Some(opening),
+                    _ => None,
+                },
                 reply: request.reply,
                 deadline,
                 heartbeat_timeout,
@@ -304,10 +328,25 @@ impl Worker {
 
     fn receive(&mut self, message: Incoming) -> Result<(), ClientError> {
         match message {
+            Incoming::GenerationExited { generation } => Err(ClientError::Transport(format!(
+                "plugin generation {generation} exited unexpectedly"
+            ))),
             Incoming::Ready => Err(ClientError::Protocol("duplicate ready frame".into())),
-            Incoming::Result { id, output } => self.complete(id, Ok(output)),
-            Incoming::Error { id, error } => self.complete(id, Err(ClientError::Remote(error))),
-            Incoming::Rpc { id, action } => {
+            Incoming::Result {
+                id,
+                generation,
+                output,
+            } => self.complete(id, generation, Ok(output)),
+            Incoming::Error {
+                id,
+                generation,
+                error,
+            } => self.complete(id, generation, Err(ClientError::Remote(error))),
+            Incoming::Rpc {
+                id,
+                generation,
+                action,
+            } => {
                 if self.retired_through.is_some_and(|last| id <= last) || !self.rpc_ids.insert(id) {
                     return Err(ClientError::Protocol(format!(
                         "duplicate or stale RPC ID {id}"
@@ -318,17 +357,29 @@ impl Worker {
                 }
                 if self.rpcs.len() >= MAX_RPCS {
                     let result = Err("too many concurrent worker RPCs".into());
-                    let frame = Frame::rpc_reply(id, result, &self.reply_bytes)?;
+                    let frame = Frame::rpc_reply(id, generation, result, &self.reply_bytes)?;
                     return self.enqueue_rpc(frame);
                 }
-                let invoke = self.invoke.clone();
+                let invoke = match (self.hosted, generation) {
+                    (false, None) => self.invoke.clone(),
+                    (true, Some(generation)) => self
+                        .endpoints
+                        .lock()
+                        .expect("generation endpoints")
+                        .get(&generation)
+                        .cloned()
+                        .ok_or_else(|| {
+                            ClientError::Protocol("RPC from unknown generation".into())
+                        })?,
+                    _ => return Err(ClientError::Protocol("unexpected RPC generation".into())),
+                };
                 let limit = self.timeouts.rpc;
                 let budget = self.reply_bytes.clone();
                 self.rpcs.spawn(async move {
                     let result = timeout(limit, invoke(action))
                         .await
                         .unwrap_or_else(|_| Err("worker RPC timed out; outcome unknown".into()));
-                    Frame::rpc_reply(id, result, &budget)
+                    Frame::rpc_reply(id, generation, result, &budget)
                 });
                 Ok(())
             }
@@ -338,13 +389,27 @@ impl Worker {
     fn complete(
         &mut self,
         id: u64,
+        generation: Option<u64>,
         result: Result<DispatchResult, ClientError>,
     ) -> Result<(), ClientError> {
-        let Some(entry) = self.pending.get(&id).filter(|entry| entry.sent) else {
+        let Some(entry) = self
+            .pending
+            .get(&id)
+            .filter(|entry| entry.sent && entry.generation == generation)
+        else {
             return Err(ClientError::Protocol(format!(
                 "unexpected request result ID {id}"
             )));
         };
+        if result.as_ref().is_ok_and(|out| {
+            out.generation_ready.is_some() != (entry.generation_control == Some(true))
+                || (entry.generation_control.is_some()
+                    && (!out.actions.is_empty() || out.stop || out.propagation.is_some()))
+        }) {
+            return Err(ClientError::Protocol(
+                "unexpected generation receipt".into(),
+            ));
+        }
         if result
             .as_ref()
             .is_ok_and(|output| output.unload.is_some() != entry.unload)

@@ -30,7 +30,7 @@ pub struct RegistrationSnapshot {
     pub issues: Vec<StartupIssue>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub(crate) struct Startup {
     #[serde(rename = "type", deserialize_with = "ready_tag")]
     _tag: (),
@@ -38,6 +38,8 @@ pub(crate) struct Startup {
     pub registrations: Vec<Registration>,
     #[serde(default)]
     pub reload_hooks: bool,
+    #[serde(default)]
+    pub generation_host_v1: bool,
     #[serde(default)]
     pub plugin_unload_v1: bool,
     #[serde(default)]

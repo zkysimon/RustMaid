@@ -203,6 +203,14 @@ struct Registration {
     endpoint: Py<PyAny>,
 }
 
+#[pymethods]
+impl Registration {
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.context)?;
+        visit.call(&self.endpoint)
+    }
+}
+
 const REGISTRATION: &str = "_pagermaid_console_route";
 
 fn register_dispatch(

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -16,12 +16,15 @@ use serde_json::{json, Value};
 use crate::packet_key::PacketKey;
 use crate::tl::{self, Dialect};
 
+pub(crate) mod generations;
 mod web_lifecycle;
 
 const MAX_FRAME: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Output {
+    next_rpc: Arc<Mutex<u64>>,
+    generation: Option<u64>,
     sender: mpsc::Sender<Option<Vec<u8>>>,
     thread: Arc<Mutex<Option<thread::JoinHandle<io::Result<()>>>>>,
 }
@@ -40,12 +43,26 @@ impl Output {
                 Ok(())
             })?;
         Ok(Self {
+            next_rpc: Arc::new(Mutex::new(1)),
+            generation: None,
             sender,
             thread: Arc::new(Mutex::new(Some(thread))),
         })
     }
 
-    fn emit(&self, frame: Value) -> PyResult<()> {
+    fn rpc_id(&self) -> PyResult<u64> {
+        let mut next = self.next_rpc.lock().expect("worker RPC counter");
+        let id = *next;
+        *next = id
+            .checked_add(1)
+            .ok_or_else(|| PyRuntimeError::new_err("RPC id overflow"))?;
+        Ok(id)
+    }
+
+    fn emit(&self, mut frame: Value) -> PyResult<()> {
+        if let Some(id) = self.generation {
+            frame["generation"] = id.into();
+        }
         let mut bytes = serde_json::to_vec(&frame).map_err(invalid)?;
         bytes.push(b'\n');
         if bytes.len() as u64 > MAX_FRAME {
@@ -222,9 +239,8 @@ type SyncReplies = Arc<Mutex<HashMap<u64, mpsc::SyncSender<serde_json::Map<Strin
 #[pyclass]
 pub struct Wire {
     root: PathBuf,
-    input: Option<File>,
+    input: Option<generations::Input>,
     output: Output,
-    next_rpc: u64,
     sync_replies: SyncReplies,
     views: VecDeque<(PacketKey, Py<PyDict>)>,
     peers: crate::peers::Peers,
@@ -326,13 +342,12 @@ impl Running {
 }
 
 impl Wire {
-    pub fn new(root: PathBuf, input: File, output: Output) -> Self {
+    fn new(root: PathBuf, input: generations::Input, output: Output) -> Self {
         Self {
             root,
             input: Some(input),
             output,
             running: None,
-            next_rpc: 1,
             sync_replies: Default::default(),
             views: VecDeque::new(),
             peers: Default::default(),
@@ -385,10 +400,7 @@ impl Wire {
             .running()?
             .event_loop
             .call_method0(py, "create_future")?;
-        let id = self.next_rpc;
-        self.next_rpc = id
-            .checked_add(1)
-            .ok_or_else(|| PyRuntimeError::new_err("RPC id overflow"))?;
+        let id = self.output.rpc_id()?;
         let registration = action.op == "pagermaid.registrations";
         self.output
             .emit(json!({"type":"rpc","id":id,"action":action}))?;
@@ -893,7 +905,12 @@ impl Wire {
     fn start(slf: &Bound<'_, Self>, bridge: Py<PyAny>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
         let root = slf.borrow().root.clone();
-        let staged = std::env::var("PAGERMAID_LEGACY_STAGED_RELOAD").as_deref() == Ok("1");
+        let staged = slf
+            .borrow()
+            .input
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("already started"))?
+            .staged();
         let runtime = pagermaid_legacy_facade::install(py, &root, bridge.bind(py))?;
         let (mut ready, routes) = registry(runtime.bind(py))?;
         let event_loop = py.import("asyncio")?.call_method0("get_running_loop")?;
@@ -956,7 +973,7 @@ impl Wire {
         if ready["issues"].as_array().is_some_and(Vec::is_empty) {
             ready.as_object_mut().unwrap().remove("issues");
         }
-        wire.output.emit(ready)?;
+        input.ready(&wire.output, ready)?;
         thread::Builder::new()
             .name("protocol-reader".into())
             .spawn(move || {
@@ -1087,6 +1104,9 @@ impl Wire {
         let Some(running) = &mut self.running else {
             return Ok(());
         };
+        if running.shutting_down {
+            return Ok(());
+        }
         running.shutting_down = true;
         running
             .bridge
@@ -1100,8 +1120,13 @@ impl Wire {
         if let Some(startup) = &running.startup {
             startup.call_method0(py, "cancel")?;
         }
-        for task in running.tasks.values() {
+        for (id, task) in &running.tasks {
             task.call_method0(py, "cancel")?;
+            // The physical connection stays open for other generations.
+            if self.output.generation.is_some() {
+                self.output
+                    .emit(json!({"type":"error","id":id,"error":"generation retired"}))?;
+            }
         }
         for (_, pending) in running.pending.drain() {
             pending.future.call_method0(py, "cancel")?;
@@ -1614,29 +1639,14 @@ fn completion(result: &Bound<'_, PyAny>) -> PyResult<Value> {
 }
 
 fn read_requests(
-    input: File,
+    input: generations::Input,
     output: &Output,
     event_loop: &Py<PyAny>,
     deliver: &Py<PyAny>,
     sync_replies: &SyncReplies,
 ) -> anyhow::Result<()> {
-    let mut reader = BufReader::new(input);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        if reader
-            .by_ref()
-            .take(MAX_FRAME + 1)
-            .read_until(b'\n', &mut line)?
-            == 0
-        {
-            return Ok(());
-        }
-        anyhow::ensure!(
-            line.len() as u64 <= MAX_FRAME,
-            "protocol frame exceeds 16 MiB"
-        );
-        anyhow::ensure!(line.last() == Some(&b'\n'), "unterminated protocol frame");
+    let mut stream = input.frames();
+    while let Some(line) = stream.next_frame()? {
         match serde_json::from_slice::<Request>(&line) {
             Ok(mut request) => {
                 if let Request::RpcResult { id, body } = &mut request {
@@ -1665,6 +1675,7 @@ fn read_requests(
             }
         }
     }
+    Ok(())
 }
 
 pub fn invalid(error: impl std::fmt::Display) -> PyErr {

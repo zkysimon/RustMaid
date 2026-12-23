@@ -48,6 +48,16 @@ pub struct Account {
 
 #[pymethods]
 impl Account {
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.wire)?;
+        visit.call(&self.pyro)?;
+        visit.call(&self.modify)?;
+        visit.call(&self.owner_loop)?;
+        visit.call(&self.lock)?;
+        visit.call(&self.disconnected)?;
+        Ok(())
+    }
+
     #[getter]
     fn active(&self) -> bool {
         self.connected && self.authorized && self.initialized
@@ -135,6 +145,12 @@ struct Method {
 
 #[pymethods]
 impl Method {
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.control)?;
+        visit.call(&self.signature)?;
+        Ok(())
+    }
+
     #[getter]
     fn lock(&self, py: Python<'_>) -> Py<PyAny> {
         self.control.borrow(py).lock.clone_ref(py)

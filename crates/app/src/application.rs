@@ -56,6 +56,7 @@ pub trait Login: Send + Sync {
 
 enum Loading {
     Initial,
+    HotReload,
     Strict,
     Repair {
         previous: Vec<Value>,
@@ -267,7 +268,7 @@ impl Runtime {
 
     pub async fn reload(&self) -> Result<()> {
         let _guard = self.reload_lock.lock().await;
-        self.load_locked().await
+        self.publish_locked(Loading::HotReload).await
     }
 
     pub async fn start_plugins(&self) -> Result<()> {
@@ -319,7 +320,7 @@ impl Runtime {
             .as_ref()
             .filter(|generation| generation.extensions.has_live_worker())
             .cloned();
-        let startup = if let Some(predecessor) = predecessor {
+        let startup = if let Some(predecessor) = &predecessor {
             predecessor
                 .extensions
                 .reload_phase(ReloadPhase::ReloadPre)
@@ -330,7 +331,7 @@ impl Runtime {
             WorkerStartup::Initial
         };
         let proof_before = global_reload::proof(self.root(), false).await;
-        let partial = !matches!(mode, Loading::Strict);
+        let partial = matches!(mode, Loading::Initial | Loading::Repair { .. });
         let worker = if self.instance.has_legacy_plugins()? {
             match self.instance.worker(self.explicit_worker.as_deref()) {
                 Ok(path) => Some(path),
@@ -349,7 +350,13 @@ impl Runtime {
             runtime: self.identity.clone(),
             account: self.transport.clone(),
         }));
-        let extensions = if partial {
+        let reuse = predecessor.filter(|_| matches!(mode, Loading::HotReload));
+        let extensions = if let Some(previous) = reuse {
+            previous
+                .extensions
+                .reload(self.root(), worker.as_deref(), endpoint)
+                .await?
+        } else if partial {
             Extensions::load_initial(self.root(), worker.as_deref(), endpoint, startup).await?
         } else {
             Extensions::load(self.root(), worker.as_deref(), endpoint, startup).await?
@@ -1236,6 +1243,12 @@ async def observe(client, message):
             }))?)
         };
         let original = runtime.generation().await?;
+        // A global discovery error can precede a candidate's ready frame.
+        let dialects = root.path().join("data/plugin_dialects.json");
+        fs::write(&dialects, "{")?;
+        assert!(runtime.reload().await.is_err());
+        fs::remove_file(dialects)?;
+        assert!(Arc::ptr_eq(&original, &runtime.generation().await?));
         let broken = plugins.join("broken.py");
         fs::write(&broken, "raise RuntimeError('invalid candidate')")?;
         assert!(runtime.reload().await.is_err());
@@ -1261,6 +1274,7 @@ async def observe(client, message):
                 "loaded",
                 "startup",
                 "pre",
+                "pre",
                 "still active",
                 "pre",
                 "loaded",
@@ -1270,11 +1284,21 @@ async def observe(client, message):
                 "recovered"
             ]
         );
-        assert!(entries[..5].iter().all(|(pid, _)| *pid == entries[0].0));
-        assert_ne!(entries[4].0, entries[5].0);
-        assert_eq!(entries[6].0, entries[0].0);
-        assert_ne!(entries[5].0, entries[7].0);
-        assert!(entries[7..].iter().all(|(pid, _)| *pid == entries[7].0));
+        let resumed = phases.iter().position(|phase| *phase == "resumed").unwrap();
+        assert!(
+            entries[..=resumed]
+                .iter()
+                .all(|(pid, _)| *pid == entries[0].0),
+            "hot reload restarted the interpreter"
+        );
+        let recovered = entries.last().unwrap().0;
+        assert_ne!(
+            recovered, entries[0].0,
+            "watchdog did not replace the crashed worker"
+        );
+        assert!(entries[resumed + 1..]
+            .iter()
+            .all(|(pid, _)| *pid == recovered));
         Ok(())
     }
 

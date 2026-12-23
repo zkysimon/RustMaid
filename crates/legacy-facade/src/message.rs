@@ -141,6 +141,14 @@ impl MessageApi {
 
 #[pymethods]
 impl MessageApi {
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.event_type)?;
+        visit.call(&self.sudo_list)?;
+        visit.call(&self.helpers)?;
+        visit.call(&self.author_required)?;
+        Ok(())
+    }
+
     fn edit<'py>(
         slf: &Bound<'py, Self>,
         message: &Bound<'py, PyAny>,

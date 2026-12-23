@@ -19,6 +19,7 @@ pub fn run(root: &Path) {
     .then(|| worker_lock(root));
     let mut input = io::stdin().lock();
     match mode.as_str() {
+        "generation-endpoints" => generation_endpoints(&mut input),
         "delay" => thread::sleep(Duration::from_secs(30)),
         "ready-file" => {
             let mut frame = fs::File::open(root.join("ready.json")).unwrap();
@@ -475,6 +476,59 @@ fn packet_deliveries(input: &mut impl BufRead) {
                 json!({"type":"result","id":frame["id"],"actions":[],"stop":frame["handler"] == "0"}),
             );
         }
+    }
+}
+
+fn generation_endpoints(input: &mut impl BufRead) {
+    send(json!({"type":"ready","registrations":[],"generation_host_v1":true}));
+    let mut generations = Vec::new();
+    for staged in [false, true] {
+        let open = line(input);
+        assert_eq!(open["type"], "open_generation");
+        assert_eq!(open["staged"], staged);
+        generations.push(open["target"].as_u64().unwrap());
+        send(
+            json!({"type":"result","id":open["id"],"actions":[],"stop":false,
+            "generation_ready":{"type":"ready","registrations":[]}}),
+        );
+    }
+    assert_ne!(generations[0], generations[1]);
+    let calls = [line(input), line(input)];
+    for call in calls.iter().rev() {
+        assert_eq!(call["type"], "dispatch");
+        send(
+            json!({"type":"rpc","id":call["id"],"generation":call["generation"],
+            "action":{"op":"send","chat_id":42,"text":"endpoint probe"}}),
+        );
+    }
+    for _ in &calls {
+        let reply = line(input);
+        assert_eq!(reply["type"], "rpc_result");
+        let call = calls.iter().find(|c| c["id"] == reply["id"]).unwrap();
+        assert_eq!(reply["generation"], call["generation"]);
+        let expected = if call["generation"] == generations[0] {
+            "old"
+        } else {
+            "new"
+        };
+        assert_eq!(reply["value"], expected);
+        send(
+            json!({"type":"result","id":call["id"],"generation":call["generation"],"actions":[],"stop":false}),
+        );
+    }
+    for (index, target) in generations.into_iter().enumerate() {
+        if index == 1 {
+            let ping = line(input);
+            assert_eq!(ping["type"], "ping");
+            assert_eq!(ping["generation"], target);
+            send(
+                json!({"type":"result","id":ping["id"],"generation":target,"actions":[],"stop":false}),
+            );
+        }
+        let close = line(input);
+        assert_eq!(close["type"], "close_generation");
+        assert_eq!(close["target"], target);
+        send(json!({"type":"result","id":close["id"],"actions":[],"stop":false}));
     }
 }
 

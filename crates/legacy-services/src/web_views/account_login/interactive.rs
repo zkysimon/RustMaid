@@ -158,6 +158,14 @@ fn read<'py>(
 
 #[pymethods]
 impl Interactive {
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.sdk)?;
+        visit.call(&self.bridge)?;
+        visit.call(&self.config)?;
+        visit.call(&self.console)?;
+        visit.call(&self.lock)
+    }
+
     /// Read from the explicitly bound login_console.read(prompt, *, hide) coroutine.
     #[pyo3(signature = (prompt="", *, hide=false, r#loop=None), text_signature = "($self, prompt='', *, hide=False, loop=None)")]
     fn ainput<'py>(

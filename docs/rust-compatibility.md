@@ -415,9 +415,8 @@ The upstream [Pyro command](https://github.com/TeamPGM/PagerMaid-Pyro/blob/35fff
 and [Modify command](https://github.com/TeamPGM/PagerMaid-Modify/blob/96b7e623bb036e7f193debd30c85d6c8b2a8aaf0/pagermaid/modules/reload.py)
 both call their full `reload_all()` helper without reading a plugin-name
 argument. RustMaid restores that **standalone, no-argument command**; the
-targeted form is an extension. The implementation of global replacement
-is different: RustMaid may replace the compatibility worker rather than
-re-import modules into the same Python interpreter.
+targeted form is an extension. A compatible running Legacy Worker can import a
+fresh plugin generation in the same interpreter.
 
 The Rust parent owns a reversible package change and validates the new routes
 before accepting it. With a supporting Legacy Worker, eligible single-file
@@ -452,19 +451,29 @@ scopes, validates the whole routing table, and swaps it together. Even unchanged
 handlers get fresh identities. A stale callback never starts running the new
 plugin by mistake.
 
-The optimization is not a sandbox and not a generic Python hot-reload promise.
-User startup/shutdown hooks, schedulers or raw callbacks, in-flight operations,
-opaque ownership, changed configuration/provenance, mixed native packages or
-an older worker can require the existing complete generation replacement. In
-that case RustMaid keeps the ordinary pre/activation/post lifecycle; it does
-not skip hooks to make a benchmark look faster. Faulty candidates are not
-reported as successful reloads. Neither path restarts the Telegram application.
+For other inventories, the app builds a complete replacement generation. Current
+app/worker pairs share the running interpreter for explicit reloads, including
+the full fallback of a named reload and the SDK's `await reload_all()`. Packages,
+hooks, scheduled jobs and mixed native/Python inventories use normal discovery.
+Reload-pre runs before import. The app validates the new table and awaits
+load-success before publication. Packets already in progress keep their old SDK
+clients and RPC endpoint until they finish. Retirement cancels that generation's
+asyncio tasks, runs its shutdown hooks, and closes its loop and storage.
 
-To measure the real command locally against an older binary, run
-`rust-tests/bench/global-reload.py` with each pinned app/worker pair and the same
-SDK installation. It checks all 4/28 commands after every reload, discards one
-warm-up, and reports all seven timed samples. The synthetic bounded listeners
-are **not** representative of plugins with background jobs.
+Each full generation has a dedicated asyncio thread. Imported third-party
+libraries and process-wide Python state survive reload. Plugins that allocate
+their own threads or process-global resources should release them in their
+lifecycle hooks. For plugins that require Python's main thread (for example,
+to install OS signal handlers), start the app with
+`PAGERMAID_LEGACY_GENERATIONS=0` to select the single-generation worker.
+Older workers, forced process retirement and crash recovery also use a fresh
+process. Package installation/removal retains its own activation policy.
+
+To time the routed command with actual hooks, run
+`python rust-tests/bench/global-reload.py APP WORKER --lifecycle`.
+The replay checks every command, verifies hook order, records each worker PID
+and times the interval between callbacks around the final acknowledgement.
+Omit `--lifecycle` to measure the bounded-listener path.
 
 A full worker replacement still validates Python syntax and encoding before
 running plugin bodies. If every enabled entry in that batch is a single file

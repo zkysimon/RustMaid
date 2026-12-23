@@ -605,7 +605,7 @@ pub(crate) fn failed_callable(
     let method = py.import("types")?.getattr("MethodType")?;
     let partial = py.import("functools")?.getattr("partial")?;
     for _ in 0..16 {
-        if let Ok(handler) = target.downcast::<CommandHandler>() {
+        if let Some(handler) = CommandHandler::state(&target)? {
             return Ok(failed_scopes.contains(&handler.borrow().owner_key()));
         }
         if target.is_instance_of::<PyFunction>() {

@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 const MODULE: &str = "pagermaid.enums.command";
 
-#[pyclass(subclass, name = "_CommandHandler", module = "pagermaid.enums.command")]
+#[pyclass]
 pub(crate) struct CommandHandler {
     owner: Option<Py<Owner>>,
     // The public parent name is the spelling at decoration. The native router
@@ -42,30 +42,98 @@ pub(crate) fn calling_owner(py: Python<'_>) -> PyResult<Option<Py<Owner>>> {
 
 #[pymethods]
 impl CommandHandler {
-    #[new]
-    #[pyo3(signature=(*args, **kwargs))]
-    fn new(args: &Bound<'_, PyTuple>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-        // The constructor belongs to the calling plugin even when the callback
-        // was imported from a peer. Host-side callers can use callback globals.
-        let mut owner = calling_owner(args.py())?;
-        if owner.is_none() {
-            let func = if args.is_empty() {
-                kwargs.map(|kw| kw.get_item("func")).transpose()?.flatten()
-            } else {
-                Some(args.get_item(0)?)
-            };
-            if let Some(f) = func.and_then(|v| v.downcast_into::<PyFunction>().ok()) {
-                owner = globals_owner(f.getattr("__globals__")?.downcast::<PyDict>()?)?;
-            }
-        }
-        Ok(Self {
-            owner,
-            renamed_parent: None,
-        })
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.owner)?;
+        Ok(())
     }
 }
 
+// Keep the native ownership record in a Python slot. On the supported PyO3
+// version, deallocating instances of a Python subclass of a native pyclass
+// retains the heap subtype, and hence its generation's SDK/module graph.
+// Ordinary Python subclasses own their lifetime; the slot remains Rust-only.
+struct HandlerLayout {
+    base: Py<PyType>,
+    state: Py<PyAny>,
+}
+
+fn layout(py: Python<'_>) -> PyResult<&HandlerLayout> {
+    static LAYOUT: pyo3::sync::GILOnceCell<HandlerLayout> = pyo3::sync::GILOnceCell::new();
+    LAYOUT.get_or_try_init(py, || {
+        let attrs = PyDict::new(py);
+        attrs.set_item("__module__", MODULE)?;
+        attrs.set_item("__slots__", ("_state",))?;
+        attrs.set_item(
+            "__new__",
+            py.import("builtins")?
+                .call_method1("staticmethod", (wrap_pyfunction!(new_handler, py)?,))?,
+        )?;
+        let base = py
+            .get_type::<PyType>()
+            .call1(("_CommandHandler", PyTuple::empty(py), attrs))?
+            .downcast_into::<PyType>()?;
+        let state = base.getattr("_state")?;
+        base.delattr("_state")?;
+        Ok(HandlerLayout {
+            base: base.unbind(),
+            state: state.unbind(),
+        })
+    })
+}
+
+#[pyfunction(signature=(cls, /, *args, **kwargs))]
+fn new_handler<'py>(
+    cls: &Bound<'py, PyType>,
+    args: &Bound<'py, PyTuple>,
+    kwargs: Option<&Bound<'py, PyDict>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    // The constructor belongs to the calling plugin even when the callback
+    // was imported from a peer. Host-side callers can use callback globals.
+    let mut owner = calling_owner(args.py())?;
+    if owner.is_none() {
+        let func = if args.is_empty() {
+            kwargs.map(|kw| kw.get_item("func")).transpose()?.flatten()
+        } else {
+            Some(args.get_item(0)?)
+        };
+        if let Some(f) = func.and_then(|v| v.downcast_into::<PyFunction>().ok()) {
+            owner = globals_owner(f.getattr("__globals__")?.downcast::<PyDict>()?)?;
+        }
+    }
+    let py = cls.py();
+    let instance = py
+        .import("builtins")?
+        .getattr("object")?
+        .call_method1("__new__", (cls,))?;
+    let state = Bound::new(
+        py,
+        CommandHandler {
+            owner,
+            renamed_parent: None,
+        },
+    )?;
+    layout(py)?
+        .state
+        .call_method1(py, "__set__", (&instance, state))?;
+    Ok(instance)
+}
+
 impl CommandHandler {
+    pub(crate) fn state<'py>(instance: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, Self>>> {
+        let py = instance.py();
+        let layout = layout(py)?;
+        if !instance.get_type().is_subclass(layout.base.bind(py))? {
+            return Ok(None);
+        }
+        Ok(Some(
+            layout
+                .state
+                .bind(py)
+                .call_method1("__get__", (instance,))?
+                .downcast_into::<Self>()?,
+        ))
+    }
+
     pub(super) fn remember_parent(&mut self, logical: &str, effective: &str) {
         if logical != effective {
             self.renamed_parent = Some((effective.into(), logical.into()));
@@ -82,14 +150,17 @@ impl CommandHandler {
         owner: &Bound<'py, Owner>,
         func: &Bound<'py, PyAny>,
         command: Option<&str>,
-    ) -> PyResult<Bound<'py, Self>> {
+    ) -> PyResult<Bound<'py, PyAny>> {
         let ty = owner
             .borrow()
             .commands
             .bind(owner.py())
             .getattr("CommandHandler")?;
-        let handler = ty.call1((func, command))?.downcast_into::<Self>()?;
-        handler.borrow_mut().owner = Some(owner.clone().unbind());
+        let handler = ty.call1((func, command))?;
+        Self::state(&handler)?
+            .ok_or_else(|| PyTypeError::new_err("invalid command handler"))?
+            .borrow_mut()
+            .owner = Some(owner.clone().unbind());
         Ok(handler)
     }
 
@@ -97,7 +168,7 @@ impl CommandHandler {
         owner: &Bound<'py, Owner>,
         func: &Bound<'py, PyAny>,
         command: Option<&str>,
-    ) -> PyResult<Bound<'py, Self>> {
+    ) -> PyResult<Bound<'py, PyAny>> {
         let handler = Self::owned(owner, func, command)?;
         // Modify publishes undecorated command views. Pyro publishes the
         // initialized SDK entrypoint, including its per-callback attributes.
@@ -114,7 +185,10 @@ impl CommandHandler {
     pub(super) fn route_callback<'py>(func: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
         let mut callback = func.clone();
         let mut seen = HashSet::new();
-        while callback.is_instance_of::<Self>() {
+        while callback
+            .get_type()
+            .is_subclass(layout(func.py())?.base.bind(func.py()))?
+        {
             if !seen.insert(callback.as_ptr() as usize) {
                 return Err(PyValueError::new_err("cyclic CommandHandler callback"));
             }
@@ -187,9 +261,11 @@ impl CommandHandler {
         handler.setattr("__qualname__", "CommandHandler.handler")?;
         handler.setattr("__name__", "handler")?;
         attrs.set_item("handler", handler)?;
-        let ty =
-            py.get_type::<PyType>()
-                .call1(("CommandHandler", (py.get_type::<Self>(),), attrs))?;
+        let ty = py.get_type::<PyType>().call1((
+            "CommandHandler",
+            (layout(py)?.base.bind(py),),
+            attrs,
+        ))?;
         shared.set_item(key, &ty)?;
         module.setattr("CommandHandler", ty)
     }
@@ -277,7 +353,7 @@ fn initialize(
 // dispatch lease. Retire only commands whose callables never escaped after
 // registration; ordinary in-import self-access by the standard listener is safe.
 fn guard_direct_access(instance: &Bound<'_, PyAny>, invoked: bool) -> PyResult<()> {
-    if let Ok(handler) = instance.downcast::<CommandHandler>() {
+    if let Some(handler) = CommandHandler::state(instance)? {
         if let Some(owner) = &handler.borrow().owner {
             let owner = owner.borrow(instance.py());
             if owner.retired.load(std::sync::atomic::Ordering::Relaxed) {
@@ -328,11 +404,9 @@ fn get_handler<'py>(instance: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>>
 fn scope<'py>(
     fallback: &Bound<'py, PyModule>,
     instance: &Bound<'py, PyAny>,
-) -> Bound<'py, PyModule> {
+) -> PyResult<Bound<'py, PyModule>> {
     let py = fallback.py();
-    instance
-        .downcast::<CommandHandler>()
-        .ok()
+    Ok(CommandHandler::state(instance)?
         .and_then(|handler| {
             handler
                 .borrow()
@@ -340,7 +414,7 @@ fn scope<'py>(
                 .as_ref()
                 .map(|o| o.borrow(py).commands.bind(py).clone())
         })
-        .unwrap_or_else(|| fallback.clone())
+        .unwrap_or_else(|| fallback.clone()))
 }
 
 fn invoke<'py>(
@@ -352,7 +426,7 @@ fn invoke<'py>(
     let py = module.py();
     guard_direct_access(instance, true)?;
     let function = instance.call_method0("func")?;
-    let module = scope(module, instance);
+    let module = scope(module, instance)?;
     let data = module.call_method1("inject", (message, &function))?;
     let helpers = module.getattr("_command_helpers")?;
     let result = if data.is_truthy()? {
@@ -434,7 +508,7 @@ fn decorate<'py>(
         ));
     }
     let mut parent = instance.getattr("_pgp_command__")?;
-    if let Ok(handler) = instance.downcast::<CommandHandler>() {
+    if let Some(handler) = CommandHandler::state(instance)? {
         if let Some((effective, logical)) = &handler.borrow().renamed_parent {
             if parent.eq(effective)? {
                 let target = listener
@@ -486,7 +560,7 @@ fn sub_command<'py>(
     if modify || !marker.is_none() {
         builtins.call_method1("setattr", (&raw, marker, true))?;
     }
-    let module = scope(module, instance);
+    let module = scope(module, instance)?;
     let listener = module.getattr("_listener")?.call0()?.getattr("listener")?;
     let factory = py.import("functools")?.call_method1(
         "partial",
@@ -534,7 +608,7 @@ fn propagated(result: &Bound<'_, PyAny>, telethon: bool) -> PyResult<()> {
 #[pyclass]
 struct RawInvocation {
     route: Py<Route>,
-    command: Py<CommandHandler>,
+    command: Py<PyAny>,
     client: Option<Py<PyAny>>,
     attributes: Py<PyDict>,
 }
@@ -582,13 +656,18 @@ impl RawInvocation {
 fn dispatch_raw<'py>(
     glue: &Bound<'py, PyAny>,
     registration_ref: &Bound<'py, PyAny>,
-    command: Py<CommandHandler>,
+    command: Py<PyAny>,
     attributes: Py<PyDict>,
     event: &Bound<'py, PyAny>,
     client: &Bound<'py, PyTuple>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = event.py();
-    guard_direct_access(command.bind(py).as_any(), true)?;
+    if CommandHandler::state(command.bind(py))?.is_none() {
+        return Err(PyTypeError::new_err(
+            "expected a registered command handler",
+        ));
+    }
+    guard_direct_access(command.bind(py), true)?;
     let route = registration_ref
         .call0()?
         .downcast_into::<Route>()
@@ -615,7 +694,7 @@ fn dispatch_raw<'py>(
 }
 
 pub(super) fn set_registered_handler(
-    handler: &Bound<'_, CommandHandler>,
+    handler: &Bound<'_, PyAny>,
     route: &Bound<'_, Route>,
     owner: &Owner,
 ) -> PyResult<()> {

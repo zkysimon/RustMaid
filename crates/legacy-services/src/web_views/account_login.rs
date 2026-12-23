@@ -39,6 +39,10 @@ impl AccountViews {
 
 #[pymethods]
 impl AccountViews {
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.management)
+    }
+
     fn web_login_qrcode<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.management
             .get()

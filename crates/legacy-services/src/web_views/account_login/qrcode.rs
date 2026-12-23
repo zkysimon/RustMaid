@@ -64,6 +64,13 @@ impl LoginSdk {
 
 #[pymethods]
 impl LoginSdk {
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.client)?;
+        visit.call(&self.views)?;
+        visit.call(&self.glue)?;
+        visit.call(&self.errors)
+    }
+
     fn passkey_options<'py>(
         slf: &Bound<'py, Self>,
         model: &Bound<'py, PyAny>,

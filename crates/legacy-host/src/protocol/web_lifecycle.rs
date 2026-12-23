@@ -37,10 +37,7 @@ impl Wire {
         let (id, replies) = {
             let mut wire = slf.borrow_mut();
             let count = wire.running()?.pending.len();
-            let id = wire.next_rpc;
-            wire.next_rpc = id
-                .checked_add(1)
-                .ok_or_else(|| PyRuntimeError::new_err("RPC id overflow"))?;
+            let id = wire.output.rpc_id()?;
             let replies = wire.sync_replies.clone();
             {
                 let mut pending = replies.lock().unwrap_or_else(|e| e.into_inner());

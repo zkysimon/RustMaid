@@ -306,6 +306,12 @@ impl Binding {
 
 #[pymethods]
 impl Binding {
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.bridge)?;
+        visit.call(&self.glue)?;
+        visit.call(&self.finish)
+    }
+
     fn message<'py>(&self, message: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
         self.invoke(message)
     }

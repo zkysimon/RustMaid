@@ -104,6 +104,29 @@ success. A declined commit makes no live change; a lost/malformed commit
 receipt retires the worker. No global reload capability is exposed to
 Python plugins or worker-to-parent RPCs.
 
+### Resident interpreter
+
+The app requests the resident protocol with `PAGERMAID_LEGACY_GENERATIONS=1`.
+The supervisor's initial `ready` then advertises `generation_host_v1` and an
+empty table. A parent-only `open_generation` frame carries a request `id`, a
+fresh numeric `target` and a boolean `staged`. Its correlated result wraps the
+ordinary worker handshake in `generation_ready`. The parent validates that
+table before publication. A staging error is a correlated error.
+
+For that logical worker, dispatch, observation, lifecycle, reconciliation,
+RPC and their replies carry `generation: target`. Request IDs and RPC IDs
+each have a process-wide sequence. Every generation has its own SDK clients,
+asyncio loop and parent RPC endpoint. The parent keeps an old generation
+available to already admitted packets. A parent-only `close_generation`
+request names its `target` and receives an empty result once shutdown finishes.
+EOF closes all generations. An unexpected `generation_exited` frame or a
+transport failure triggers the supervisor's ordinary recovery. The protocol
+uses the existing private pipes on both Linux and Windows.
+
+Direct invocations without negotiation use the original single-generation
+protocol. Set `PAGERMAID_LEGACY_GENERATIONS=0` on the app to use it with
+plugins that need Python's main thread.
+
 ## Plugin loading
 
 A Pyro or Modify plugin can import `load_all` and `reload_all` from `pagermaid.common.reload`. Both are zero-argument coroutines returning `None`.

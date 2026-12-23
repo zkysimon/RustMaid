@@ -284,6 +284,13 @@ fn fields<'py>(data: &Bound<'py, PyDict>, names: &[&str]) -> PyResult<Bound<'py,
 
 #[pymethods]
 impl Management {
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.context)?;
+        visit.call(&self.bridge)?;
+        visit.call(&self.glue)?;
+        visit.call(&self.routed)
+    }
+
     /// Used by the router around one request. It does not authenticate the caller.
     fn bind(&self, request: &Bound<'_, PyAny>) -> PyResult<RequestScope> {
         let py = request.py();
