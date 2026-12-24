@@ -981,3 +981,20 @@ fn global_reconcile_fences_stale_plans_and_replaces_both_dialects() {
     }
     worker.close();
 }
+
+#[test]
+#[ignore = "requires the pinned SDKs and legacy services"]
+fn legacy_sdk_outgoing_formats_are_selected_before_sending() {
+    let (_root, mut worker, handler) = plugin_worker(
+        "default_format",
+        include_bytes!("fixtures/default_format.py"),
+    );
+    worker.send(
+        json!({"type":"dispatch","id":1,"plugin":"default_format","handler":handler,
+        "event":{"id":7,"chat_id":-123,"sender_id":42,"outgoing":true,"text":"format"}}),
+    );
+    let result = worker.receive();
+    assert_eq!(result["type"], "result", "{result}");
+    assert_eq!(result["stop"], true, "{result}");
+    worker.close();
+}

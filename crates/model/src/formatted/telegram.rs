@@ -13,6 +13,9 @@ impl TextEntity {
         Ok(match &self.style {
             TextStyle::Bold => types::MessageEntityBold { offset, length }.into(),
             TextStyle::Italic => types::MessageEntityItalic { offset, length }.into(),
+            TextStyle::Underline => types::MessageEntityUnderline { offset, length }.into(),
+            TextStyle::Strikethrough => types::MessageEntityStrike { offset, length }.into(),
+            TextStyle::Spoiler => types::MessageEntitySpoiler { offset, length }.into(),
             TextStyle::Code => types::MessageEntityCode { offset, length }.into(),
             TextStyle::Pre(language) => types::MessageEntityPre {
                 offset,

@@ -125,7 +125,7 @@ fn help_lists_and_details_style_only_the_intended_literal_fragments() -> Result<
     ] {
         assert_eq!(
             detail.text,
-            format!("{usage} {example}\n{required} plugins.search\n{description}")
+            format!("{usage} {example}\n{required} plugins.search\n📚 [read](https://example.org/) **literal**\n& more")
         );
         assert_eq!(detail.extra["no_webpage"], true);
         assert_spans(
@@ -135,6 +135,7 @@ fn help_lists_and_details_style_only_the_intended_literal_fragments() -> Result<
                 (Code, &example),
                 (Bold, &required),
                 (Code, "plugins.search"),
+                (Bold, "& more"),
             ],
         );
     }

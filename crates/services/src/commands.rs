@@ -1,3 +1,4 @@
+mod legacy_help;
 mod status;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -376,7 +377,11 @@ impl Context<'_> {
             let mut example = format!("{prefix}{name}");
             if !usage.is_empty() {
                 example.push(' ');
-                example.push_str(&usage);
+                if row.builtin {
+                    example.push_str(&usage);
+                } else {
+                    example.push_str(&legacy_help::placeholder_text(&usage));
+                }
             }
             let mut text = FormattedText::new();
             text.styled(
@@ -397,7 +402,11 @@ impl Context<'_> {
             );
             if !description.is_empty() {
                 text.push("\n");
-                text.push(&description);
+                if row.builtin {
+                    text.push(&description);
+                } else {
+                    legacy_help::append_description(&mut text, &description);
+                }
             }
             return text;
         }

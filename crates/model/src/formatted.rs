@@ -14,6 +14,10 @@ mod tests;
 pub enum TextStyle {
     Bold,
     Italic,
+    Underline,
+    #[serde(rename = "strikethrough")]
+    Strikethrough,
+    Spoiler,
     Code,
     Pre(#[serde(with = "pre_language")] String),
     TextLink(#[serde(with = "link_url")] String),

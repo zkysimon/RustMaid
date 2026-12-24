@@ -2265,8 +2265,10 @@ name = "pagermaid-model"
 version = "2.0.0-alpha.3"
 dependencies = [
  "grammers-tl-types",
+ "regex",
  "serde",
  "serde_json",
+ "url",
 ]
 
 [[package]]

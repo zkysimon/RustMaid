@@ -10,6 +10,7 @@ pub const VERSION: &str = match option_env!("RUSTMAID_RELEASE_VERSION") {
 };
 
 mod formatted;
+pub mod plugin_format;
 pub use formatted::{FormattedText, TextEntity, TextStyle};
 
 #[cfg(feature = "telegram-entities")]

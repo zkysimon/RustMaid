@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::tl::{self, Dialect};
 
+mod format;
 mod requests;
 pub(crate) mod session;
 
@@ -45,6 +46,7 @@ pub fn configure(
         .getattr("MemorySession")?
         .call0()?;
     let modify = modify_type.call1((session, 1, "managed"))?;
+    format::install(py, &adapters, &pyro, &modify)?;
     let event_loop = py.import("asyncio")?.call_method0("get_running_loop")?;
     pyro.setattr("_loop", &event_loop)?;
     modify.setattr("_loop", &event_loop)?;

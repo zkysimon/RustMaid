@@ -574,3 +574,51 @@ fn retired_component_state_survives_upgrade_and_normal_writes() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn plugin_help_emits_entities_for_markdown_not_html_or_raw_examples() -> Result<()> {
+    let dir = tempdir()?;
+    std::fs::write(dir.path().join("alias.json"), r#"{"openai":"ai"}"#)?;
+    let s = Services::open(dir.path())?;
+    for dialect in [Dialect::Modify, Dialect::Pyro] {
+        let mut row = Registration::command(dialect, "pgm_openai", "openai", "openai");
+        row.metadata
+            .insert("parameters".into(), "[问题] &lt;选项&gt;".into());
+        row.metadata.insert("description".into(), "🚀 **配置** __提示__\n`-ai set_api_key &lt;密钥&gt;`\n```x ** y\nz```\n<tag>literal</tag> 服务__a__b `unmatched".into());
+        for handler in ["help", "help_raw"] {
+            let a = &s.invoke_builtin(
+                &event(&format!("-{handler} ai"), true, 25, -900),
+                handler,
+                "ai",
+                std::slice::from_ref(&row),
+            )?[0];
+            let utf16: Vec<_> = a.text.encode_utf16().collect();
+            let ranges: Vec<_> = a.extra["entities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| {
+                    let i = e["offset"].as_u64().unwrap() as usize;
+                    let end = i + e["length"].as_u64().unwrap() as usize;
+                    (
+                        e["type"].as_str().unwrap(),
+                        String::from_utf16(&utf16[i..end]).unwrap(),
+                    )
+                })
+                .collect();
+            for (kind, text) in [
+                ("code", "-ai [问题] <选项>"),
+                ("bold", "配置"),
+                ("italic", "提示"),
+                ("code", "-ai set_api_key <密钥>"),
+                ("pre", "x ** y\nz"),
+            ] {
+                assert!(ranges.contains(&(kind, text.to_owned())), "{ranges:?}");
+            }
+            assert!(a.text.contains("<tag>literal</tag> 服务__a__b `unmatched"));
+            assert_eq!(a.extra["topic_id"], 9);
+            assert_eq!(a.message_id, Some(17));
+        }
+    }
+    Ok(())
+}
