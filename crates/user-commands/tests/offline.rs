@@ -64,6 +64,13 @@ fn translated_usage_separates_reply_context_from_text_arguments() -> Result<()> 
         for name in ["pfp", "del", "prune"] {
             assert_eq!(usage(name), "", "{code} {name}");
         }
+        for name in ["name", "username", "bio"] {
+            assert_eq!(
+                usage(name),
+                language.text(&format!("{name}_parameters"), ""),
+                "{code} {name}"
+            );
+        }
         for name in [
             "re",
             "selfprune",
@@ -1312,15 +1319,27 @@ async fn configured_bio_errors_and_prune_use_shipped_messages_in_the_triggering_
     for (name, bio, occupied, removed) in [
         (
             "en",
-            "Bio has been altered successfully.",
-            "Oops ~Username is taken.",
+            "Bio updated.",
+            "Error: Username is taken.",
             "deleted 0 / 0 messages.",
         ),
         (
             "zh-cn",
-            "公开情报设置成功啦 ~",
-            "出错了呜呜呜 ~道纹已存在。",
+            "个人简介已更新。",
+            "错误：用户名已被占用。",
             "删除了 0 / 0 条消息。",
+        ),
+        (
+            "zh-tw",
+            "已更新個人簡介。",
+            "錯誤！此使用者名稱已被使用。",
+            "刪除了 0 / 0 則訊息。",
+        ),
+        (
+            "ja",
+            "自己紹介を更新しました。",
+            "エラー：このユーザー名は使用されています。",
+            "削除済み： 0 / 0 件",
         ),
     ] {
         let lang = Catalog::load(root.path(), Some(name));
@@ -1373,14 +1392,14 @@ async fn profile_caption_localizes_labels_and_flags_without_translating_user_dat
             "en",
             "Profile",
             "First name: Ada",
-            "Group in common: 3",
+            "Groups in common: 3",
             "Verified: No",
         ),
         (
             "zh-cn",
             "用户简介",
             "名字: Ada",
-            "共同裙: 3",
+            "共同群组: 3",
             "官方认证: 否",
         ),
     ] {

@@ -189,8 +189,11 @@ impl Runtime {
                         }
                         Err(reason) => {
                             self.record(format!("resolve sudo reply: {reason:#}"));
+                            let db = self.builtins.services().clone();
+                            let language =
+                                tokio::task::spawn_blocking(move || db.language()).await??;
                             CallbackResult::handled(vec![
-                                event.response(SudoReplyRequired.to_string())
+                                event.response(SudoReplyRequired.message(&language))
                             ])
                         }
                     };

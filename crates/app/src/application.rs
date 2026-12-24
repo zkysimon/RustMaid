@@ -88,23 +88,12 @@ fn check_repair_issues(
     Ok(())
 }
 
-fn builtin_rows(language: &pagermaid_services::i18n::Catalog) -> Vec<Value> {
+pub(crate) fn builtin_rows(language: &pagermaid_services::i18n::Catalog) -> Vec<Value> {
     let mut registrations = Builtins::registrations_for(language);
     registrations.extend(crate::user_commands::registrations_for(language));
-    let mut apt_rows = apt::registrations();
-    for row in &mut apt_rows {
-        if row["handler"] == "reload" && row["parent"].is_null() {
-            row["description"] = language
-                .text(
-                    "reload_des",
-                    "Reload all plugins, or reload one installed plugin.",
-                )
-                .into();
-        }
-    }
-    registrations.extend(apt_rows);
-    registrations.extend(backup::registrations());
-    registrations.push(update::registration());
+    registrations.extend(apt::registrations(language));
+    registrations.extend(backup::registrations(language));
+    registrations.push(update::registration(language));
     registrations.extend(system::registrations(language));
     registrations
 }
@@ -197,6 +186,14 @@ impl Runtime {
 
     pub fn root(&self) -> &Path {
         &self.instance.root
+    }
+
+    pub(crate) async fn configured_language(&self) -> Option<String> {
+        let services = self.builtins.services().clone();
+        tokio::task::spawn_blocking(move || services.language_name())
+            .await
+            .ok()?
+            .ok()?
     }
 
     pub fn record(&self, message: impl AsRef<str>) {
@@ -1013,7 +1010,7 @@ fn inherit_topic(action: &mut Action, event: &Event) {
 
 pub async fn execute(instance: Instance, worker: Option<&Path>, command: Command) -> Result<()> {
     match command {
-        Command::Run | Command::CommandSnapshot | Command::Update { .. } => {
+        Command::Run(_) | Command::CommandSnapshot | Command::Update { .. } => {
             unreachable!("handled by the synchronous supervisor")
         }
         Command::Replay { events, responses } => {
@@ -1050,7 +1047,7 @@ pub async fn execute(instance: Instance, worker: Option<&Path>, command: Command
             println!("Restored {}", instance.root.display());
             Ok(())
         }
-        Command::Init => Err(anyhow!("initialization already handled by the entry point")),
+        Command::Init(_) => Err(anyhow!("initialization already handled by the entry point")),
     }
 }
 
@@ -1060,6 +1057,110 @@ mod identity_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_builtin_help_uses_the_selected_catalog() -> Result<()> {
+        use pagermaid_services::i18n::Catalog;
+        let root = tempfile::tempdir()?;
+        let defaults = builtin_rows(&Catalog::default());
+        for (code, source) in [
+            ("en", include_str!("../../../languages/built-in/en.yml")),
+            (
+                "zh-cn",
+                include_str!("../../../languages/built-in/zh-cn.yml"),
+            ),
+            (
+                "zh-tw",
+                include_str!("../../../languages/built-in/zh-tw.yml"),
+            ),
+            ("ja", include_str!("../../../languages/built-in/ja.yml")),
+        ] {
+            // Compare with the source directly so English fallback cannot hide a missing key.
+            let translations: Value = serde_yaml_ng::from_str(source)?;
+            let language = Catalog::load(root.path(), Some(code));
+            let rows = builtin_rows(&language);
+            assert_eq!(rows.len(), defaults.len());
+            let mut children = std::collections::BTreeMap::new();
+            for (row, default) in rows.iter().zip(&defaults) {
+                let Some(name) = row["command"].as_str() else {
+                    continue;
+                };
+                let description = row["description"].as_str().unwrap_or_default();
+                assert!(!description.trim().is_empty(), "{code}: {name}");
+                if let Some(parent) = row["parent"].as_str() {
+                    let key = format!("{parent}_{name}_des");
+                    assert_eq!(translations[&key], description, "{code}: {key}");
+                    let mut expected = default.clone();
+                    if code == "en" {
+                        assert_eq!(expected["description"], description, "{key}");
+                    } else {
+                        assert_ne!(expected["description"], description, "{code}: {key}");
+                    }
+                    // Localization must preserve the child order, handler and permission.
+                    expected["description"] = description.into();
+                    assert_eq!(row, &expected, "{code}: {key}");
+                    children.entry(parent).or_insert_with(Vec::new).push(name);
+                    continue;
+                }
+                let stem = match name {
+                    "selfprune" => "sp",
+                    "yourprune" => "yp",
+                    "sysinfo" => {
+                        assert!(description.contains(language.text("sysinfo_disk", "missing")));
+                        assert!(!description.contains("{fields}"));
+                        continue;
+                    }
+                    name => name,
+                };
+                assert_eq!(
+                    translations[format!("{stem}_des")],
+                    description,
+                    "{code}: {name}"
+                );
+                if name == "reload" {
+                    assert_eq!(row["parameters"], language.text("reload_parameters", ""));
+                }
+            }
+            assert_eq!(
+                children["apt"],
+                [
+                    "install", "remove", "status", "enable", "disable", "upload", "update",
+                    "search", "show", "list", "export", "move", "setting", "source",
+                ]
+            );
+            assert_eq!(
+                children["sudo"],
+                [
+                    "on", "off", "add", "remove", "list", "glist", "gaddu", "gdelu", "gaddp",
+                    "gdelp", "uaddp", "udelp", "grename",
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn custom_child_help_is_scoped_to_the_parent() -> Result<()> {
+        use pagermaid_services::i18n::Catalog;
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("languages");
+        std::fs::create_dir(&dir)?;
+        std::fs::write(
+            dir.join("custom.yml"),
+            "apt_list_des: 'Available packages'\nsudo_list_des: 'Members'\napt_source_des: 'Feeds'\n",
+        )?;
+        let rows = builtin_rows(&Catalog::load(root.path(), Some("custom")));
+        for (handler, description) in [
+            ("apt.list", "Available packages"),
+            ("sudo.list", "Members"),
+            ("apt_source", "Feeds"),
+            ("apt.remove", "Uninstall the specified plugin."),
+        ] {
+            let row = rows.iter().find(|r| r["handler"] == handler).unwrap();
+            assert_eq!(row["description"], description, "{handler}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn locale_generation_uses_one_fresh_consistent_snapshot() -> Result<()> {

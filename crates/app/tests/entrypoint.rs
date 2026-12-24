@@ -28,11 +28,99 @@ fn successful(output: Output) -> String {
 }
 
 #[test]
+fn initialization_uses_the_selected_locale_and_keeps_environment_credentials_private() {
+    for locale in ["zh-cn", "zh-tw", "en", "ja"] {
+        let root = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rustmaid"))
+            .arg("--root")
+            .arg(root.path())
+            .env("PGM_LANGUAGE", "en")
+            .env("API_HASH", "private-env-marker")
+            .env("WEB_SECRET_KEY", "private-env-marker")
+            .args(["init", "--non-interactive", "--language", locale])
+            .output()
+            .unwrap();
+        assert!(!successful(output).contains("private-env-marker"));
+        let path = root.path().join("data/config.yml");
+        let config = fs::read_to_string(&path).unwrap();
+        assert!(config.contains(&format!("application_language: \"{locale}\"")));
+        assert!(!config.contains("private-env-marker"));
+        successful(run(root.path(), &["init", "--language", "ja"]));
+        assert_eq!(config, fs::read_to_string(path).unwrap());
+    }
+}
+
+#[test]
+fn migration_is_opt_in_and_never_overlays_an_existing_instance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("PagerMaid old");
+    let target = tmp.path().join("new");
+    fs::create_dir_all(source.join("data")).unwrap();
+    fs::create_dir_all(source.join("plugins")).unwrap();
+    let config = "application_language: ja\napi_id: 12345\napi_hash: fixture-private-hash\n";
+    fs::write(source.join("config.yml"), config).unwrap();
+    fs::write(source.join("data/alias.json"), r#"{"ping":"pong"}"#).unwrap();
+    fs::write(
+        source.join("plugins/local.py"),
+        "raise AssertionError('must not run')",
+    )
+    .unwrap();
+
+    let migrate = |dest: &Path, flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rustmaid"))
+            .env_remove("STRING_SESSION")
+            .env_remove("BOT_TOKEN")
+            .env_remove("PGM_LANGUAGE")
+            .arg("--root")
+            .arg(dest)
+            .args(["init", "--non-interactive", "--migrate-from"])
+            .arg(&source)
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let output = successful(migrate(&target, &[]));
+    assert!(!output.contains("fixture-private-hash"));
+    assert_eq!(
+        fs::read_to_string(target.join("data/config.yml")).unwrap(),
+        config
+    );
+    assert!(target.join("data/alias.json").is_file());
+    assert!(target.join("plugins").is_dir());
+    assert!(!target.join("plugins/local.py").exists());
+    assert!(!migrate(&target, &["--with-plugins"]).status.success());
+    assert!(!target.join("plugins/local.py").exists());
+    let second = tmp.path().join("with-plugins");
+    successful(migrate(&second, &["--language", "zh-tw", "--with-plugins"]));
+    assert!(second.join("plugins/local.py").is_file());
+    let changed: serde_yaml_ng::Value =
+        serde_yaml_ng::from_slice(&fs::read(second.join("data/config.yml")).unwrap()).unwrap();
+    assert_eq!(changed["application_language"], "zh-tw");
+    assert_eq!(changed["api_id"], 12345);
+    assert_eq!(
+        fs::read_to_string(source.join("config.yml")).unwrap(),
+        config
+    );
+    assert!(!migrate(&source.join("nested"), &[]).status.success());
+    assert!(!source.join("nested").exists());
+    assert!(!source.join(".pagermaid-rust.lock").exists());
+    fs::write(source.join("data/config.yml"), "bad: [fixture-private-hash").unwrap();
+    let rejected = tmp.path().join("rejected");
+    let failed = migrate(&rejected, &[]);
+    assert!(!failed.status.success());
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("fixture-private-hash"));
+    assert!(!rejected.join("data/config.yml").exists());
+}
+
+#[test]
 fn init_can_be_run_twice_without_changing_configuration() {
     let root = tempfile::tempdir().unwrap();
     successful(run(root.path(), &["init"]));
     let path = root.path().join("data/config.yml");
     assert!(path.is_file());
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains("application_language: \"en\""));
     fs::write(&path, b"timezone: UTC\n").unwrap();
     successful(run(root.path(), &["init"]));
     assert_eq!(fs::read(&path).unwrap(), b"timezone: UTC\n");

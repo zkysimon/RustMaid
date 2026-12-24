@@ -2,7 +2,7 @@
 # Linux systemd installer for an already-built binary.
 set -euo pipefail
 source "$(dirname -- "$0")/install-common.sh"
-root=${PAGERMAID_ROOT:-$(release_dir)}
+root=${RUSTMAID_ROOT:-${PAGERMAID_ROOT:-$(release_dir)}}
 [[ $root == /* ]] || root=$PWD/$root
 enter_release
 if [[ $EUID -ne 0 ]]; then echo "Run the systemd installer as root." >&2; exit 1; fi
@@ -76,10 +76,10 @@ UNIT
     )
     systemctl daemon-reload
     systemctl enable "$unit"
-    if [[ $had_config == true ]]; then
+    if [[ $had_config == true || ( -t 0 && -t 1 ) ]]; then
         systemctl restart "$unit"
     else
-        printf 'Configure %s/data/config.yml, authorize in the foreground, then run systemctl start %s.\n' "$root" "$unit"
+        printf 'Run the installer from a terminal to sign in, then start %s.\n' "$unit"
     fi
 }
 
@@ -94,6 +94,18 @@ else
     exit 2
 fi
 [[ $action != 9 ]] || exit 0
+if [[ -z ${PAGERMAID_ROOT:-} && -z ${RUSTMAID_ROOT:-} &&
+      ! -f $root/data/config.yml && ! -f $root/config.yml ]]; then
+    installed=$(systemctl show --property=WorkingDirectory --value "$unit" 2>/dev/null || true)
+    if [[ $installed == /* && -f $installed/data/config.yml &&
+          -f /etc/systemd/system/$unit ]] &&
+       grep -Fqx 'Description=RustMaid Telegram userbot' "/etc/systemd/system/$unit"; then
+        root=$installed
+    elif [[ -z $installed && -t 0 && -t 1 && ( $action == install || $action == 1 ) ]]; then
+        root=$(choose_instance_directory) || exit 1
+        chown -h -- "${PAGERMAID_USER:-${SUDO_USER:-root}}" "$root"
+    fi
+fi
 # Upgrade the unit created by the previous installer for this instance.
 if [[ -z ${PAGERMAID_SERVICE:-} &&
       $(systemctl show --property=WorkingDirectory --value pagermaid.service 2>/dev/null) == "$root" ]]; then

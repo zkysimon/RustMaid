@@ -1,58 +1,157 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-language="">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Management · RustMaid</title>
+  <link rel="icon" href="/pagermaid/assets/mark.svg">
   <link rel="stylesheet" href="/pagermaid/assets/console.css">
   <script type="module" src="/pagermaid/assets/admin.js"></script>
 </head>
-<body>
-  <header><span class="brand">RustMaid</span><nav aria-label="Account"><a href="/web_login">Telegram login</a><a href="/web_login_passkey">Passkey login</a></nav></header>
-  <main class="console">
-    <h1>Management</h1>
-    <nav class="sections" aria-label="Console sections">
-      <a href="#overview">Overview</a><a href="#commands">Commands</a><a href="#aliases">Aliases</a><a href="#plugins">Plugins</a><a href="#groups">Groups</a><a href="#logs">Logs</a>
+<body class="console">
+  <aside>
+    <div class="mast">
+      <a class="brand" href="/admin"><img src="/pagermaid/assets/mark.svg" width="38" height="38" alt="">RustMaid</a>
+      <button type="button" id="menu" data-aria="menu" data-icon="menu" aria-controls="navigation" aria-expanded="false"></button>
+    </div>
+    <nav id="navigation" data-aria="menu">
+      <a href="#overview" data-icon="grid" data-i18n="overview"></a>
+      <a href="#commands" data-icon="terminal" data-i18n="commands"></a>
+      <a href="#aliases" data-icon="shuffle" data-i18n="aliases"></a>
+      <a href="#plugins" data-icon="box" data-i18n="plugins"></a>
+      <a href="#groups" data-icon="users" data-i18n="groups"></a>
+      <a href="#logs" data-icon="logs" data-i18n="logs"></a>
+      <div class="account-links">
+        <a href="/web_login" data-icon="plane" data-i18n="telegramLogin"></a>
+        <a href="/web_login_passkey" data-icon="key" data-i18n="passkeyLogin"></a>
+      </div>
     </nav>
+  </aside>
+  <main>
+    <header class="bar">
+      <h1 id="heading"></h1>
+      <label class="language" data-icon="globe"><select id="language" data-aria="language"></select><span data-icon="down"></span></label>
+      <button type="button" id="refresh" data-aria="refresh" data-icon="refresh"></button>
+    </header>
     <p role="status" id="notice"></p>
-    <section id="overview">
-      <h2>Status</h2><dl id="metrics"></dl>
-      <h2>Runtime health</h2><pre id="health"></pre>
-      <div class="actions"><button type="button" id="update">Update</button><button type="button" id="restart">Restart</button></div>
+    <section id="overview" hidden>
+      <div class="scene">
+        <h2 id="connection" data-i18n="loading"></h2>
+        <dl class="times">
+          <dt data-icon="clock" data-i18n="uptime"></dt><dd id="uptime">—</dd>
+          <dt data-icon="activity" data-i18n="lastUpdate"></dt><dd id="last-update">—</dd>
+        </dl>
+      </div>
+      <div class="overview-grid">
+        <div class="sheet">
+          <div class="bar"><h2 data-i18n="traffic"></h2><a href="#logs" data-i18n="viewLogs" data-icon="right"></a></div>
+          <div class="traffic">
+            <div class="chart">
+              <svg viewBox="0 0 120 120" aria-hidden="true">
+                <circle cx="60" cy="60" r="53"></circle>
+                <circle cx="60" cy="60" r="53" pathLength="100" id="done-arc"></circle>
+                <circle cx="60" cy="60" r="53" pathLength="100" id="active-arc"></circle>
+                <circle cx="60" cy="60" r="53" pathLength="100" id="failed-arc"></circle>
+              </svg>
+              <strong id="received">—</strong>
+              <span data-i18n="received"></span>
+            </div>
+            <dl class="stats">
+              <dt class="dot done" data-i18n="completed"></dt><dd id="done">—</dd>
+              <dt class="dot active" data-i18n="processing"></dt><dd id="active">—</dd>
+              <dt class="dot failed" data-i18n="failed"></dt><dd id="failed">—</dd>
+            </dl>
+          </div>
+        </div>
+        <div class="sheet">
+          <div class="bar"><h2 data-i18n="runtime"></h2><a href="#plugins" data-i18n="managePlugins" data-icon="right"></a></div>
+          <dl class="stats runtime">
+            <dt data-icon="box" data-i18n="installed"></dt><dd id="installed">—</dd>
+            <dt data-icon="refresh" data-i18n="reloads"></dt><dd id="reloads">—</dd>
+            <dt data-icon="cpu" data-i18n="recoveries"></dt><dd id="recoveries">—</dd>
+          </dl>
+        </div>
+      </div>
+      <div class="sheet" id="issues" hidden>
+        <h2 data-i18n="pluginErrors"></h2><div id="errors"></div>
+      </div>
+      <div class="sheet bar controls">
+        <h2>RustMaid <span id="version"></span></h2>
+        <div class="actions">
+          <button id="update" data-icon="download" data-i18n="update"></button>
+          <button id="restart" data-icon="power" data-i18n="restart"></button>
+        </div>
+      </div>
+      <details>
+        <summary data-i18n="raw"></summary>
+        <pre id="health"></pre>
+      </details>
     </section>
-    <section id="commands" hidden><h2>Commands</h2><div id="command-list"></div></section>
+    <section id="commands" class="sheet" hidden>
+      <div class="bar">
+        <label class="search" data-icon="search"><input type="search" id="filter" data-placeholder="filter" data-aria="filter"></label>
+        <output id="count"></output>
+      </div>
+      <div id="command-list"></div>
+    </section>
     <section id="aliases" hidden>
-      <h2>Command aliases</h2>
-      <form id="alias-form"><div id="alias-list"></div><div class="actions"><button type="button" id="add-alias">Add alias</button><button type="submit" id="save-aliases" disabled>Save aliases</button></div></form>
-      <form id="preview"><label>Test a message <input name="message" required></label><button>Preview</button><output id="preview-result"></output></form>
+      <form id="alias-form" class="sheet">
+        <div class="bar"><h2 data-i18n="mapping"></h2><button type="button" id="add-alias" data-icon="plus" data-i18n="addAlias" disabled></button></div>
+        <div id="alias-list"></div>
+        <p id="no-aliases" class="empty" data-i18n="noAliases" hidden></p>
+        <button class="primary" id="save-aliases" disabled data-i18n="saveAliases"></button>
+      </form>
+      <form id="preview" class="sheet">
+        <h2 data-i18n="test"></h2>
+        <div class="line">
+          <input name="message" data-aria="message" data-placeholder="message" required>
+          <button data-i18n="preview"></button>
+        </div>
+        <output id="preview-result"></output>
+      </form>
     </section>
     <section id="plugins" hidden>
-      <button type="button" id="reload">Reload plugins</button><h2>Local plugins</h2><div id="local-plugins"></div>
-      <h2>Plugin catalog</h2>
-      <form id="search-plugins"><label>Plugin name or pattern <input type="search" name="query"></label><button>Search</button></form>
-      <div id="remote-plugins"></div>
+      <div class="sheet">
+        <div class="bar"><h2 data-i18n="local"></h2><button type="button" id="reload" data-icon="refresh" data-i18n="reload"></button></div>
+        <div id="local-plugins"></div>
+      </div>
+      <div class="sheet">
+        <h2 data-i18n="catalog"></h2>
+        <form id="search-plugins" class="line">
+          <label class="search" data-icon="search"><input type="search" name="query" data-aria="pattern" data-placeholder="pattern"></label>
+          <button class="primary" data-i18n="search"></button>
+        </form>
+        <div id="remote-plugins"></div>
+      </div>
       <dialog id="plugin-details" aria-labelledby="plugin-title">
         <h2 id="plugin-title"></h2><dl id="plugin-fields"></dl>
-        <form method="dialog"><button>Close</button></form>
+        <form method="dialog"><button data-i18n="close"></button></form>
       </dialog>
       <dialog id="plugin-settings" aria-labelledby="settings-title">
         <h2 id="settings-title"></h2>
         <form id="plugin-setting"><fieldset id="setting-fields">
-          <label>Setting key <input name="key" required></label>
-          <label>Value <textarea name="value" rows="3" autocomplete="off" spellcheck="false"></textarea></label>
-          <div class="actions"><button value="read">Read</button><button value="set">Save</button><button value="unset">Unset</button></div>
+          <label><span data-i18n="key"></span><input name="key" required></label>
+          <label><span data-i18n="value"></span><textarea name="value" rows="3" autocomplete="off" spellcheck="false"></textarea></label>
+          <div class="actions"><button value="read" data-i18n="read"></button><button value="set" class="primary" data-i18n="save"></button><button value="unset" class="danger" data-i18n="unset"></button></div>
         </fieldset></form>
-        <p>Use a key that this plugin reads.</p><output id="setting-result" role="status"></output>
-        <form method="dialog"><button>Close</button></form>
+        <p data-i18n="settingNote"></p><output id="setting-result" role="status"></output>
+        <form method="dialog"><button data-i18n="close"></button></form>
       </dialog>
     </section>
-    <section id="groups" hidden>
-      <h2>Ignored groups</h2>
-      <form id="ignore-group"><label>Telegram group ID <input name="group" pattern="-?[0-9]+" required></label><button type="submit">Ignore group</button></form>
-      <div id="group-list"></div><button type="button" id="clear-groups">Clear ignored groups</button>
+    <section id="groups" class="sheet" hidden>
+      <form id="ignore-group" class="line">
+        <input name="group" data-aria="groupId" data-placeholder="groupId" pattern="-?[0-9]+" required>
+        <button class="primary" data-icon="plus" data-i18n="ignore"></button>
+      </form>
+      <div id="group-list"></div>
+      <button type="button" id="clear-groups" class="danger" data-i18n="clear" disabled></button>
     </section>
-    <section id="logs" hidden>
-      <h2>Application log</h2><form id="tail"><label>Last lines <input type="number" name="num" value="100" min="1" max="1000" required></label><button>Refresh</button></form><pre id="log"></pre>
+    <section id="logs" class="sheet" hidden>
+      <form id="tail" class="actions">
+        <label><span data-i18n="lines"></span> <input type="number" name="num" value="100" min="1" max="1000" required></label>
+        <button data-icon="refresh" data-i18n="refresh"></button>
+      </form>
+      <pre id="log" tabindex="0"></pre>
     </section>
   </main>
 </body>

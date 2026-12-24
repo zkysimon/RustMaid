@@ -24,7 +24,7 @@ const CHILDREN: &[&str] = &[
 const USAGE: &str =
     "[list|update|search|show|status|install|remove|enable|disable|upload|export|source|setting]";
 
-pub(super) fn registrations() -> Vec<Value> {
+pub(super) fn registrations(language: &Language) -> Vec<Value> {
     let row = |name: &str, handler: &str| {
         json!({
             "plugin": MANAGEMENT, "handler":handler, "dialect":"pm", "command":name,
@@ -34,6 +34,24 @@ pub(super) fn registrations() -> Vec<Value> {
     let child = |name: &str, handler: &str| {
         let mut reg = row(name, handler);
         reg["parent"] = "apt".into();
+        let fallback = match name {
+            "install" => "Install plugins by name, or reply to a plugin attachment to install it.",
+            "remove" => "Uninstall the specified plugin.",
+            "status" => "List running, disabled and failed plugins.",
+            "enable" => "Enable an installed plugin.",
+            "disable" => "Disable a plugin without uninstalling it.",
+            "upload" => "Send a shareable copy of an installed plugin to this chat.",
+            "update" => "Update one plugin or all eligible plugins from their original sources.",
+            "search" => "Search plugin names using a case-insensitive regular expression.",
+            "show" => "Show a plugin's version, source and description.",
+            "list" => "Browse available plugins and their status by page.",
+            "export" => "Generate an install command for plugins that can be reinstalled from their sources.",
+            "move" => "Move a Python plugin file from the instance root or downloads directory into the plugin directory.",
+            "setting" => "View or change a plugin setting, or clear it with --unset.",
+            "source" => "List plugin sources, or add or remove a custom source.",
+            _ => unreachable!("unregistered apt subcommand"),
+        };
+        reg["description"] = language.text(&format!("apt_{name}_des"), fallback).into();
         reg
     };
     let mut rows: Vec<_> = CHILDREN
@@ -44,13 +62,20 @@ pub(super) fn registrations() -> Vec<Value> {
     // before the fallback so a valid subcommand produces a single response.
     let mut apt = row("apt", "apt");
     apt["parameters"] = USAGE.into();
-    apt["description"] = "Manage plugins and their sources.".into();
+    apt["description"] = language
+        .text("apt_des", "Manage plugins and their sources.")
+        .into();
     rows.extend([
         child("source", "apt_source"),
         {
             let mut reload = row("reload", "reload");
-            reload["parameters"] = "[name]".into();
-            reload["description"] = "Reload all plugins, or reload one installed plugin.".into();
+            reload["parameters"] = language.text("reload_parameters", "[name]").into();
+            reload["description"] = language
+                .text(
+                    "reload_des",
+                    "Reload all plugins, or reload one installed plugin.",
+                )
+                .into();
             reload
         },
         apt,
@@ -224,18 +249,31 @@ fn command_notice(
     }
 }
 
-fn failure_notice(handler: &str) -> &'static str {
-    match handler {
-        "reload" => "Could not reload the selected plugins.",
-        "apt.update" => "Could not update the selected plugins from their installed sources.",
-        "apt.install" | "apt.move" => "Could not install the selected plugin.",
-        "apt.upload" => "Could not share the selected plugin.",
-        "apt.enable" | "apt.disable" => "Could not change the plugin state.",
-        "apt.remove" => "Could not remove the selected plugin.",
-        "apt.setting" => "Could not access the requested plugin setting.",
-        "apt_source" => "Could not access the requested plugin source.",
-        _ => "Could not read the plugin list.",
-    }
+fn failure_notice<'a>(handler: &str, language: &'a Language) -> &'a str {
+    let (key, fallback) = match handler {
+        "reload" => ("reload_failed", "Could not reload the selected plugins."),
+        "apt.update" => (
+            "apt_update_source_failed",
+            "Could not update the selected plugins from their installed sources.",
+        ),
+        "apt.install" | "apt.move" => (
+            "apt_install_failed",
+            "Could not install the selected plugin.",
+        ),
+        "apt.upload" => ("apt_upload_failed", "Could not share the selected plugin."),
+        "apt.enable" | "apt.disable" => ("apt_state_failed", "Could not change the plugin state."),
+        "apt.remove" => ("apt_remove_failed", "Could not remove the selected plugin."),
+        "apt.setting" => (
+            "apt_setting_failed",
+            "Could not access the requested plugin setting.",
+        ),
+        "apt_source" => (
+            "apt_source_failed",
+            "Could not access the requested plugin source.",
+        ),
+        _ => ("apt_list_failed", "Could not read the plugin list."),
+    };
+    language.text(key, fallback)
 }
 
 pub(super) fn owner(event: &Event) -> Result<()> {
@@ -363,7 +401,7 @@ impl Runtime {
         .await
         .map_err(|error| {
             self.record(format!("apt file helper {handler}: {error:#}"));
-            anyhow!(failure_notice(handler))
+            anyhow!(failure_notice(handler, &Language::default()).to_owned())
         })?;
         *state.file.lock().unwrap_or_else(|e| e.into_inner()) = staged;
         drop(lock);
@@ -446,6 +484,13 @@ impl Runtime {
                 prepare,
             )
             .await;
+            // A catalog or activation failure can occur before Apt is constructed.
+            let failure_language = || async {
+                let services = self.builtins.services().clone();
+                tokio::task::spawn_blocking(move || services.language().unwrap_or_default())
+                    .await
+                    .unwrap_or_default()
+            };
             let text = match prepared {
                 Ok(None) => return Ok(()),
                 Ok(Some(Reply::Text(text))) => text,
@@ -454,7 +499,7 @@ impl Runtime {
                         Ok(()) => return Ok(()),
                         Err(error) => {
                             self.record(format!("apt upload: {error:#}"));
-                            failure_notice(handler).into()
+                            failure_notice(handler, &failure_language().await).into()
                         }
                     }
                 }
@@ -462,14 +507,15 @@ impl Runtime {
                     // Store diagnostic chains (potential paths or worker output)
                     // only in the local journal.
                     self.record(format!("{handler}: {error:#}"));
+                    let language = failure_language().await;
                     match error.downcast_ref::<crate::package_exchange::PrivatePackageFile>() {
-                        Some(refusal) => refusal.to_string().into(),
+                        Some(refusal) => language.text("apt_private_file", &refusal.to_string()).into(),
                         None if handler == "apt.update"
                             && error.is::<crate::catalog_admin::ActivationRestored>() =>
                         {
-                            "Plugin update rolled back after a load error. Previous plugin files were restored.".into()
+                            language.text("apt_update_rollback", "Plugin update rolled back after a load error. Previous plugin files were restored.").into()
                         }
-                        None => failure_notice(handler).into(),
+                        None => failure_notice(handler, &language).into(),
                     }
                 }
             };

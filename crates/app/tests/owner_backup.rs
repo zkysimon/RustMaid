@@ -157,7 +157,9 @@ fn replay_recovery_requires_a_live_supervisor() -> Result<()> {
         ],
     );
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("running account supervisor"));
+    let language = pagermaid_services::Services::open(root.join("data"))?.language()?;
+    let expected = language.text("recovery_supervisor", "running account supervisor");
+    assert!(String::from_utf8_lossy(&output.stdout).contains(expected));
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("rustmaid --root <instance> restore <archive>"));
     assert!(!root.join(FILENAME).exists());

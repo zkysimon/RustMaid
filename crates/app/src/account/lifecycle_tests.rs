@@ -740,3 +740,123 @@ async fn qr_retry_recovers_a_late_authorization_before_exporting_another_token()
     assert_eq!(f.event().await?.sender_id, 42);
     f.account.close().await
 }
+#[tokio::test(start_paused = true)]
+async fn tiny_terminal_can_resize_or_switch_to_phone_without_restarting() -> Result<()> {
+    for switch in [false, true] {
+        let f = Fixture::open(None).await?;
+        let qr = || {
+            Ok(LoginState::Qr {
+                url: "login-token".into(),
+                expires: 77,
+            })
+        };
+        let mut answers = VecDeque::from(["1", ""]);
+        {
+            let mut server = f.server.lock().unwrap();
+            server.logins.extend([("qr", qr()), ("qr", qr())]);
+            if switch {
+                answers.extend(["2", "+15550100"]);
+                server
+                    .logins
+                    .push_back(("phone", Ok(LoginState::Authorized)));
+            } else {
+                server.logins.push_back(("qr", Ok(LoginState::Authorized)));
+            }
+        }
+        let mut attempts = 0;
+        f.account
+            .authorize_with(
+                true,
+                async |_, _| Ok(answers.pop_front().unwrap().into()),
+                |_| {
+                    attempts += 1;
+                    Ok((attempts == 1 || switch).then_some((38, 20)))
+                },
+            )
+            .await?;
+        assert_eq!(attempts, 2);
+        assert_eq!(f.account.active_owner()?, 42);
+        assert!(answers.is_empty());
+        f.account.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_flow_refreshes_qr_or_retries_phone_then_verifies_password() -> Result<()> {
+    for qr in [true, false] {
+        let f = Fixture::open(None).await?;
+        let challenge = LoginState::PasswordRequired { hint: None };
+        let mut answers = VecDeque::new();
+        {
+            let mut server = f.server.lock().unwrap();
+            if qr {
+                answers.push_back(("1", false));
+                for url in ["first", "replacement"] {
+                    server.logins.push_back((
+                        "qr",
+                        Ok(LoginState::Qr {
+                            url: url.into(),
+                            expires: 77,
+                        }),
+                    ));
+                }
+                server.logins.push_back(("qr", Ok(challenge)));
+            } else {
+                answers.extend([
+                    ("invalid", false),
+                    ("2", false),
+                    ("bad", false),
+                    ("+15550100", false),
+                    ("00000", true),
+                    ("00001", true),
+                ]);
+                server.logins.extend([
+                    ("phone", Err(rpc(400, "PHONE_NUMBER_INVALID"))),
+                    ("phone", Ok(LoginState::CodeSent)),
+                    ("code", Err(rpc(400, "PHONE_CODE_INVALID"))),
+                    ("code", Ok(challenge)),
+                ]);
+            }
+            server.logins.extend([
+                ("password", Err(TransportError::InvalidPassword)),
+                ("password", Ok(LoginState::Authorized)),
+            ]);
+        }
+        answers.extend([("incorrect", true), ("correct", true)]);
+        let mut images = Vec::new();
+        f.account
+            .authorize_with(
+                true,
+                async |_, hidden| {
+                    let (answer, sensitive) = answers.pop_front().expect("unexpected login prompt");
+                    assert_eq!(hidden, sensitive);
+                    Ok(answer.to_owned())
+                },
+                |url| {
+                    images.push(url.to_owned());
+                    Ok(None)
+                },
+            )
+            .await?;
+        assert_eq!(f.account.active_owner()?, 42);
+        assert!(answers.is_empty());
+        assert!(f.server.lock().unwrap().logins.is_empty());
+        if qr {
+            assert_eq!(images, ["first", "replacement"]);
+        } else {
+            assert!(images.is_empty());
+        }
+        // Resuming a signed-in account must not prompt or issue a new QR.
+        f.account
+            .authorize_with(
+                true,
+                async |_, _| panic!("unexpected prompt"),
+                |_| panic!("unexpected QR"),
+            )
+            .await?;
+        f.account.close().await?;
+        assert!(f.server.lock().unwrap().calls.contains(&"checkpoint"));
+    }
+    Ok(())
+}

@@ -111,8 +111,10 @@ async fn verified_owner_receipt_stages_one_restore_and_never_writes_live_files()
     let asset = instance.root.join("data/asset");
     std::fs::write(&asset, b"approved")?;
     let receipt = pagermaid_backup::command::create(&instance.root, &program)?;
-    let (source, source_message) = fixture::packet(19, SUCCESS, None);
-    runtime.backup.lock().await.latest = Some((Origin::from_event(&source)?, receipt));
+    let saved = Catalog::load(temp.path(), Some("ja"));
+    let text = saved.text("backup_receipt", SUCCESS);
+    let (source, source_message) = fixture::packet(19, text, None);
+    runtime.backup.lock().await.latest = Some((Origin::from_event(&source)?, receipt, text.into()));
     std::fs::write(&asset, b"live")?;
     let generation = runtime.generation().await?;
     let (wrong, wrong_msg) = fixture::packet(20, ",recovery", Some(18));
@@ -185,6 +187,27 @@ async fn verified_owner_receipt_stages_one_restore_and_never_writes_live_files()
 }
 
 #[tokio::test]
+async fn localized_backup_rejection_keeps_the_owner_and_argument_checks() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let account = Arc::new(Account::default());
+    let runtime = Runtime::open(Instance::open(dir.path())?, None, account.clone())?;
+    let services = runtime.builtins.services();
+    services.set_config("application_language", &json!("ja"))?;
+    let (event, original) = fixture::packet(25, ",backup path", None);
+    account.0.lock().unwrap().extend([
+        fixture::read(original),
+        json!({"edit":25, "text": services.language()?.text("backup_no_args", "")}),
+    ]);
+    let result = runtime
+        .archive_command(&event, Origin::from_event(&event)?, "backup", "path")
+        .await;
+    assert!(result.is_err());
+    assert!(account.0.lock().unwrap().is_empty());
+    assert!(runtime.backup.lock().await.latest.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn recovery_verification_progress_precedes_only_the_safe_failure_receipt() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let account = Arc::new(Account::default());
@@ -194,11 +217,12 @@ async fn recovery_verification_progress_precedes_only_the_safe_failure_receipt()
         transport: account.as_ref(),
         id: 42,
     };
+    let language = runtime.builtins.services().language()?;
     account.0.lock().unwrap().extend([
-        json!({"edit":30,"text":"Verifying the local backup…"}),
-        json!({"edit":30,"text":OFFLINE}),
+        json!({"edit":30,"text":language.text("recovery_verify_progress", "Verifying the local backup…")}),
+        json!({"edit":30,"text":language.text("recovery_offline", OFFLINE)}),
     ]);
-    let rejected = verify_recovery(&runtime, &event, &owner, async {
+    let rejected = verify_recovery(&runtime, &event, &owner, &language, async {
         tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
         anyhow::bail!("synthetic internal archive path")
     })

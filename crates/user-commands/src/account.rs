@@ -90,8 +90,10 @@ impl Command<'_> {
             "Telegram omitted the updated profile"
         );
         let success = match field {
+            "username" if args.trim().is_empty() => "username_cancel",
             "username" => "username_set",
             "name" => "name_set",
+            "bio" if args.is_empty() => "bio_cancel",
             "bio" => "bio_set",
             _ => unreachable!(),
         };
@@ -163,7 +165,8 @@ impl Command<'_> {
             && !self
                 .begin_mutation(
                     &self.dialog(self.event.chat_id).await?,
-                    "Removing the selected profile photos…",
+                    self.lang
+                        .text("rmpfp_process", "Removing the selected profile photos…"),
                 )
                 .await?
         {
@@ -314,7 +317,7 @@ impl Command<'_> {
             .map(|s| format!("@{s}"))
             .unwrap_or_else(|| unset.to_owned());
         let kind = if user.bot {
-            "Bot"
+            self.lang.text("id_bot_label", "Bot")
         } else {
             self.lang.text("profile_user", "User")
         };

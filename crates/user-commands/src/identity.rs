@@ -143,13 +143,7 @@ impl Command<'_> {
                 "Reply to a message or use id without arguments.",
             ));
         }
-        let mut out = FormattedText::new();
-        field(&mut out, "Chat", self.event.chat_id);
-        field(&mut out, "Sender", self.event.sender_id);
-        field(&mut out, "Message", self.event.id);
-        if let Some(id) = self.event.topic_id {
-            field(&mut out, "Topic", id);
-        }
+        let mut out = pagermaid_services::message_ids(self.event, &self.lang);
         let users = self.entities::<e::User>("users")?;
         let chats = self.entities::<e::Chat>("chats")?;
         peer_fields(&mut out, self.event.chat_id, &users, &chats, &self.lang);

@@ -16,6 +16,7 @@
 
 mod archive;
 pub mod command;
+mod import;
 pub mod legacy;
 mod paths;
 mod sqlite;
@@ -28,6 +29,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use tempfile::NamedTempFile;
+
+pub use import::import_pagermaid;
 
 /// Write data/, plugins/ and the historical root config.yml when present.
 /// Regular files (including local Redis export files) are opaque except for
@@ -59,9 +62,19 @@ pub fn restore(root: &Path, archive: &Path) -> Result<()> {
 }
 
 fn restore_from(root: &Path, extract: impl FnOnce(&Path) -> Result<archive::Tree>) -> Result<()> {
-    transaction::staged(root, |work| {
+    restore_checked(root, paths::Scope::Instance, extract, || Ok(()))
+}
+
+fn restore_checked(
+    root: &Path,
+    scope: paths::Scope,
+    extract: impl FnOnce(&Path) -> Result<archive::Tree>,
+    before_publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    transaction::staged_for(root, scope, |work| {
         let payload = work.join("payload");
         let mut tree = extract(&payload)?;
+        tree.scope = scope;
         // Old releases looked up config.yml in the instance root. Restore it
         // there too, but make it effective on new installations.
         if let Some(attrs) = tree.files.get("config.yml").copied() {
@@ -76,6 +89,7 @@ fn restore_from(root: &Path, extract: impl FnOnce(&Path) -> Result<archive::Tree
         }
         let images = sqlite::prepare(&payload, &mut tree, &work.join("snapshots"), Some(root))?;
         let plan = transaction::Plan::build(root, &tree, &images)?;
+        before_publish()?;
         plan.publish(work)?;
         plan.apply(root, work, &tree, &images)?;
         transaction::commit(work)

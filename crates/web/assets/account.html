@@ -1,34 +1,43 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-language="">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Telegram account · RustMaid</title>
+  <link rel="icon" href="/pagermaid/assets/mark.svg">
   <link rel="stylesheet" href="/pagermaid/assets/console.css">
   <script type="module" src="/pagermaid/assets/account.js"></script>
 </head>
 <body class="single">
-  <main class="card">
-    <a class="brand" href="/admin">RustMaid</a>
-    <h1>Telegram account</h1>
-    <button type="button" id="qr">Show login QR code</button>
-    <button type="button" id="passkey">Use a passkey</button>
-    <img id="qr-image" width="224" height="224" alt="Scan with your Telegram app" hidden>
-    <form id="phone">
-      <label>Phone number <input name="phone" type="tel" placeholder="+1 555 012 3456" autocomplete="tel" required></label>
-      <button type="submit">Send login code</button>
-    </form>
-    <form id="code" hidden>
-      <label>Telegram login code <input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>
-      <button type="submit">Verify code</button>
-    </form>
-    <form id="password" hidden>
-      <label>Telegram two-step verification password <input name="password" type="password" autocomplete="current-password" required></label>
-      <p id="hint"></p>
-      <button type="submit">Verify password</button>
-    </form>
-    <p role="status" id="notice"></p>
-    <a href="/admin">Back to console</a>
+  <header class="mast"><a class="brand" href="/admin"><img src="/pagermaid/assets/mark.svg" width="38" height="38" alt="">RustMaid</a>
+    <label class="language" data-icon="globe"><select id="language" data-aria="language"></select><span data-icon="down"></span></label>
+  </header>
+  <main>
+    <div class="scene" aria-hidden="true"></div>
+    <div class="entry">
+      <h1 data-i18n="accountTitle"></h1>
+      <div class="actions">
+        <button type="button" id="qr" data-icon="qr" data-i18n="qr"></button>
+        <button type="button" id="passkey" data-icon="key" data-i18n="passkey"></button>
+      </div>
+      <img id="qr-image" width="224" height="224" data-alt="scan" hidden>
+      <p role="status" id="notice"></p>
+      <form id="phone" method="post">
+        <label><span data-i18n="phone"></span><input name="phone" type="tel" placeholder="+1 555 012 3456" autocomplete="tel" required></label>
+        <button type="submit" class="primary" data-i18n="sendCode"></button>
+      </form>
+      <form id="code" method="post" hidden>
+        <label><span data-i18n="code"></span><input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>
+        <button type="submit" class="primary" data-i18n="verifyCode"></button>
+      </form>
+      <form id="password" method="post" hidden>
+        <label><span data-i18n="password"></span><input name="password" type="password" autocomplete="current-password" required></label>
+        <p id="hint"></p>
+        <button type="submit" class="primary" data-i18n="verifyPassword"></button>
+      </form>
+      <button id="retry" type="button" data-i18n="retry" hidden></button>
+      <a href="/admin" data-icon="back" data-i18n="back"></a>
+    </div>
   </main>
 </body>
 </html>

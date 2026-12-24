@@ -117,6 +117,7 @@ fn localized_commands_use_yaml_environment_and_english_fallback() -> Result<()> 
         for (scenario, lang) in [
             ("unset", None),
             ("english", None),
+            ("japanese", None),
             ("template", None),
             ("override", Some("zh-tw")),
         ] {
@@ -154,6 +155,10 @@ fn localized_commands_use_yaml_environment_and_english_fallback() -> Result<()> 
         "english" => {
             fs::write(&config, "application_language: en\n")?;
             include_str!("../../../languages/built-in/en.yml")
+        }
+        "japanese" => {
+            fs::write(&config, "application_language: ja\n")?;
+            include_str!("../../../languages/built-in/ja.yml")
         }
         "template" => {
             fs::write(&config, include_bytes!("../../../config.gen.yml"))?;
@@ -216,6 +221,39 @@ fn localized_commands_use_yaml_environment_and_english_fallback() -> Result<()> 
         return Ok(());
     }
     let prefix_row = registered.iter().find(|r| r.handler == "prefix").unwrap();
+    for (command, usage, description) in [
+        ("help", "help_parameters", "help_des"),
+        ("help_raw", "help_parameters", "help_raw_des"),
+        ("lang", "lang_parameters", "lang_des"),
+        ("alias", "alias_parameters", "alias_des"),
+    ] {
+        let row = registered.iter().find(|r| r.handler == command).unwrap();
+        assert_eq!(row.metadata["parameters"], t(usage));
+        assert_eq!(row.metadata["description"], t(description));
+        let detail = run(&format!(",help {command}"))?;
+        assert!(
+            detail.contains(t(usage)) && detail.contains(t(description)),
+            "{detail}"
+        );
+    }
+    assert_eq!(
+        run(",id")?,
+        format!(
+            "{}: 123\n{}: 123\n{}: 5",
+            t("id_chat"),
+            t("id_sender"),
+            t("id_message")
+        )
+    );
+    assert_eq!(run(",alias set status time")?, t("alias_exist"));
+    assert_eq!(run(",alias del status")?, t("alias_no_exist"));
+    assert_eq!(run(",sudo add 0")?, t("sudo_invalid_id"));
+    if scenario == "japanese" {
+        assert!(run(",lang")?.starts_with("現在の言語： ja"));
+        assert!(run(",lang ja")?.starts_with("現在の言語： ja"));
+        assert!(run(",help lang")?.contains("[言語コード]"));
+        assert!(run(",id")?.starts_with("チャット: 123"));
+    }
     assert_eq!(prefix_row.metadata["description"], t("prefix_des"));
     assert_eq!(prefix_row.metadata["parameters"], t("prefix_parameters"));
     assert!(before.contains(t("prefix_active")));
@@ -282,10 +320,17 @@ fn localized_commands_use_yaml_environment_and_english_fallback() -> Result<()> 
                 "id_parameters: '[obsolete-argument]'\n",
                 "ping_parameters: '[obsolete-argument]'\n",
                 "time_parameters: '<Old Area>'\n",
+                "help_des: 'Custom help'\n",
+                "id_chat: 'Chat 🗨'\n",
+                "lang_current_lang: 'Active language:'\n",
                 "status_uptime_days: '🕰️ **{count}** `days` <literal>'\n",
             ),
         )?;
-        services.set_config("application_language", &serde_json::json!("custom"))?;
+        assert!(run("!!lang")?.contains("custom"));
+        run("!!lang custom")?;
+        assert!(run("!!lang")?.starts_with("Active language: custom"));
+        assert!(run("!!help help_raw")?.contains("Custom help"));
+        assert!(run("!!id")?.starts_with("Chat 🗨: 123\nSender: 123"));
         let plain: Event = serde_json::from_value(serde_json::json!({
             "id":32, "chat_id":123, "sender_id":123, "topic_id":6, "outgoing":true, "text":"!!status",
         }))?;

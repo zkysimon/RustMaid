@@ -6,7 +6,7 @@ use grammers_session::types::{PeerId, PeerKind};
 use grammers_tl_types::{enums as e, functions as f, types as t};
 use pagermaid_model::direct_saved_message;
 
-use crate::{invalid, profile_error, rpc, translated_error, Command};
+use crate::{profile_error, rpc, translated_error, Command};
 
 pub(super) fn marked(peer: &e::Peer) -> Option<i64> {
     match peer {
@@ -344,7 +344,8 @@ impl Command<'_> {
             request.offset_id = last_id;
             request.offset_peer = peer;
         }
-        Err(invalid(
+        Err(translated_error(
+            "profile_unresolved_id",
             "Telegram could not resolve that numeric ID. Use a username or reply to a message.",
         ))
     }
@@ -461,7 +462,8 @@ impl Command<'_> {
                         .as_ref()
                         .is_some_and(|p| marked(p) != Some(self.event.chat_id))
                 {
-                    return Err(invalid(
+                    return Err(translated_error(
+                        "message_ordinary_reply",
                         "Reply to an ordinary message in this conversation.",
                     ));
                 }

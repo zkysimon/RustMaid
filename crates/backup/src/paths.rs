@@ -13,6 +13,9 @@ pub(crate) const SIBLING_PREFIX: &str = ".pagermaid-backup-v1-";
 pub(crate) enum Scope {
     #[default]
     Instance,
+    // Same journal and recovery rules as Instance, with private Windows ACLs
+    // for the new instance's credentials as well as the staging directory.
+    Import,
     Assets,
 }
 
@@ -20,26 +23,26 @@ impl Scope {
     pub(crate) fn create_dir(self, path: &Path) -> io::Result<()> {
         match self {
             Self::Instance => private_dir(path),
-            Self::Assets => crate::legacy::private_dir(path),
+            Self::Import | Self::Assets => crate::legacy::private_dir(path),
         }
     }
 
     pub(crate) fn create_file(self, path: &Path) -> io::Result<File> {
         match self {
             Self::Instance => private_file(path),
-            Self::Assets => crate::legacy::private_file(path),
+            Self::Import | Self::Assets => crate::legacy::private_file(path),
         }
     }
 
     pub(crate) fn workspace(self) -> &'static str {
         match self {
-            Self::Instance => WORK,
+            Self::Instance | Self::Import => WORK,
             Self::Assets => ".pagermaid-assets-v1",
         }
     }
 
     pub(crate) fn validate(self, name: &str, directory: bool) -> Result<()> {
-        if self == Self::Instance {
+        if self != Self::Assets {
             let root = name.split('/').next().unwrap_or("");
             ensure!(
                 (matches!(root, "data" | "plugins") && (root != name || directory))
@@ -247,7 +250,11 @@ pub(crate) fn require_single_link(path: &Path) -> Result<()> {
         info.nNumberOfLinks
     };
     #[cfg(any(unix, windows))]
-    ensure!(links == 1, "SQLite file has multiple filesystem names");
+    ensure!(
+        links == 1,
+        "file has multiple filesystem names: {}",
+        path.display()
+    );
     Ok(())
 }
 

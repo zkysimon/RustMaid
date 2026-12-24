@@ -1,4 +1,5 @@
 use axum::{
+    extract::State,
     http::header,
     response::{Html, Redirect},
     routing::get,
@@ -7,48 +8,47 @@ use axum::{
 
 use crate::Shared;
 
+#[path = "assets.rs"]
+mod files;
+
 pub(crate) async fn index() -> Redirect {
     Redirect::temporary("/admin")
 }
 
-pub(crate) async fn admin() -> Html<&'static str> {
-    Html(include_str!("../assets/admin.html"))
+async fn page(state: Shared, template: &'static str) -> Html<String> {
+    // Never interpolate a custom language file name in HTML.
+    let configured = state.backend.language().await;
+    let locale = configured
+        .as_deref()
+        .filter(|name| crate::LANGUAGES.contains(name))
+        .unwrap_or_default();
+    Html(template.replacen(
+        "data-language=\"\"",
+        &format!("data-language=\"{locale}\""),
+        1,
+    ))
 }
 
-pub(crate) async fn login() -> Html<&'static str> {
-    Html(include_str!("../assets/login.html"))
+pub(crate) async fn admin(State(state): State<Shared>) -> Html<String> {
+    page(state, include_str!("../assets/admin.html")).await
 }
 
-pub(crate) async fn account() -> Html<&'static str> {
-    Html(include_str!("../assets/account.html"))
+pub(crate) async fn login(State(state): State<Shared>) -> Html<String> {
+    page(state, include_str!("../assets/login.html")).await
+}
+
+pub(crate) async fn account(State(state): State<Shared>) -> Html<String> {
+    page(state, include_str!("../assets/account.html")).await
 }
 
 pub(crate) fn assets() -> Router<Shared> {
-    let js = [("content-type", "text/javascript; charset=utf-8")];
-    Router::new()
-        .route(
-            "/pagermaid/assets/console.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("../assets/console.css"),
-                )
-            }),
-        )
-        .route(
-            "/pagermaid/assets/http.js",
-            get(move || async move { (js, include_str!("../assets/http.js")) }),
-        )
-        .route(
-            "/pagermaid/assets/admin.js",
-            get(move || async move { (js, include_str!("../assets/admin.js")) }),
-        )
-        .route(
-            "/pagermaid/assets/login.js",
-            get(move || async move { (js, include_str!("../assets/login.js")) }),
-        )
-        .route(
-            "/pagermaid/assets/account.js",
-            get(move || async move { (js, include_str!("../assets/account.js")) }),
-        )
+    let mut routes = Router::new();
+    for &(path, mime, content) in files::ASSETS {
+        let content_type = format!("{mime}; charset=utf-8");
+        routes = routes.route(
+            path,
+            get(move || async move { ([(header::CONTENT_TYPE, content_type)], content) }),
+        );
+    }
+    routes
 }

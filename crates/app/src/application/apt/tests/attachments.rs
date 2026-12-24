@@ -409,7 +409,7 @@ async fn failed_reply_replacement_restores_the_local_file_and_receipt() -> Resul
             &event,
             language.text("progress_apt_check", "Checking plugin…")
         )?,
-        failure_notice("apt.install")
+        failure_notice("apt.install", &language)
     );
     assert_eq!(fs::read(root.join("plugins/private.py"))?, MODIFY);
     assert_eq!(
@@ -456,7 +456,7 @@ async fn attachment_dispatch_rejects_risky_code_and_rolls_back_failed_activation
                 assert_eq!(reply, language.text("apt_attachment_rejected",
                     "Not installed. The Python file contains high-risk operations or could not be checked. Review the source first."));
             } else {
-                assert_eq!(reply, failure_notice("apt.install"));
+                assert_eq!(reply, failure_notice("apt.install", &language));
             }
         }
         assert!(runtime.issues().await.is_empty());
@@ -557,7 +557,7 @@ async fn reply_install_preserves_document_identity_both_legacy_sdks_and_activati
         } else {
             assert!(!extension.exists());
             assert!(!local_apt::managed_names(dir.path())?.contains(name));
-            assert_eq!(reply, failure_notice("apt.install"));
+            assert_eq!(reply, failure_notice("apt.install", &language));
         }
         assert_eq!(fs::read(&local).ok().as_deref(), local_bytes);
         assert!(runtime.issues().await.is_empty());
@@ -682,7 +682,7 @@ async fn catalog_backend_follows_verified_python_not_source_label_in_every_insta
         let reply = final_edit(&actions, &update, update_progress)?;
         assert_eq!(
             reply,
-            "Plugin update rolled back after a load error. Previous plugin files were restored."
+            language.text("apt_update_rollback", "Plugin update rolled back after a load error. Previous plugin files were restored.")
         );
     }
     let (rolled_back, rolled_back_bytes) = catalog.installed_file("catalog_modify").await?;

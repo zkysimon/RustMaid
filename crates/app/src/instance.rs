@@ -37,6 +37,13 @@ impl Instance {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_initializer(path, || Ok(include_str!("../../../config.gen.yml").into()))
+    }
+
+    pub fn open_with_initializer(
+        path: &Path,
+        initialize: impl FnOnce() -> Result<String>,
+    ) -> Result<Self> {
         let mut instance = Self::acquire(path)?;
         let root = &instance.root;
         let data = root.join("data");
@@ -52,18 +59,15 @@ impl Instance {
             .context("create data directory")?;
         fs::create_dir_all(root.join("plugins")).context("create plugins directory")?;
         let config = data.join("config.yml");
-        let created_config = if config.exists() {
-            false
-        } else {
+        if !config.exists() {
             let old_config = root.join("config.yml");
             let contents = if old_config.is_file() {
                 fs::read(&old_config).context("read existing root config.yml")?
             } else {
-                include_bytes!("../../../config.gen.yml").to_vec()
+                initialize()?.into_bytes()
             };
-            create_config(&config, &contents)?
-        };
-        instance.created_config = created_config;
+            instance.created_config = create_config(&config, &contents)?;
+        }
         Ok(instance)
     }
 
@@ -124,5 +128,18 @@ mod tests {
         assert!(instance.has_legacy_plugins().unwrap());
         drop(instance);
         assert!(!Instance::open(dir.path()).unwrap().created_config);
+    }
+
+    #[test]
+    fn migrated_configuration_never_prompts_for_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("config.yml"), b"application_language: en\n").unwrap();
+        let instance =
+            Instance::open_with_initializer(dir.path(), || panic!("migration prompted")).unwrap();
+        assert!(instance.created_config);
+        assert_eq!(
+            fs::read_to_string(instance.root.join("data/config.yml")).unwrap(),
+            "application_language: en\n"
+        );
     }
 }

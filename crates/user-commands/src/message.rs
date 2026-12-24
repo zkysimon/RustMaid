@@ -141,8 +141,14 @@ impl Command<'_> {
         self.check_forward(&reply)?;
         for done in 0..count {
             if let Err(error) = self.forward(&dialog, &dialog, id, done).await {
-                let cause = rpc::user_error(&error, &self.lang)
-                    .unwrap_or_else(|| "Telegram did not confirm the next forward.".into());
+                let cause = rpc::user_error(&error, &self.lang).unwrap_or_else(|| {
+                    self.lang
+                        .text(
+                            "re_unconfirmed",
+                            "Telegram did not confirm the next forward.",
+                        )
+                        .into()
+                });
                 if self.lang.is_configured() {
                     return Ok(self.response(if done == 0 {
                         cause

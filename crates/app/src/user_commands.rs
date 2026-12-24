@@ -150,10 +150,13 @@ mod tests {
             let effective = std::env::var("PGM_LANGUAGE").ok();
             let (desc, reply) = match effective.as_deref().or(configured) {
                 Some("zh-cn") => (
-                    "通过命令快捷设置道纹（不支持回复）",
-                    "emm...当前对话不存在于自动已读对话列表中。",
+                    "设置公开用户名，省略用户名可将其清除。",
+                    "当前对话未启用自动已读。",
                 ),
-                Some("en") => ("sets the username.", "Current chat is not ghosted."),
+                Some("en") => (
+                    "Set or clear your public username.",
+                    "Automatic read acknowledgements are disabled for this chat.",
+                ),
                 _ => (
                     "Set or clear your public username.",
                     "ghost is disabled for this chat.",

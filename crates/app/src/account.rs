@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod lifecycle_tests;
 mod session;
+mod terminal_qr;
 
 use std::{
     fs::{File, OpenOptions},
@@ -28,6 +29,7 @@ use session::{LiveSession, Session};
 
 struct Settings {
     telegram: AccountConfig,
+    language: Option<String>,
     bot_token: Option<String>,
     phone: Option<String>,
     web_login: bool,
@@ -93,6 +95,7 @@ impl Settings {
         telegram.session_string = env("STRING_SESSION").filter(|s| !s.is_empty());
         Ok(Self {
             telegram,
+            language: option("PGM_LANGUAGE", "application_language"),
             bot_token: option("BOT_TOKEN", "bot_token"),
             phone: option("PHONE_NUMBER", "phone_number"),
             web_login: flag("WEB_LOGIN", "web_login"),
@@ -193,6 +196,7 @@ struct Flow {
 pub struct Account {
     flow: Arc<RwLock<Flow>>,
     phase: watch::Sender<Phase>,
+    catalog: pagermaid_services::i18n::Catalog,
     web_login: bool,
     qr_login: bool,
     phone: Option<String>,
@@ -200,6 +204,25 @@ pub struct Account {
 }
 
 impl Account {
+    /// Authorize the persistent session before a background service takes over.
+    /// Web login needs the running listener, which an init process does not own.
+    pub(crate) async fn authorize_setup(root: &Path) -> Result<bool> {
+        let data = root.join("data");
+        let settings = Settings::load(&data)?;
+        if settings.web_login {
+            return Ok(false);
+        }
+        let (account, _events) = Self::from_settings(&data, settings).await?;
+        let login = account
+            .authorize()
+            .await
+            .and_then(|()| account.active_owner());
+        let closed = tokio::time::timeout(Duration::from_secs(15), account.close()).await;
+        login?;
+        closed.context("Telegram shutdown timed out after login")??;
+        Ok(true)
+    }
+
     pub async fn connect(root: &Path) -> Result<(Arc<Self>, mpsc::Receiver<Event>)> {
         let data = root.join("data");
         let settings = Settings::load(&data)?;
@@ -228,6 +251,10 @@ impl Account {
         }
         let source = AccountSession::new(settings.telegram)?;
         let session = LiveSession::open(source).await?;
+        let catalog = pagermaid_services::i18n::Catalog::load(
+            data.parent().unwrap_or(data),
+            settings.language.as_deref(),
+        );
         let (output, events) = mpsc::channel(128);
         let account = Self {
             flow: Arc::new(RwLock::new(Flow {
@@ -240,6 +267,7 @@ impl Account {
                 lease: Some(lease),
             })),
             phase: watch::channel(Phase::Initial).0,
+            catalog,
             web_login: settings.web_login,
             qr_login: settings.qr_login,
             bot_token: settings.bot_token,
@@ -262,6 +290,37 @@ impl Account {
 
     fn phase(&self) -> Phase {
         self.phase.borrow().clone()
+    }
+
+    pub(crate) fn login_text<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
+        self.catalog.text(key, fallback)
+    }
+
+    async fn choose_terminal_login_method(
+        &self,
+        ask: &mut impl AsyncFnMut(&str, bool) -> std::io::Result<String>,
+    ) -> Result<bool> {
+        loop {
+            let choice = ask(
+                self.login_text(
+                    "account_login_method",
+                    "Choose Telegram sign-in method (1: QR code, 2: phone): ",
+                ),
+                false,
+            )
+            .await?;
+            match choice.trim() {
+                "1" => return Ok(true),
+                "2" => return Ok(false),
+                _ => eprintln!(
+                    "{}",
+                    self.login_text(
+                        "account_login_method_invalid",
+                        "Please choose 1 for QR code or 2 for phone.",
+                    )
+                ),
+            }
+        }
     }
 
     fn publish(&self, phase: Phase) {
@@ -466,6 +525,19 @@ impl Account {
 
     /// Resume the saved authorization, or drive login through the configured UI.
     pub async fn authorize(&self) -> Result<()> {
+        use std::io::IsTerminal;
+        self.authorize_with(std::io::stdin().is_terminal(), prompt_login_input, |url| {
+            self.show_terminal_qr(url)
+        })
+        .await
+    }
+
+    async fn authorize_with(
+        &self,
+        interactive: bool,
+        mut ask: impl AsyncFnMut(&str, bool) -> std::io::Result<String>,
+        mut show_qr: impl FnMut(&str) -> Result<Option<(usize, usize)>>,
+    ) -> Result<()> {
         let mut changes = self.phase.subscribe();
         self.login("status", Value::Null).await?;
         if matches!(self.phase(), Phase::Active(_)) {
@@ -476,10 +548,23 @@ impl Account {
             return Ok(());
         }
         if self.web_login {
-            eprintln!("Waiting for Telegram sign-in through the web interface.");
+            eprintln!(
+                "{}",
+                self.login_text(
+                    "account_login_web_wait",
+                    "Waiting for Telegram sign-in through the web interface.",
+                )
+            );
         }
+        use std::io::IsTerminal;
         let mut configured_phone = self.phone.as_deref();
         let mut shown_qr = None;
+        let mut use_qr = self.qr_login
+            || (!self.web_login
+                && configured_phone.is_none()
+                && interactive
+                && matches!(self.phase(), Phase::Initial | Phase::Unauthorized)
+                && self.choose_terminal_login_method(&mut ask).await?);
         loop {
             let phase = self.phase();
             match phase {
@@ -489,21 +574,19 @@ impl Account {
                 Phase::Connected(_) => {
                     self.login("status", Value::Null).await?;
                 }
-                Phase::Qr { ref url, .. } => {
+                Phase::Qr { ref url, .. } if self.web_login || use_qr => {
                     if !self.web_login && shown_qr.as_ref() != Some(url) {
-                        use std::io::{IsTerminal, Write};
-                        let mut terminal = OpenOptions::new()
-                            .write(true)
-                            .open(if cfg!(windows) { "CONOUT$" } else { "/dev/tty" })
-                            .context("QR sign-in requires an interactive terminal or Web login")?;
-                        ensure!(
-                            terminal.is_terminal(),
-                            "QR sign-in requires an interactive terminal or Web login"
-                        );
-                        writeln!(
-                            terminal,
-                            "Open this Telegram login link on your authorized device: {url}"
-                        )?;
+                        if let Some((cols, rows)) = show_qr(url)? {
+                            let prompt = self.login_text("account_login_qr_resize",
+                                "Resize to {cols} columns × {rows} rows and press Enter, or enter 2 for phone login: ")
+                                .replace("{cols}", &cols.to_string()).replace("{rows}", &rows.to_string());
+                            if ask(&prompt, false).await?.trim() == "2" {
+                                use_qr = false;
+                            } else {
+                                self.login("poll_qr", Value::Null).await?;
+                            }
+                            continue;
+                        }
                         shown_qr = Some(url.clone());
                     }
                     tokio::select! {
@@ -512,30 +595,61 @@ impl Account {
                     }
                 }
                 _ if self.web_login => changes.changed().await?,
-                Phase::Initial | Phase::Unauthorized if self.qr_login => {
-                    use std::io::IsTerminal;
+                Phase::Initial | Phase::Unauthorized if use_qr => {
                     ensure!(
-                        std::io::stdin().is_terminal(),
-                        "QR sign-in requires an interactive terminal or Web login"
+                        interactive,
+                        "{}",
+                        self.login_text(
+                            "account_login_qr_terminal_required",
+                            "QR sign-in requires an interactive terminal or Web login",
+                        )
                     );
                     self.login("qr", Value::Null).await?;
                 }
-                Phase::Initial | Phase::Unauthorized => {
+                Phase::Initial | Phase::Unauthorized | Phase::Qr { .. } => {
                     let phone = match configured_phone.take() {
                         Some(phone) => phone.to_owned(),
                         None => {
-                            prompt_login_input(
-                                "Telegram phone number (including country code): ",
+                            ask(
+                                self.login_text(
+                                    "account_login_phone",
+                                    "Telegram phone number (including country code): ",
+                                ),
                                 false,
                             )
                             .await?
                         }
                     };
-                    self.login("phone", json!({"phone":phone})).await?;
+                    if phone.trim().is_empty() {
+                        continue;
+                    }
+                    if let Err(error) = self.login("phone", json!({"phone":phone})).await {
+                        let invalid = error
+                            .downcast_ref::<TransportError>()
+                            .and_then(TransportError::rpc_error)
+                            .is_some_and(|e| e.is("PHONE_NUMBER_INVALID"));
+                        if !invalid || !interactive {
+                            return Err(error);
+                        }
+                        eprintln!(
+                            "{}",
+                            self.login_text(
+                                "account_login_phone_invalid",
+                                "Invalid phone number. Include the country code."
+                            )
+                        );
+                    }
                 }
                 Phase::CodeSent => {
-                    let code = prompt_login_input("Telegram sign-in code: ", true).await?;
-                    if let Err(error) = self.login("code", json!({"code":code})).await {
+                    let code = ask(
+                        self.login_text("account_login_code", "Telegram sign-in code: "),
+                        true,
+                    )
+                    .await?;
+                    if code.trim().is_empty() {
+                        continue;
+                    }
+                    if let Err(error) = self.login("code", json!({"code":code.trim()})).await {
                         let rpc = error
                             .downcast_ref::<TransportError>()
                             .and_then(TransportError::rpc_error);
@@ -544,7 +658,13 @@ impl Account {
                                 || e.is("PHONE_CODE_EXPIRED")
                                 || e.is("EMAIL_VERIFY_CODE_INVALID")
                         }) {
-                            eprintln!("Telegram rejected the sign-in code.");
+                            eprintln!(
+                                "{}",
+                                self.login_text(
+                                    "account_login_code_rejected",
+                                    "Telegram rejected the sign-in code.",
+                                )
+                            );
                         } else {
                             return Err(error);
                         }
@@ -552,17 +672,34 @@ impl Account {
                 }
                 Phase::Password { hint } => {
                     if let Some(hint) = hint {
-                        use std::io::IsTerminal;
                         if std::io::stderr().is_terminal() {
-                            eprintln!("Telegram password hint: {hint}");
+                            eprintln!(
+                                "{} {hint}",
+                                self.login_text(
+                                    "account_login_password_hint",
+                                    "Telegram password hint:",
+                                )
+                            );
                         }
                     }
-                    let password =
-                        prompt_login_input("Telegram two-factor password: ", true).await?;
+                    let password = ask(
+                        self.login_text("account_login_password", "Telegram two-factor password: "),
+                        true,
+                    )
+                    .await?;
+                    if password.is_empty() {
+                        continue;
+                    }
                     if self.login("password", json!({"password":password})).await?["state"]
                         == "password_required"
                     {
-                        eprintln!("Telegram rejected the password.");
+                        eprintln!(
+                            "{}",
+                            self.login_text(
+                                "account_login_password_rejected",
+                                "Telegram rejected the password.",
+                            )
+                        );
                     }
                 }
             }
@@ -770,6 +907,37 @@ mod tests {
         );
         assert!(settings.web_login);
         assert!(settings.telegram.session_string.is_none());
+    }
+
+    #[test]
+    fn terminal_login_catalog_has_all_supported_locales_and_falls_back_to_english() {
+        let root = tempfile::tempdir().unwrap();
+        let english = pagermaid_services::i18n::Catalog::load(root.path(), Some("en"));
+        for language in ["zh-cn", "zh-tw", "en", "ja"] {
+            let catalog = pagermaid_services::i18n::Catalog::load(root.path(), Some(language));
+            for key in [
+                "account_login_method",
+                "account_login_method_invalid",
+                "account_login_web_wait",
+                "account_login_qr_terminal_required",
+                "account_login_qr_open",
+                "account_login_phone",
+                "account_login_phone_invalid",
+                "account_login_qr_resize",
+                "account_login_code",
+                "account_login_code_rejected",
+                "account_login_password_hint",
+                "account_login_password",
+                "account_login_password_rejected",
+            ] {
+                assert!(!catalog.text(key, "").is_empty(), "{language}: {key}");
+            }
+        }
+        assert_eq!(
+            pagermaid_services::i18n::Catalog::load(root.path(), Some("unsupported"))
+                .text("account_login_phone", "fallback"),
+            english.text("account_login_phone", "")
+        );
     }
 
     #[tokio::test]

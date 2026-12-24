@@ -45,6 +45,10 @@ struct Mock {
 
 #[async_trait]
 impl Management for Mock {
+    async fn language(&self) -> Option<String> {
+        Some("zh-tw".to_owned())
+    }
+
     async fn query(&self, query: Query) -> WebResult<Value> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         Ok(match query {
@@ -260,6 +264,7 @@ async fn routes_authenticate_before_extraction_and_never_dispatch_shell_or_eval(
         "status",
         "health",
         "help",
+        "help?lang=ja",
         "get_local_plugins",
         "get_remote_plugins",
         "get_remote_plugins?query=sample",
@@ -321,6 +326,7 @@ async fn routes_authenticate_before_extraction_and_never_dispatch_shell_or_eval(
         assert_eq!(html.status(), StatusCode::OK);
         let body = html.text().await.unwrap();
         assert!(body.contains("<title>Telegram account · RustMaid</title>"));
+        assert!(body.contains(r#"data-language="zh-tw""#));
     }
     for page in ["/login", "/admin"] {
         let response = site.at(Method::GET, page).send().await.unwrap();
@@ -330,14 +336,24 @@ async fn routes_authenticate_before_extraction_and_never_dispatch_shell_or_eval(
             .starts_with("text/html"));
         let body = response.text().await.unwrap();
         assert!(body.contains(" · RustMaid</title>"));
+        assert!(body.contains(r#"data-language="zh-tw""#));
     }
-    for name in ["http", "admin", "login", "account"] {
+    for name in ["http", "admin", "login", "account", "i18n", "messages"] {
         let path = format!("/pagermaid/assets/{name}.js");
         let script = site.at(Method::GET, &path).send().await.unwrap();
         assert_eq!(script.status(), StatusCode::OK);
         assert_eq!(
             script.headers()[header::CONTENT_TYPE],
             "text/javascript; charset=utf-8"
+        );
+    }
+    for name in ["coast", "icons", "mark"] {
+        let path = format!("/pagermaid/assets/{name}.svg");
+        let image = site.at(Method::GET, &path).send().await.unwrap();
+        assert_eq!(image.status(), StatusCode::OK);
+        assert_eq!(
+            image.headers()[header::CONTENT_TYPE],
+            "image/svg+xml; charset=utf-8"
         );
     }
     let redirect = site.at(Method::GET, "/").send().await.unwrap();
@@ -350,6 +366,24 @@ async fn routes_authenticate_before_extraction_and_never_dispatch_shell_or_eval(
         );
     }
     assert_eq!(site.app.calls.load(Ordering::Relaxed), 0);
+    site.end().await;
+}
+
+#[tokio::test]
+async fn help_accepts_only_bundled_language_overrides_after_authentication() {
+    let site = Site::start(WebConfig::new(KEY, 1514)).await;
+    for locale in ["en", "zh-cn", "zh-tw", "ja"] {
+        let path = format!("help?lang={locale}");
+        let help = site.api(Method::GET, &path).send().await.unwrap();
+        assert_eq!(help.json::<Value>().await.unwrap()["data"]["total"], 2);
+    }
+    let invalid = site
+        .api(Method::GET, "help?lang=custom")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.json::<Value>().await.unwrap()["status"], -100);
+    assert_eq!(site.app.calls.load(Ordering::Relaxed), 4);
     site.end().await;
 }
 

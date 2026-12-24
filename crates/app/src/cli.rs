@@ -23,15 +23,34 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
+#[derive(Debug, Default, clap::Args)]
+pub struct SetupArgs {
+    /// Language for a new configuration. Never changes an existing instance.
+    #[arg(long, value_parser = crate::setup::LANGUAGES)]
+    pub language: Option<String>,
+    /// Skip initial language and credential prompts, even on a terminal.
+    #[arg(long)]
+    pub non_interactive: bool,
+    /// Import a stopped local PagerMaid installation into an empty instance.
+    #[arg(long, value_name = "DIRECTORY", conflicts_with = "fresh")]
+    pub migrate_from: Option<PathBuf>,
+    /// Include trusted plugins from the old installation. They can run as your account.
+    #[arg(long, requires = "migrate_from")]
+    pub with_plugins: bool,
+    /// Skip the migration question during interactive setup.
+    #[arg(long)]
+    pub fresh: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Internal producer for the account supervisor's private local backup pipe.
     #[command(hide = true)]
     CommandSnapshot,
-    /// Create the instance directories and initial configuration.
-    Init,
+    /// Initialize the instance and sign in to Telegram on an interactive terminal.
+    Init(SetupArgs),
     /// Run the account, dispatcher and configured Web interface.
-    Run,
+    Run(SetupArgs),
     /// Update RustMaid and its installed release components.
     Update {
         /// Return to the previous verified release without downloading anything.

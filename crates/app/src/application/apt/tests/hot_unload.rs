@@ -162,7 +162,10 @@ async fn routed_lost_unload_receipt_restores_files_and_replaces_worker() -> Resu
         .any(|r| r["plugin"] == "target"));
     let replies = transport.0.lock().unwrap();
     assert_eq!(replies.len(), 1);
-    assert_eq!(replies[0].text, failure_notice("apt.remove"));
+    assert_eq!(
+        replies[0].text,
+        failure_notice("apt.remove", &runtime.builtins.services().language()?)
+    );
     drop(replies);
     runtime.close_plugins().await?;
     Ok(())
@@ -397,7 +400,7 @@ async fn routed_reconcile_install_update_enable_and_named_reload() -> Result<()>
 
 #[tokio::test]
 async fn standalone_reload_help_prefix_alias_and_unknown_name() -> Result<()> {
-    for language in ["en", "zh-cn"] {
+    for language in ["en", "zh-cn", "zh-tw", "ja"] {
         let root = tempfile::tempdir()?;
         let instance = Instance::open(root.path())?;
         fs::write(

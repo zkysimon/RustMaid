@@ -15,6 +15,7 @@
 !crates/web/assets/*.html
 !crates/web/assets/*.css
 !crates/web/assets/*.js
+!crates/web/assets/*.svg
 !compat/python/*.py
 !crates/legacy-host/tests/fixtures/edited.py
 !crates/legacy-host/tests/fixtures/conversation.py
@@ -36,6 +37,7 @@
 !utils/legacy-notices.md
 !utils/install.sh
 !utils/install-common.sh
+!utils/discover-pagermaid.sh
 !utils/configure.sh
 !utils/docker-config.sh
 !utils/build-sdk-bytecode.py

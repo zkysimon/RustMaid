@@ -264,6 +264,20 @@ impl Services {
         self.with_config(true, |config| Ok(Value::Object(config.values.clone())))
     }
 
+    /// Resolve the effective locale without cloning unrelated account credentials.
+    pub fn language_name(&self) -> Result<Option<String>> {
+        if let Ok(name) = env::var("PGM_LANGUAGE") {
+            return Ok(Some(name));
+        }
+        self.with_config(true, |config| {
+            Ok(config
+                .values
+                .get("application_language")
+                .and_then(Value::as_str)
+                .map(str::to_owned))
+        })
+    }
+
     pub(crate) fn clock_settings(&self) -> Result<clock::Settings> {
         self.with_config(true, |config| {
             Ok(clock::Settings::from_config(&config.values))
@@ -308,24 +322,32 @@ impl Services {
                 text.push(separator);
                 for (index, name) in available.iter().enumerate() {
                     if index > 0 {
-                        text.push("，");
+                        text.push(language.text("lang_separator", "，"));
                     }
                     text.styled(TextStyle::Code, name);
                 }
                 return Ok(text);
             }
+            let already_active = current == requested;
             config.update(
                 "application_language",
                 Some(&Value::String(requested.to_owned())),
             )?;
             if let Some(active) = forced.as_deref().filter(|active| *active != requested) {
-                text.push("application_language = ");
+                text.push(language.text("lang_saved", "application_language ="));
+                text.push(" ");
                 text.styled(TextStyle::Code, requested);
                 text.push("\n");
                 text.styled(TextStyle::Bold, label);
                 text.push(" ");
                 text.styled(TextStyle::Code, active);
                 text.push(" (PGM_LANGUAGE)");
+                return Ok(text);
+            }
+            if already_active {
+                text.styled(TextStyle::Bold, label);
+                text.push(" ");
+                text.styled(TextStyle::Code, requested);
                 return Ok(text);
             }
             text.push(language.text("lang_change_to", "The language has been switched to"));

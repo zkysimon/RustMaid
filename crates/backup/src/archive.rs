@@ -15,7 +15,7 @@ use tar::{Archive, Builder, EntryType, Header};
 use crate::paths;
 
 pub(crate) const MAX_ENTRIES: usize = 100_000;
-const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+pub(crate) const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_METADATA: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
@@ -131,7 +131,7 @@ pub(crate) fn inventory(root: &Path) -> Result<Tree> {
 pub(crate) fn inventory_roots(
     tree: &mut Tree,
     pending: &mut Vec<String>,
-    resolve: impl Fn(&str) -> Result<PathBuf>,
+    mut resolve: impl FnMut(&str) -> Result<PathBuf>,
     optional_roots: bool,
 ) -> Result<()> {
     while let Some(name) = pending.pop() {

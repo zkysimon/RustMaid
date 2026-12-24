@@ -4,7 +4,7 @@ source "$(dirname -- "$0")/install-common.sh"
 enter_release
 release=$(pwd -P)
 
-docker compose version >/dev/null
+source "$release/utils/docker-engine.sh"
 compose_files=()
 image_overrides=()
 build_image=false
@@ -18,7 +18,7 @@ read_project_settings() {
     local settings line key current old value
     legacy_exports=()
     local -A values=()
-    settings=$(docker compose --project-directory "$release" -f - config --environment \
+    settings=$("${docker_command[@]}" compose --project-directory "$release" -f - config --environment \
         <<<'services: {rustmaid: {image: scratch}}' |
         sed -nE "/^(COMPOSE_(FILE|PATH_SEPARATOR)|(RUSTMAID|$old_prefix)_(UID|GID|CONTAINER|INSTANCE_DIR|DOCKERFILE|IMAGE_TARGET|SOURCE_DIR|IMAGE_TAG|ROOT))=/p")
     while IFS= read -r line; do
@@ -41,10 +41,23 @@ read_project_settings() {
 compose() {
     local files=("${compose_files[@]}")
     [[ ! -f docker-compose.storage.yml ]] || files+=(-f docker-compose.storage.yml)
-    docker compose --project-directory "$release" -f "$scratch/defaults.yml" "${files[@]}" "${image_overrides[@]}" "$@"
+    "${docker_command[@]}" compose --project-directory "$release" -f "$scratch/defaults.yml" "${files[@]}" "${image_overrides[@]}" "$@"
 }
 
 generate_compose() {
+    if [[ $choice == 1 && -t 0 && -t 1 && -z ${RUSTMAID_INSTANCE_DIR:-} &&
+          ! -e instance && ! -L instance && ! -d data && ! -d plugins && ! -f config.yml ]]; then
+        if [[ -L .env || ( -e .env && ! -f .env ) ]]; then
+            echo "无法安全记录安装目录，请检查 .env。" >&2
+            return 1
+        fi
+        local selected
+        selected=$(choose_instance_directory) || return 1
+        # Compose reads this on subsequent runs and when invoked without the
+        # menu. Only persist the path, never any Telegram credentials.
+        (umask 077; printf "\nRUSTMAID_INSTANCE_DIR='%s'\n" "${selected//\'/\\\'}" >>.env)
+        export RUSTMAID_INSTANCE_DIR="$selected"
+    fi
     (
         set -C
         umask 077
@@ -54,11 +67,7 @@ generate_compose() {
             cat docker-compose.gen.yml >docker-compose.yml
         fi
     )
-    echo "已生成 docker-compose.yml，可在其中设置容器名、Web 管理、端口和卷。"
-    if [[ -t 0 ]]; then
-        read -r -p "现在编辑配置？[y/N] " edit
-        case $edit in [yY]|[yY][eE][sS]) "${EDITOR:-vi}" docker-compose.yml ;; esac
-    fi
+    echo "已生成 docker-compose.yml。"
 }
 
 is_source_override() {
@@ -85,9 +94,9 @@ prepare_compose() {
     done
     (( ${#discovery[@]} )) || { echo "COMPOSE_FILE 需要包含项目主文件。" >&2; return 1; }
     local services
-    services=$(env "${legacy_exports[@]}" docker compose --project-directory "$release" -f "${discovery[1]}" config --no-consistency --services)
+    services=$(env "${legacy_exports[@]}" "${docker_command[@]}" compose --project-directory "$release" -f "${discovery[1]}" config --no-consistency --services)
     if ! grep -Eq "^(rustmaid|$legacy_service)$" <<< "$services"; then
-        services=$(env "${legacy_exports[@]}" docker compose --project-directory "$release" "${discovery[@]}" config --no-consistency --services)
+        services=$(env "${legacy_exports[@]}" "${docker_command[@]}" compose --project-directory "$release" "${discovery[@]}" config --no-consistency --services)
     fi
     if grep -Fxq rustmaid <<< "$services"; then
         service=rustmaid
@@ -115,7 +124,7 @@ prepare_compose() {
 
     local project=("${compose_files[@]}") targets parent
     [[ ! -f docker-compose.storage.yml ]] || project+=(-f docker-compose.storage.yml)
-    targets=$(docker compose --project-directory "$release" "${project[@]}" config --no-consistency "$service" |
+    targets=$("${docker_command[@]}" compose --project-directory "$release" "${project[@]}" config --no-consistency "$service" |
         awk '$1 == "target:" {print $2}')
     printf 'services:\n  %s:\n    user: "${RUSTMAID_UID:-10001}:${RUSTMAID_GID:-10001}"\n' "$service" >"$scratch/defaults.yml"
 
@@ -144,7 +153,8 @@ BASE
 
     local state=${RUSTMAID_INSTANCE_DIR:-}
     if [[ -z $state ]] && grep -Fq 'INSTANCE_DIR:-.}' "${files[0]}"; then state=.; fi
-    (umask 077; mkdir -p -- "${state:-./instance}")
+    instance_dir=$(realpath -m -- "${state:-./instance}")
+    (umask 077; mkdir -p -- "$instance_dir")
 }
 
 select_image() {
@@ -195,9 +205,9 @@ select_image() {
     elif [[ -n $id && $service_image != ghcr.io/zkysimon/rustmaid[:@]* ]]; then
         # Older menus built a local image even over an image-only definition.
         local installed_image
-        installed_image=$(docker inspect --format '{{.Config.Image}}' "$id")
+        installed_image=$("${docker_command[@]}" inspect --format '{{.Config.Image}}' "$id")
         if [[ $installed_image == sha256:* ]]; then
-            installed_image=$(docker image inspect --format '{{range .RepoTags}}{{println .}}{{end}}' "$installed_image")
+            installed_image=$("${docker_command[@]}" image inspect --format '{{range .RepoTags}}{{println .}}{{end}}' "$installed_image")
         fi
         if grep -Eq "^(rustmaid|${legacy_service})-local:" <<< "$installed_image"; then
             image_overrides=(-f "$source_override")
@@ -207,7 +217,45 @@ select_image() {
     fi
 }
 
+select_migration() {
+    local source=${RUSTMAID_MIGRATE_FROM:-}
+    if [[ -z $source && $choice == 1 && -t 0 && -t 1 &&
+          ! -e $instance_dir/config.yml && ! -e $instance_dir/data/config.yml ]]; then
+        local answer detected
+        while true; do
+            read -r -p "1) 全新安装 / New  2) 从本机 PagerMaid 迁移（自动停止选中的实例）/ Import and stop selected instance [1]: " answer
+            case $answer in
+                1|'') break ;;
+                2) detected=$(bash "$discovery_helper" discover "$instance_dir" "${PGM_LANGUAGE:-zh-cn}") || return 1
+                   if [[ -n $detected ]]; then
+                       IFS=$'\t' read -r migration_controller source <<< "$detected"
+                   else
+                       IFS= read -r -p "未发现可用实例。请先停机，再输入旧实例根目录 / Stopped PagerMaid directory: " source
+                   fi
+                   [[ -n $source ]] || { echo "未指定旧目录，安装已取消。" >&2; return 1; }
+                   break ;;
+            esac
+        done
+    fi
+    [[ -n $source ]] || return 0
+    [[ -z $id ]] || { echo "目标已有容器，请为迁移选择新的空实例。" >&2; return 1; }
+    source=$(realpath -e -- "$source") || return 1
+    if [[ $source == / || $source == *:* || $source == *[[:cntrl:]] ||
+          ( ! -f $source/config.yml && ! -f $source/data/config.yml ) ]]; then
+        echo "请选择包含 config.yml 或 data/config.yml 的旧实例根目录。" >&2
+        return 1
+    fi
+    if [[ $source/ == "$instance_dir/"* || $instance_dir/ == "$source/"* ]]; then
+        echo "迁移源与目标必须是两个独立的目录。" >&2
+        return 1
+    fi
+    # Bind only for the one-shot importer. Never grant the service write access to the old tree.
+    migration_mount=(--volume "$source:/run/rustmaid-import:ro")
+}
+
 start_installation() {
+    local migration_mount=() migration_controller='' discovery_helper="$release/utils/discover-pagermaid.sh"
+    select_migration
     select_image
     if [[ $build_image == true ]]; then
         echo "按 Compose 配置构建 $service。"
@@ -217,29 +265,40 @@ start_installation() {
     fi
     if [[ -z $id ]]; then
         local status=0
-        compose run --rm --no-deps --pull never -T --entrypoint /bin/sh "$service" -ec '
+        local terminal_args=()
+        [[ -t 0 && -t 1 ]] || terminal_args=(-T)
+        # Finish the image build/pull before interrupting an old service.
+        if [[ -n $migration_controller ]]; then
+            bash "$discovery_helper" stop "$migration_controller" || return 1
+        fi
+        compose run --rm --no-deps --pull never "${terminal_args[@]}" "${migration_mount[@]}" --entrypoint /bin/sh "$service" -ec '
             root=${RUSTMAID_ROOT:-$(printenv "$1" || :)}
             root=${root:-$(pwd)}
-            if [ -f "$root/data/config.yml" ] || [ -f "$root/config.yml" ]; then exit 0; fi
             umask 077
+            if [ "$2" = import ]; then
+                exec /opt/rustmaid/bin/rustmaid --root "$root" init --migrate-from /run/rustmaid-import
+            fi
+            # Finish login on a disposable foreground TTY. The session stays
+            # on the instance volume, ready for the long-running service.
+            if [ -t 0 ] && [ -t 1 ]; then
+                exec /opt/rustmaid/bin/rustmaid --root "$root" init --fresh
+            fi
+            if [ -f "$root/data/config.yml" ] || [ -f "$root/config.yml" ]; then exit 0; fi
             /opt/rustmaid/bin/rustmaid --root "$root" init
-            exit 20' sh "$legacy_root_env" || status=$?
+            if [ -n "${API_ID:-}" ] && [ -n "${API_HASH:-}" ] && { [ -n "${STRING_SESSION:-}" ] || [ -n "${BOT_TOKEN:-}" ]; }; then exit 0; fi
+            exit 20' sh "$legacy_root_env" "${migration_mount[0]:+import}" || status=$?
         case $status in
             0) ;;
-            20) echo "实例已初始化。请检查数据卷中的 config.yml，填写 API 凭据后再次选择 1 完成部署。"; return 0 ;;
-            *) return "$status" ;;
+            20) echo "无交互终端，已初始化。请在交互终端中选择 1 完成登录，或提供自动部署所需的环境变量。"; return 0 ;;
+            *) if [[ -n $migration_controller ]]; then
+                   echo "迁移失败，尝试恢复旧实例。" >&2
+                   bash "$discovery_helper" start "$migration_controller" || echo "无法恢复旧实例，请检查服务状态。" >&2
+               fi
+               return "$status" ;;
         esac
     fi
     compose up -d --no-build --pull never "$service"
-    if [[ -t 0 ]]; then
-        read -r -p "连接终端进行首次授权？[y/N] " attach
-        case $attach in
-            [yY]|[yY][eE][sS])
-                echo "完成授权后依次按 Ctrl+P、Ctrl+Q 离开终端。"
-                docker attach "$(compose ps -q "$service")"
-                ;;
-        esac
-    fi
+    echo "RustMaid 已在后台启动。"
 }
 
 # A Compose override uses YAML single-quoted strings. Escape dollar signs too,
@@ -262,7 +321,7 @@ mount_directory() {
 # spelling of an existing mount when both standard paths alias the same data.
 installed_root() {
     local root mounts candidate
-    root=$(docker inspect --format '{{println "cwd" .Config.WorkingDir}}{{range .Config.Env}}{{println "env" .}}{{end}}{{range .Args}}{{println "arg" .}}{{end}}' "$1" |
+    root=$("${docker_command[@]}" inspect --format '{{println "cwd" .Config.WorkingDir}}{{range .Config.Env}}{{println "env" .}}{{end}}{{range .Args}}{{println "arg" .}}{{end}}' "$1" |
         awk -v old="env $legacy_root_env=" '
             /^cwd / { cwd=substr($0, 5) }
             /^env RUSTMAID_ROOT=/ { current=substr($0, length("env RUSTMAID_ROOT=")+1) }
@@ -285,7 +344,7 @@ installed_root() {
     root=$(realpath -ms -- "$root") || return 1
     [[ $root != / ]] || { echo "容器工作目录为 /，请先核实实例位置。" >&2; return 1; }
     if [[ $root == /rustmaid/workdir || $root == "/$legacy_service/workdir" ]]; then
-        mounts=$(docker inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' "$1") || return 1
+        mounts=$("${docker_command[@]}" inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' "$1") || return 1
         for candidate in "$workdir" "$root" "/$legacy_service/workdir" /rustmaid/workdir; do
             if grep -Eq "^$candidate(/|$)" <<< "$mounts"; then root=$candidate; break; fi
         done
@@ -307,7 +366,7 @@ migrate_storage() (
     destination=$(cd -- "$destination" && pwd -P)
     # Exporting into the very mount being copied would recursively copy the export.
     local sources source
-    sources=$(docker inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' "$id")
+    sources=$("${docker_command[@]}" inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' "$id")
     while IFS= read -r source; do
         if [[ -n $source && ( $destination == "$source" || $destination == "$source/"* ) ]]; then
             echo "请选择当前容器挂载目录之外的导出位置。" >&2
@@ -330,10 +389,10 @@ migrate_storage() (
     stage=$(mktemp -d "$destination/.rustmaid-export.XXXXXXXX")
     prior=$stage/previous.yml
     if [[ -f docker-compose.storage.yml ]]; then cp docker-compose.storage.yml "$prior"; fi
-    running=$(docker inspect --format '{{.State.Running}}' "$id")
+    running=$("${docker_command[@]}" inspect --format '{{.State.Running}}' "$id")
     # A storage move reuses the installed image, even if a registry tag moved.
     local image_id
-    image_id=$(docker inspect --format '{{.Image}}' "$id")
+    image_id=$("${docker_command[@]}" inspect --format '{{.Image}}' "$id")
     printf 'services:\n  %s:\n    image: "%s"\n    pull_policy: never\n' "$service" "$image_id" >"$stage/image.yml"
     image_overrides+=(-f "$stage/image.yml")
     local changed=false
@@ -349,20 +408,20 @@ migrate_storage() (
                     compose create --no-build --pull never "$service" || true
                 fi
             elif [[ $running == true ]]; then
-                docker start "$id" >/dev/null || true
+                "${docker_command[@]}" start "$id" >/dev/null || true
             fi
             echo "迁移未完成；已导出的文件保存在 $destination。" >&2
         fi
         exit "$rc"
     }
     trap rollback EXIT
-    if [[ $running == true ]]; then docker stop "$id" >/dev/null; fi
+    if [[ $running == true ]]; then "${docker_command[@]}" stop "$id" >/dev/null; fi
     if [[ $mode == 1 ]]; then
-        docker cp -a "$id:$instance_root" "$stage/workdir"
+        "${docker_command[@]}" cp -a "$id:$instance_root" "$stage/workdir"
         mv -- "$stage/workdir" "$state"
     else
-        docker cp -a "$id:$instance_root/data" "$stage/data"
-        docker cp -a "$id:$instance_root/plugins" "$stage/plugins"
+        "${docker_command[@]}" cp -a "$id:$instance_root/data" "$stage/data"
+        "${docker_command[@]}" cp -a "$id:$instance_root/plugins" "$stage/plugins"
         mv -- "$stage/data" "$stage/plugins" "$destination/"
     fi
     # The executable resides in /opt/rustmaid. Only instance state belongs here.
@@ -387,7 +446,10 @@ migrate_storage() (
     echo "数据和插件现位于 $state。"
 )
 
-cat <<'MENU'
+if [[ ${1:-} == install ]]; then
+    choice=1
+else
+    cat <<'MENU'
 1) Docker 安装 RustMaid
 2) 删除容器
 3) 停止容器
@@ -397,15 +459,22 @@ cat <<'MENU'
 7) 迁移持久化数据
 8) 退出
 MENU
-read -r -p "请输入编号：" choice
+    read -r -p "请输入编号：" choice
+fi
 [[ $choice == 8 ]] && exit 0
+if [[ $choice == 1 ]]; then
+    ensure_docker install
+else
+    ensure_docker manage
+fi
+if [[ ${docker_command[0]} == sudo ]]; then export RUSTMAID_SUDO_DOCKER=1; fi
 scratch=$(mktemp -d)
 trap 'rm -f -- "$scratch/source.yml" "$scratch/build.yml" "$scratch/defaults.yml"; rmdir -- "$scratch"' EXIT
 read_project_settings
 prepare_compose
 id=$(compose ps -aq "$service")
 if [[ -n $id ]]; then
-    directory=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$id")
+    directory=$("${docker_command[@]}" inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$id")
     if [[ -n $directory && $directory != "$release" ]]; then
         echo "同名 Compose 项目属于 $directory。请为此部署设置 COMPOSE_PROJECT_NAME。" >&2
         exit 1

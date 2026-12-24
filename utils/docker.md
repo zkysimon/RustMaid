@@ -4,7 +4,19 @@
 
 新版每种架构只构建**一份镜像**，含 Rust 主程序、CPython、Python 工作进程、Pyrogram 和 Telethon。默认 `latest` 跟随构建成功的主分支；要固定版本就用已发布的版本号。历史 `legacy` 和新版的 `版本号-legacy` 作为兼容标签，指向对应的**同一镜像摘要**。以前发布的固定标签不变，仍是当时的两种镜像。版本号含 `+` 时，镜像标签用 `_` 代替。
 
+## 自动准备 Docker
+
+一键安装和源码菜单的安装选项会先检查当前 Docker 连接及 `docker compose`。已有可用环境会直接复用。缺少引擎时，脚本会先完整下载 [Docker 官方安装脚本](https://get.docker.com)，再以管理员权限执行。支持的发行版和安装的软件包由官方脚本决定。若仍缺少 Compose 插件，会按架构下载 Docker 官方 Compose v5.8.1，校验固定 SHA-256 后安装。
+
+在 systemd 上首次安装引擎后，脚本会依次运行 `systemctl enable docker` 和 `systemctl start docker`。已有引擎停止时仅尝试启动，保留原开机启动设置。无 systemd 时尝试 OpenRC 或 `service`。在 WSL 2 中可复用 Docker Desktop 集成。远程 Docker 上下文不可用时，脚本保留原设置并提示检查连接。
+
+非 root 用户可能需要输入 `sudo` 密码。脚本按需提升软件安装、服务管理和 Docker 命令的权限，保留当前用户对实例目录的所有权，不会自动把用户加入 `docker` 组。
+
 ## 首次启动
+
+使用 [Docker 一键安装](../README.md#docker-安装推荐) 时，选择父目录后在其下新建 `rustmaid/`，其中包含 Compose 文件、管理菜单和 `instance/`。也可在源码目录运行 `bash utils/docker.sh` 并选择 `1`。源码菜单首次创建 Compose 项目时，将你选择的 `父目录/rustmaid` 直接作为实例目录，挂载路径记在源码目录的 `.env` 中。已指定 `RUSTMAID_INSTANCE_DIR` 或已有项目时沿用原路径。
+
+选择迁移后，菜单会自动识别正在运行的本机 PagerMaid 容器及 systemd 服务。多个实例可按编号选择。菜单会在镜像准备完毕后停止选中的旧实例，只在导入期间以只读方式挂载旧目录。未找到可用实例时，请停止旧服务并提供宿主机上的实例根目录。仅存在于容器内部、没有可读宿主机挂载的文件需要先导出。常驻服务只使用新实例卷。[迁移范围与注意事项](../INSTALL.md#从本机-pagermaid-迁移)
 
 以下命令在 Linux 主机上一个新的空目录中执行。下载 Compose 模板，创建仅允许当前账号访问的实例目录，并在 `.env` 中记录其所有者。已有源码检出的用户也可用 `cp -n docker-compose.gen.yml docker-compose.yml` 取得同一份模板。
 
@@ -15,18 +27,31 @@ mkdir -m 700 instance
 docker compose pull && docker compose run --rm --no-deps --pull never rustmaid init
 ```
 
-在 `instance/data/config.yml` 中填写 Telegram 的 `api_id` 和 `api_hash`，也可通过 `API_ID`、`API_HASH` 传入。旧会话字符串可使用 `STRING_SESSION`。首次登录在前台按提示授权，完成后按 Ctrl+C 停止该进程，再启动后台服务。同一个实例只能由一个主进程写入。[申请 Telegram API 凭据](https://my.telegram.org/apps)
+直接使用 Compose 时，全新安装在终端选择语言、输入 [Telegram 应用的 api_id 和 api_hash](https://my.telegram.org/apps)，并选择是否启用 Web 面板。若要迁移，请将上面的 `docker compose run` 换为以下命令，按实际情况替换旧目录路径。
 
 ```sh
-docker compose run --rm --no-deps --service-ports rustmaid run
+docker compose run --rm --no-deps --pull never -v "$HOME/pagermaid:/run/rustmaid-import:ro" rustmaid init --migrate-from /run/rustmaid-import
 ```
 
+应用密钥和面板密钥不会回显。扫码登录时，打开手机 Telegram 的「设置 → 设备 → 连接桌面设备」扫描终端中的二维码。也可选择手机号码登录并输入验证码。账号开启两步验证时再按提示输入密码。
+
+授权完成后，`init` 自动退出，下一次启动复用同一实例卷中的会话。如果是从源码目录使用 `bash utils/docker.sh` 选择 `1`，脚本会自动完成以下启动步骤。如果在授权中断后重试，仍可再次执行 `init` 或重新选择安装。
+
 ```sh
-docker compose pull && docker compose up -d --no-build
+docker compose up -d --no-build
 docker compose logs -f rustmaid
 ```
 
-需要 Web 管理时，在 `.env` 中启用 `WEB_ENABLE`、设置私有 `WEB_SECRET_KEY`，并在 Compose 文件中启用回环端口映射。通过网页授权还需启用 `WEB_LOGIN`。新容器默认名为 `rustmaid`，服务键为 `rustmaid`。同机多实例应分别设置 `COMPOSE_PROJECT_NAME`、`RUSTMAID_CONTAINER` 和 `RUSTMAID_INSTANCE_DIR`。
+在向导中设置至少 32 字节的 Web 访问密钥即可启用管理面板。回车跳过则保持关闭。新模板只在宿主机回环地址发布端口，默认地址为 [http://127.0.0.1:3333/admin](http://127.0.0.1:3333/admin)。即使未启用面板，模板也会预留端口。多实例可分别设置 `WEB_PORT`、`COMPOSE_PROJECT_NAME`、`RUSTMAID_CONTAINER` 和 `RUSTMAID_INSTANCE_DIR`。已有部署沿用原端口配置。需要使用网页授权时，启用 `WEB_LOGIN` 和 `WEB_ENABLE` 并设置私有 `WEB_SECRET_KEY`，启动服务后在面板中完成授权。
+
+### 自动部署
+
+在部署环境设置 `API_ID`、`API_HASH` 和已有的 `STRING_SESSION`，再运行下列命令。环境变量中的密钥不会被写入配置文件。语言可指定 `zh-cn`、`zh-tw`、`en` 或 `ja`。`PGM_LANGUAGE` 可指定首次语言，并在运行时优先于配置文件。
+
+```sh
+docker compose run --rm --no-deps -T rustmaid init --non-interactive --language en
+docker compose up -d --no-build
+```
 
 ## 在容器内更新应用
 

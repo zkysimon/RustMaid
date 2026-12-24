@@ -173,7 +173,7 @@ pub fn registrations_for(language: &Catalog) -> Vec<Value> {
                     language.text("user_target_parameters", parameters).to_owned()
                 }
                 "log" | "uslog" => language.text("log_parameters", parameters).to_owned(),
-                "selfprune" | "yourprune" | "re" => language
+                "selfprune" | "yourprune" | "re" | "username" | "name" | "bio" => language
                     .text(&format!("{name}_parameters"), parameters)
                     .to_owned(),
                 "rmpfp" if language.is_configured() => {
@@ -358,9 +358,10 @@ pub async fn invoke(
     cmd.command_id()?;
     cmd.topic()?;
     if !matches!(handler, "name" | "username" | "bio" | "rmpfp") && cmd.has_subdialog()? {
-        return Ok(Some(cmd.response(
+        return Ok(Some(cmd.response(cmd.lang.text(
+            "account_ordinary_chat",
             "This command needs an ordinary conversation or forum topic.",
-        )));
+        ))));
     }
     let outcome = match handler {
         "name" | "username" | "bio" => cmd.update_profile(handler, args).await,

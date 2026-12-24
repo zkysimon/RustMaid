@@ -77,7 +77,12 @@ impl Failure {
             Self::Unavailable => catalog
                 .text("telegram_connection_failed", "Telegram connection failed.")
                 .into(),
-            Self::Incomplete => "Telegram returned an incomplete dialog list.".into(),
+            Self::Incomplete => catalog
+                .text(
+                    "stats_incomplete",
+                    "Telegram returned an incomplete dialog list.",
+                )
+                .into(),
         }
     }
 }
@@ -284,7 +289,11 @@ impl Command<'_> {
         }
         let unknown = count(Kind::Unknown);
         if unknown != 0 {
-            status_field(&mut out, "Unclassified", &unknown.to_string());
+            status_field(
+                &mut out,
+                self.lang.text("stats_unknown", "Unclassified"),
+                &unknown.to_string(),
+            );
         }
         Ok(out)
     }

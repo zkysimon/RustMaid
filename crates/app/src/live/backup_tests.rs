@@ -35,6 +35,7 @@ fn recovery_joins_old_writers_under_the_lease_before_restarting() -> Result<()> 
             owner: 42,
             archive,
             notice: notice.clone(),
+            failure: "restore failed".into(),
         },
         lease,
     ));

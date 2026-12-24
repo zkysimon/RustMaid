@@ -25,7 +25,9 @@ pagermaid-services = { path = "../services" }
 pagermaid-telegram = { path = "../telegram" }
 pagermaid-user-commands = { path = "../user-commands" }
 pagermaid-web = { path = "../web" }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 regex = "1"
+rpassword = "7"
 rustmaid-self-update = { path = "../self-update" }
 semver = "1"
 serde_yaml_ng = "0.10"
@@ -37,6 +39,12 @@ tokio.workspace = true
 tar = { version = "0.4.44", default-features = false }
 tempfile.workspace = true
 unicode-normalization = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["termios"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

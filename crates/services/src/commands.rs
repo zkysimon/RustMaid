@@ -31,6 +31,14 @@ pub struct StatusSnapshot {
 #[error("Reply sender ID is unavailable. Supply the intended peer ID.")]
 pub struct SudoReplyRequired;
 
+impl SudoReplyRequired {
+    pub fn message(self, language: &Catalog) -> String {
+        language
+            .text("sudo_reply_required", &self.to_string())
+            .to_owned()
+    }
+}
+
 fn status_field(text: &mut FormattedText, label: &str, value: &str) {
     text.push("\n");
     text.push(label);
@@ -38,15 +46,20 @@ fn status_field(text: &mut FormattedText, label: &str, value: &str) {
     text.styled(TextStyle::Code, value);
 }
 
-fn ids(event: &Event) -> FormattedText {
+/// The plain service command and Telegram's detailed lookup share these fields.
+pub fn message_ids(event: &Event, language: &Catalog) -> FormattedText {
     let mut text = FormattedText::new();
     for (index, (label, id)) in [
-        ("Chat", event.chat_id),
-        ("Sender", event.sender_id),
-        ("Message", event.id),
+        (language.text("id_chat", "Chat"), event.chat_id),
+        (language.text("id_sender", "Sender"), event.sender_id),
+        (language.text("id_message", "Message"), event.id),
     ]
     .into_iter()
-    .chain(event.topic_id.map(|id| ("Topic", id)))
+    .chain(
+        event
+            .topic_id
+            .map(|id| (language.text("id_topic", "Topic"), id)),
+    )
     .enumerate()
     {
         if index > 0 {
@@ -136,6 +149,11 @@ const COMMANDS: &[Command] = &[
 ];
 
 pub fn builtin_registrations() -> Vec<Registration> {
+    localized_builtin_registrations(&Catalog::default())
+}
+
+/// Metadata for a newly published application generation and its help endpoint.
+pub fn localized_builtin_registrations(language: &Catalog) -> Vec<Registration> {
     let mut rows: Vec<_> = COMMANDS
         .iter()
         .map(|cmd| {
@@ -145,9 +163,9 @@ pub fn builtin_registrations() -> Vec<Registration> {
             r.permission = Some(cmd.permission.to_owned());
             r.sudo = !permissions::owner_only(cmd.permission);
             r.disallow_alias = cmd.name == "alias";
-            r.metadata
-                .insert("description".into(), cmd.description.into());
-            r.metadata.insert("parameters".into(), cmd.usage.into());
+            let (usage, description) = help_fields(&r, language);
+            r.metadata.insert("parameters".into(), usage.into());
+            r.metadata.insert("description".into(), description.into());
             r
         })
         .collect();
@@ -157,6 +175,31 @@ pub fn builtin_registrations() -> Vec<Registration> {
         row.parent = Some("sudo".to_owned());
         row.permission = Some(format!("system.{sub}"));
         row.need_admin = true;
+        let fallback = match sub {
+            "on" => "Enable sudo commands for authorized users and chats.",
+            "off" => "Disable sudo commands without removing members.",
+            "add" => {
+                "Add a user or chat to the sudo list by ID, by reply or from the current chat."
+            }
+            "remove" => {
+                "Remove a user or chat from the sudo list by ID, by reply or from the current chat."
+            }
+            "list" => {
+                "Show sudo status, members, group memberships and individual permission rules."
+            }
+            "glist" => "List the permission rules for a sudo group.",
+            "gaddu" => "Add a sudo member to a permission group.",
+            "gdelu" => "Remove a sudo member from a permission group.",
+            "gaddp" => "Add a permission rule to a sudo group.",
+            "gdelp" => "Remove a permission rule from a sudo group.",
+            "uaddp" => "Add a permission rule directly to a sudo member.",
+            "udelp" => "Remove an individual permission rule from a sudo member.",
+            "grename" => "Rename a sudo group and transfer its memberships and permission rules.",
+            _ => unreachable!("unregistered sudo subcommand"),
+        };
+        let description = language.text(&format!("sudo_{sub}_des"), fallback);
+        row.metadata
+            .insert("description".into(), description.into());
         rows.push(row);
     }
     rows
@@ -192,39 +235,26 @@ fn help_fields(row: &Registration, language: &Catalog) -> (String, String) {
             _ => translated.to_owned(),
         }
     };
-    // The archived sysinfo_des names external programs. Describe the native
-    // report with the actual, localized field names instead.
+    // Older sysinfo_des entries name external programs. Use the native fields.
     let description = if row.plugin == PLUGIN && original == "sysinfo" && language.is_configured() {
         let fields = [
             language.text("status_platform", "Host platform"),
             language.text("status_release", "Kernel version"),
             language.text("status_uptime", "Uptime"),
-            "CPU",
+            language.text("sysinfo_cpu", "CPU"),
             language.text("status_ram", "RAM Usage"),
             language.text("sysinfo_disk", "Disk"),
         ]
         .join(", ");
-        language.text("sysinfo_native_des", &fields).to_owned()
+        language
+            .text("sysinfo_native_des", "{fields}")
+            .replace("{fields}", &fields)
     } else {
         language
-            .text(&format!("{original}_des"), description)
+            .text(&format!("{name}_des"), description)
             .to_owned()
     };
     (usage, description)
-}
-
-/// Metadata for a newly published application generation and its help endpoint.
-pub fn localized_builtin_registrations(language: &Catalog) -> Vec<Registration> {
-    let mut rows = builtin_registrations();
-    if language.is_configured() {
-        for row in rows.iter_mut().filter(|r| r.parent.is_none()) {
-            let (usage, description) = help_fields(row, language);
-            row.metadata.insert("parameters".into(), usage.into());
-            row.metadata
-                .insert("description".into(), description.into());
-        }
-    }
-    rows
 }
 
 const SUDO_CHILDREN: &[&str] = &[
@@ -491,9 +521,10 @@ impl Context<'_> {
             }
             ["set", name, spelling] => {
                 if *name == "alias" {
-                    return Err(invalid(
+                    return Err(invalid(self.language.text(
+                        "alias_fixed",
                         "The alias management command has a fixed spelling.",
-                    ));
+                    )));
                 }
                 let conflict = self
                     .registered
@@ -512,9 +543,13 @@ impl Context<'_> {
                         .iter()
                         .any(|(n, a)| n != name && a.eq_ignore_ascii_case(spelling))
                 {
-                    return Err(invalid("That command spelling is already in use."));
+                    return Err(invalid(
+                        self.language
+                            .text("alias_exist", "That command spelling is already in use."),
+                    ));
                 }
-                config::set_alias(self.db, name, spelling)?;
+                config::set_alias(self.db, name, spelling)
+                    .map_err(|error| self.validation_error(error, "alias_invalid"))?;
                 Ok(format!("{name} > {spelling}").into())
             }
             ["del" | "remove", name] => {
@@ -523,22 +558,41 @@ impl Context<'_> {
                     .execute("DELETE FROM pm_aliases WHERE command=?1", [name])?
                     == 0
                 {
-                    return Err(invalid("No such alias."));
+                    return Err(invalid(
+                        self.language.text("alias_no_exist", "No such alias."),
+                    ));
                 }
-                Ok(format!("Removed alias for {name}.").into())
+                Ok(self
+                    .language
+                    .text("alias_removed", "Removed alias for {command}.")
+                    .replace("{command}", name)
+                    .into())
             }
-            _ => Err(invalid(
-                "Usage: alias list | set COMMAND ALIAS | del COMMAND",
-            )),
+            _ => Err(invalid(format!(
+                "{}: alias {}",
+                self.language.text("use_method", "Usage"),
+                self.language
+                    .text("alias_parameters", "list | set COMMAND ALIAS | del COMMAND")
+            ))),
+        }
+    }
+
+    fn validation_error(&self, error: anyhow::Error, key: &str) -> anyhow::Error {
+        if error.is::<InvalidInput>() {
+            invalid(self.language.text(key, &error.to_string()))
+        } else {
+            error
         }
     }
 
     fn target(&self, explicit: Option<&str>) -> Result<i64> {
         let parse = |s: &str| {
-            s.parse::<i64>()
-                .ok()
-                .filter(|id| *id != 0)
-                .ok_or_else(|| invalid("Expected a nonzero numeric peer ID."))
+            s.parse::<i64>().ok().filter(|id| *id != 0).ok_or_else(|| {
+                invalid(
+                    self.language
+                        .text("sudo_invalid_id", "Expected a nonzero numeric peer ID."),
+                )
+            })
         };
         if let Some(s) = explicit {
             return parse(s);
@@ -559,11 +613,14 @@ impl Context<'_> {
             .iter()
             .any(|key| raw.get(*key).is_some_and(|value| !value.is_null()))
             {
-                return Err(invalid(SudoReplyRequired.to_string()));
+                return Err(invalid(SudoReplyRequired.message(&self.language)));
             }
         }
         if self.event.chat_id == 0 {
-            return Err(invalid("Chat ID is unavailable."));
+            return Err(invalid(
+                self.language
+                    .text("sudo_no_chat", "Chat ID is unavailable."),
+            ));
         }
         Ok(self.event.chat_id)
     }
@@ -597,16 +654,26 @@ impl Context<'_> {
             let (sign, name) = permission
                 .strip_prefix('-')
                 .map_or(("", permission), |n| ("-", n));
-            let (root, pattern) = name
-                .split_once('.')
-                .ok_or_else(|| invalid("Invalid wildcard permission."))?;
+            let (root, pattern) = name.split_once('.').ok_or_else(|| {
+                invalid(
+                    self.language
+                        .text("sudo_invalid_pattern", "Invalid wildcard permission."),
+                )
+            })?;
             if pattern.matches('*').count() != 1
                 || !matches!(root, "system" | "modules" | "plugins" | "plugins_root")
             {
-                return Err(invalid("Expected one wildcard inside a permission name."));
+                return Err(invalid(self.language.text(
+                    "sudo_invalid_pattern",
+                    "Expected one wildcard inside a permission name.",
+                )));
             }
-            let regex = regex::Regex::new(&pattern.replace('*', "(?s:.*)"))
-                .map_err(|_| invalid("Invalid permission pattern."))?;
+            let regex = regex::Regex::new(&pattern.replace('*', "(?s:.*)")).map_err(|_| {
+                invalid(
+                    self.language
+                        .text("sudo_invalid_pattern", "Invalid permission pattern."),
+                )
+            })?;
             let matches: BTreeSet<_> = self
                 .registered
                 .iter()
@@ -617,13 +684,18 @@ impl Context<'_> {
                 })
                 .collect();
             if matches.is_empty() {
-                return Err(invalid("No registered permissions match."));
+                return Err(invalid(
+                    self.language
+                        .text("sudo_no_match", "No registered permissions match."),
+                ));
             }
             for name in matches {
-                permissions::rule(self.db, subject, &format!("{sign}{name}"), add)?;
+                permissions::rule(self.db, subject, &format!("{sign}{name}"), add)
+                    .map_err(|error| self.validation_error(error, "sudo_invalid_permission"))?;
             }
         } else {
-            permissions::rule(self.db, subject, permission, add)?;
+            permissions::rule(self.db, subject, permission, add)
+                .map_err(|error| self.validation_error(error, "sudo_invalid_permission"))?;
         }
         Ok(())
     }
@@ -787,22 +859,32 @@ impl Context<'_> {
                 .update_member_policy(rest.get(1).copied(), |id| {
                     let subject = id.to_string();
                     if sub.starts_with('g') {
-                        permissions::role(self.db, &subject, value, sub == "gaddu")?;
+                        permissions::role(self.db, &subject, value, sub == "gaddu")
+                            .map_err(|error| self.validation_error(error, "sudo_invalid_group"))?;
                     } else {
                         self.change_rule(&subject, value, sub == "uaddp")?;
                     }
-                    Ok(format!("Updated policy for {subject}."))
+                    Ok(self
+                        .language
+                        .text("sudo_policy_updated", "Updated policy for {subject}.")
+                        .replace("{subject}", &subject))
                 }),
             ("gaddp" | "gdelp", [group, name] | [group, name, _]) => {
                 self.update_member_policy(rest.get(2).copied(), |_| {
                     self.change_rule(group, name, sub == "gaddp")?;
-                    Ok(format!("Updated policy for group {group}."))
+                    Ok(self
+                        .language
+                        .text("sudo_group_updated", "Updated policy for group {group}.")
+                        .replace("{group}", group))
                 })
             }
             ("grename", [old, new] | [old, new, _]) => {
                 self.update_member_policy(rest.get(2).copied(), |_| {
                     if !permissions::valid_field(old) || !permissions::valid_field(new) {
-                        return Err(invalid("Invalid group name."));
+                        return Err(invalid(
+                            self.language
+                                .text("sudo_invalid_group", "Invalid group name."),
+                        ));
                     }
                     if old != new {
                         self.db.execute(
@@ -820,7 +902,15 @@ impl Context<'_> {
                         self.db
                             .execute("DELETE FROM pm_policy WHERE subject=?1", [old])?;
                     }
-                    Ok(format!("Group {old} renamed to {new}."))
+                    if self.language.is_configured() {
+                        Ok(format!(
+                            "{} {old} → {new}",
+                            self.language
+                                .text("sudo_group_rename_per", "Renamed group:")
+                        ))
+                    } else {
+                        Ok(format!("Group {old} renamed to {new}."))
+                    }
                 })
             }
             _ => Ok(self.sudo_usage()),
@@ -991,7 +1081,7 @@ impl Services {
             admitted = true;
             let handler = call.registration.handler.as_str();
             let language = match handler {
-                "ping" | "id" => Catalog::default(),
+                "ping" => Catalog::default(),
                 _ => self.language()?,
             };
             let context = Context {
@@ -1022,7 +1112,7 @@ impl Services {
                 "lang" => self.language_command(args, &context.language)?,
                 "sysinfo" => return Ok(Reply::SystemInfo(context.language)),
                 "ping" => "Pong!".into(),
-                "id" => ids(event),
+                "id" => message_ids(event, &context.language),
                 "prefix" => context.prefix(args)?.into(),
                 "alias" => context.alias(args)?,
                 "sudo" => context.sudo(args)?,
@@ -1061,11 +1151,10 @@ impl Services {
             Ok(Reply::SystemInfo(language)) => {
                 event.formatted_response(crate::sysinfo::render(&self.0.dir, &language))
             }
-            Err(error)
-                if admitted
-                    && (error.is::<InvalidInput>()
-                        || (expected.is_none() && error.is::<SudoReplyRequired>())) =>
-            {
+            Err(error) if admitted && expected.is_none() && error.is::<SudoReplyRequired>() => {
+                event.response(SudoReplyRequired.message(&self.language()?))
+            }
+            Err(error) if admitted && error.is::<InvalidInput>() => {
                 event.response(error.to_string())
             }
             Err(error) => return Err(error),

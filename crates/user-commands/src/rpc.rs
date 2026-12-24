@@ -58,7 +58,7 @@ pub(super) fn user_error(
         ),
         (
             "USERNAME_NOT_MODIFIED",
-            Some("username_exist"),
+            Some("username_unchanged"),
             "That is already your username.",
             true,
         ),
@@ -94,7 +94,7 @@ pub(super) fn user_error(
         ),
         (
             "MESSAGE_DELETE_FORBIDDEN",
-            None,
+            Some("message_delete_forbidden"),
             "Telegram does not allow deleting that message.",
             false,
         ),
@@ -106,7 +106,7 @@ pub(super) fn user_error(
         ),
         (
             "MESSAGE_ID_INVALID",
-            None,
+            Some("message_unavailable"),
             "That message is no longer available.",
             false,
         ),
@@ -136,7 +136,7 @@ pub(super) fn user_error(
         ),
         (
             "FLOOD_WAIT",
-            None,
+            Some("telegram_rate_limited"),
             "Telegram rate-limited this action. Try again later.",
             false,
         ),

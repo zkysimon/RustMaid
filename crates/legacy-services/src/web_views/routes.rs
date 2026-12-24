@@ -687,7 +687,10 @@ fn index(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         .call_method1("RedirectResponse", ("/admin",))
 }
 
-const ASSETS: &[(&str, &str, &str)] = &[
+#[path = "../../../web/src/assets.rs"]
+mod files;
+
+const PAGES: &[(&str, &str, &str)] = &[
     (
         "/admin",
         "text/html",
@@ -697,26 +700,6 @@ const ASSETS: &[(&str, &str, &str)] = &[
         "/login",
         "text/html",
         include_str!("../../../web/assets/login.html"),
-    ),
-    (
-        "/pagermaid/assets/console.css",
-        "text/css",
-        include_str!("../../../web/assets/console.css"),
-    ),
-    (
-        "/pagermaid/assets/admin.js",
-        "text/javascript",
-        include_str!("../../../web/assets/admin.js"),
-    ),
-    (
-        "/pagermaid/assets/login.js",
-        "text/javascript",
-        include_str!("../../../web/assets/login.js"),
-    ),
-    (
-        "/pagermaid/assets/http.js",
-        "text/javascript",
-        include_str!("../../../web/assets/http.js"),
     ),
 ];
 
@@ -782,7 +765,7 @@ fn configure(module: &Bound<'_, PyModule>, instance: &Bound<'_, PyAny>) -> PyRes
         .call1((wrap_pyfunction!(index, py)?,))?;
     let partial = py.import("functools")?.getattr("partial")?;
     let respond = wrap_pyfunction!(static_response, py)?;
-    for &(path, mime, src) in ASSETS {
+    for &(path, mime, src) in PAGES.iter().chain(files::ASSETS) {
         let endpoint = partial.call1((&respond, src, mime))?;
         routes
             .call_method("get", (path,), Some(&settings))?

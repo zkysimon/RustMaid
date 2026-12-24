@@ -5,7 +5,6 @@ use grammers_tl_types::{enums as e, functions as f, types as t};
 use pagermaid_model::Action;
 
 use crate::{
-    invalid,
     peer::{Dialog, Page},
     rpc, translated_error, Command,
 };
@@ -210,7 +209,8 @@ impl Command<'_> {
                 break;
             }
             if page_number == 32 && selected.len() < selection.limit {
-                return Err(invalid(
+                return Err(translated_error(
+                    "prune_page_limit",
                     "The requested selection requires more than 32 pages. Choose a smaller range.",
                 ));
             }
@@ -249,7 +249,8 @@ impl Command<'_> {
             }
             first = reply_id.unwrap();
             if command - first > MAX_PRUNE {
-                return Err(invalid(
+                return Err(translated_error(
+                    "prune_range_limit",
                     "The prune range may span at most 1000 preceding message IDs.",
                 ));
             }
@@ -301,7 +302,11 @@ impl Command<'_> {
         if !range
             && !ids.is_empty()
             && !self
-                .begin_mutation(&dialog, "Deleting the selected messages…")
+                .begin_mutation(
+                    &dialog,
+                    self.lang
+                        .text("prune_process", "Deleting the selected messages…"),
+                )
                 .await?
         {
             return Ok(vec![]);
@@ -309,11 +314,19 @@ impl Command<'_> {
         let mut removed = 0;
         for batch in ids.chunks(PAGE_SIZE as usize) {
             if let Err(error) = self.delete_ids(&dialog, batch).await {
-                let cause = rpc::user_error(&error, &self.lang)
-                    .unwrap_or_else(|| "Telegram did not confirm the next batch.".into());
-                return Ok(
-                    self.response(format!("Confirmed deletion of {removed} messages. {cause}"))
-                );
+                let cause = rpc::user_error(&error, &self.lang).unwrap_or_else(|| {
+                    self.lang
+                        .text(
+                            "prune_unconfirmed",
+                            "Telegram did not confirm the next batch.",
+                        )
+                        .into()
+                });
+                let confirmed = self
+                    .lang
+                    .text("prune_partial", "Confirmed deletion of {count} messages.")
+                    .replace("{count}", &removed.to_string());
+                return Ok(self.response(format!("{confirmed} {cause}")));
             }
             removed += batch.len();
         }

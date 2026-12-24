@@ -98,7 +98,7 @@ mkdir -p "$stage/utils"
 cp -- INSTALL.md "$stage/"
 cp -- utils/{configure,install,install-common}.sh utils/docker.md "$stage/utils/"
 # Test the built-in ping independently of the Python plugin fixtures.
-"$stage/bin/$program$suffix" --root "$work/check" init
+"$stage/bin/$program$suffix" --root "$work/check" init </dev/null
 cat >"$work/ping-rpc.ndjson" <<'EOF'
 {"expect":{"op":"raw","chat_id":23,"extra":{"tl":"7He+egAAAAAAAAAA"}},"value":{"tl":"xXN3NBAAAAAAAAAAAAAAAAAAAAA="}}
 {"expect":{"op":"edit","chat_id":23,"message_id":7,"text":"Pong!"}}

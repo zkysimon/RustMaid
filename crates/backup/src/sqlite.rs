@@ -80,6 +80,33 @@ pub(crate) struct Images {
     pub(crate) remove: BTreeSet<String>,
 }
 
+/// Only on a private copy, before the first SQLite reader (including session
+/// conversion) opens it. Rebuild the transient index from the copied WAL.
+pub(crate) fn clean_staged(
+    resolve: impl Fn(&str) -> Result<PathBuf>,
+    tree: &Tree,
+    name: &str,
+) -> Result<()> {
+    for suffix in ["-shm", "-journal"] {
+        let sidecar = format!("{name}{suffix}");
+        if tree.files.contains_key(&sidecar) {
+            let path = resolve(&sidecar)?;
+            if suffix == "-journal" {
+                // A hot rollback journal can name a master journal
+                // elsewhere on disk. Leave recovery to its source.
+                let mut first = [0];
+                let n = File::open(&path)?.read(&mut first)?;
+                ensure!(
+                    n == 0 || first == [0],
+                    "archived hot rollback journal for {name:?}"
+                );
+            }
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
 /// On restore the source tree is private. SQLite rebuilds SHM from the
 /// archived WAL; only the resulting standalone main file goes into service.
 pub(crate) fn prepare(
@@ -169,25 +196,8 @@ pub(crate) fn prepare_from(
 
     for (index, name) in databases.into_iter().enumerate() {
         if live.is_some() {
-            for suffix in ["-shm", "-journal"] {
-                let sidecar = format!("{name}{suffix}");
-                if tree.files.contains_key(&sidecar) {
-                    let path = resolve(&sidecar)?;
-                    if suffix == "-journal" {
-                        // A hot rollback journal can name a master journal
-                        // elsewhere on disk. Leave recovery to its source.
-                        let mut first = [0];
-                        let n = File::open(&path)?.read(&mut first)?;
-                        ensure!(
-                            n == 0 || first == [0],
-                            "archived hot rollback journal for {name:?}"
-                        );
-                    }
-                    fs::remove_file(path)?;
-                }
-            }
-        }
-        if live.is_none() {
+            clean_staged(&resolve, tree, &name)?;
+        } else {
             // An explicitly selected main file still reads its adjacent WAL.
             // Validate companions even when they weren't requested as members.
             let main = resolve(&name)?;

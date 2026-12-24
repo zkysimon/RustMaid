@@ -2,6 +2,12 @@
 
 Rust 核心和 Python 工作进程随同一个包发布，可同时使用 Pyro 和 Modify 插件。官方预编译目标是 Linux amd64 和 arm64（glibc）；Windows 用户可通过 WSL 2 运行 Linux 容器。第三方插件有时需要额外的包或系统程序。
 
+首次安装可直接使用 [README 的两条一键命令](README.md#一键安装)。在源码目录也可以执行 `bash utils/quick-install.sh binary` 或 `bash utils/quick-install.sh docker`。两种模式均从官方发布渠道下载程序，选择的父目录下不能已有 `rustmaid`。已有部署请走更新流程。
+
+二进制脚本默认选用最近提供当前架构完整包及校验清单的 GitHub Release，可能包含预发布版本。可用 `RUSTMAID_VERSION` 指定发布标签。脚本依次检查 `RUSTMAID_PYTHON` 指定的解释器、`python3.10` 和 `python3`，确认 CPython ABI 与架构匹配，且能使用 `libpython`、`ensurepip` 和 `venv`。
+
+若没有兼容环境，脚本会下载 [python-build-standalone](https://github.com/astral-sh/python-build-standalone/releases/tag/20261009) 的 CPython 3.10.22，按架构校验脚本内固定的 SHA-256，安装至 `python/`。无需替换系统解释器或修改系统 PATH。程序、虚拟环境、实例分别位于安装目录的 `release/`、`venv/`、`instance/`。在安装目录运行 `./start.sh` 即可再次启动，请保留 `python/` 和 `venv/` 的相对位置。
+
 ## 用 Docker Compose 安装
 
 推荐使用官方镜像 `ghcr.io/zkysimon/rustmaid:latest`。Docker 自动选择架构；镜像带好 CPython 和两个 SDK。先按[首次启动步骤](utils/docker.md#首次启动)准备配置和授权。已有部署保留原服务、挂载及环境变量，在原项目目录执行：
@@ -31,11 +37,14 @@ export VIRTUAL_ENV="$PWD/venv"
 "$VIRTUAL_ENV/bin/python" -m pip install --no-index --no-compile --only-binary=:all: --require-hashes \
   --find-links ./legacy/wheels -r ./legacy/requirements.txt
 export PYTHONHOME="$(python3.10 -I -c 'import sys; print(sys.base_prefix)')"
-./bin/rustmaid --root "$instance" init
-./bin/rustmaid --root "$instance" apt status
+./bin/rustmaid --root "$instance" run
 ```
 
-在 `$instance/data/config.yml` 填写自己的 [Telegram API 凭据](https://my.telegram.org/apps)，然后用 `./bin/rustmaid --root "$instance" run` 在前台授权。CLI 管理、备份及回放会独占实例，使用前先停止占用该实例的其他进程。账号凭据、会话文件仅应让运行账号读写。
+首次 `run` 选择语言后，可选择全新安装或从本机 PagerMaid 迁移。全新安装会引导你输入 [Telegram API 凭据](https://my.telegram.org/apps) 并选择是否设置 Web 面板密钥。接着用 Telegram 扫码，或输入带国家或地区代码的手机号码和验证码。账号开启两步验证时，还需输入密码。登录后服务继续在前台运行。窗口太小时可按提示调整终端尺寸，或输入 `2` 改用手机号码。
+
+如需单独初始化，用 `./bin/rustmaid --root "$instance" init` 在授权后退出。初始化保留已有配置。自动部署可用 `init --non-interactive --language en` 跳过交互，并通过环境提供 `API_ID`、`API_HASH` 和已有的 `STRING_SESSION`。语言代码支持 `zh-cn`、`zh-tw`、`en`、`ja`。未指定时优先使用 `PGM_LANGUAGE`，无交互且未指定语言时使用简体中文。
+
+输入的应用凭据和可选 Web 密钥保存在 `$instance/data/config.yml` 中，环境变量中的密钥不会复制到文件。验证码与两步验证密码仅用于本次登录。请限制实例目录的读写权限。CLI 管理、备份及回放会独占实例，使用前先停止占用该实例的其他进程。
 
 ## 从源码构建
 
@@ -69,7 +78,7 @@ RustMaid 会静态检查附件的 Python 源码。发现动态执行代码、启
 
 ## systemd 与 runit
 
-Linux systemd 安装脚本使用已构建的二进制。先用服务账号完成首次配置和前台授权，停止前台进程，再将实例交给 systemd。以下示例假定 `/srv/rustmaid/account` 已归服务账号所有。
+Linux systemd 安装脚本使用已构建的二进制。首次在终端安装时，脚本以服务账号运行向导，在授权成功后启动服务。以下示例假定 `/srv/rustmaid/account` 已归服务账号所有。
 
 ```sh
 sudo env PAGERMAID_ROOT=/srv/rustmaid/account bash utils/install.sh install
@@ -86,6 +95,23 @@ journalctl -u rustmaid.service -f
 umask 077
 exec chpst -u rustmaid /opt/rustmaid/bin/rustmaid --root /srv/rustmaid/account run
 ```
+
+## 从本机 PagerMaid 迁移
+
+建议先备份旧目录。在新的空实例中选择迁移。Linux 向导会查找正在运行的 PagerMaid 容器挂载目录和 systemd 系统服务、当前用户服务的工作目录。唯一匹配时直接选用，多个匹配时选择编号。选中的实例在复制前自动停止，复制失败时尝试恢复。请使用有权读取旧目录和管理相应服务的账号。旧服务的开机启动策略不会自动修改，请避免重启主机时新旧实例同时上线。
+
+没有检测到可用实例时，先手动停止旧进程，再按提示输入包含 `data/` 或 `config.yml` 的旧实例根目录。直接指定路径也会跳过检测和自动停机。
+
+```sh
+./bin/rustmaid --root "$HOME/rustmaid-new" run --migrate-from "$HOME/pagermaid"
+```
+
+- 新旧目录需要彼此独立，不可相同或互相包含。迁移不会覆盖目标已有的配置、数据或插件。原目录保留，不会执行旧项目的安装脚本。
+- 复制旧实例的 `data/`，优先使用其中的配置，缺少时读取根目录的 `config.yml`。向导会询问缺失的 Telegram 凭据。旧会话有效时可直接登录，否则按提示授权。遇到冲突的账号会话时，先在旧实例的备份副本中确认要保留的账号。
+- 插件默认不迁移。仅在信任旧插件时选择复制，已启用的插件在服务启动时可以使用账号权限。旧虚拟环境、外部 Redis 和 `.env` 不会自动迁入。若原先使用 `STRING_SESSION` 或 `BOT_TOKEN`，请将这类环境部署和本机文件迁移分开处理。
+- 只想离线复制时用 `init --non-interactive --migrate-from 旧目录`。可加 `--with-plugins` 包含插件，加 `--language ja` 等参数指定新实例语言。不指定语言时离线迁移保留原配置。完成后使用新实例路径运行 `run`，不用再次传入迁移参数。
+
+**同一份 Telegram 会话不要在两处同时运行。** 若需回退，先停止新实例，再启动旧实例。
 
 ## 迁移、更新与回退
 

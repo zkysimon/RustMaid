@@ -151,6 +151,7 @@ async fn upload_refuses_a_log_from_the_original_distribution_in_every_chat() -> 
         request.topic_id = None;
         runtime.dispatch(request).await?;
     }
+    let language = runtime.builtins.services().language()?;
     {
         let actions = rpc.0.lock().unwrap();
         assert_eq!(actions.len(), 2);
@@ -159,8 +160,12 @@ async fn upload_refuses_a_log_from_the_original_distribution_in_every_chat() -> 
             assert_eq!(action.op, "edit");
             assert_eq!(
                 action.text,
-                crate::package_exchange::PrivatePackageFile.to_string()
+                language.text(
+                    "apt_private_file",
+                    &crate::package_exchange::PrivatePackageFile.to_string()
+                )
             );
+            assert!(!action.text.contains("player.log"));
         }
     }
     runtime.close_plugins().await?;

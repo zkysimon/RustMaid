@@ -193,7 +193,7 @@ async fn native_and_sdk_use_only_the_authorized_packets_reply() -> Result<()> {
     assert_eq!(db.sudo_members()?, [77]);
     assert_eq!(
         tg.answers.lock().unwrap().last().unwrap().text,
-        SudoReplyRequired.to_string()
+        SudoReplyRequired.message(&db.language()?)
     );
     let (cmd, mut changed) = group(28, 42, ",manage add", Some(20));
     changed.message = ",manage remove".into();
@@ -202,7 +202,7 @@ async fn native_and_sdk_use_only_the_authorized_packets_reply() -> Result<()> {
     assert_eq!(db.sudo_members()?, [77]);
     assert_eq!(
         tg.answers.lock().unwrap().last().unwrap().text,
-        SudoReplyRequired.to_string()
+        SudoReplyRequired.message(&db.language()?)
     );
     for text in [",manage list", ",manage uaddp"] {
         let mut packet = group(29, 42, text, Some(20)).0;

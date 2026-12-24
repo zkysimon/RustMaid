@@ -23,6 +23,9 @@ use tokio::{net::TcpListener, sync::watch};
 
 pub use backend::*;
 
+/// Locales supported by the embedded UI and its localized command list.
+pub const LANGUAGES: [&str; 4] = ["zh-cn", "zh-tw", "en", "ja"];
+
 pub struct WebConfig {
     secret: watch::Receiver<String>,
     pub version_code: u32,

@@ -16,11 +16,11 @@ use crate::{
     transport::Transport,
 };
 
-pub(super) fn registration() -> Value {
+pub(super) fn registration(language: &pagermaid_services::i18n::Catalog) -> Value {
     json!({"plugin":MANAGEMENT,"handler":"update","dialect":"pm","command":"update",
         "kind":"message","sudo":false,"need_admin":true,"builtin":true,
         "permission":"system.update","parameters":"[true|debug]",
-        "description":"Update RustMaid and restart with the verified release."})
+        "description":language.text("update_des", "Update RustMaid and restart with the verified release.")})
 }
 
 #[derive(Default)]

@@ -1,21 +1,27 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-language="">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Sign in · RustMaid</title>
+  <link rel="icon" href="/pagermaid/assets/mark.svg">
   <link rel="stylesheet" href="/pagermaid/assets/console.css">
   <script type="module" src="/pagermaid/assets/login.js"></script>
 </head>
 <body class="single">
-  <main class="card">
-    <p class="brand">RustMaid</p>
-    <h1>Console sign-in</h1>
-    <form id="login">
-      <label>Web password <input name="password" type="password" autocomplete="current-password" autofocus></label>
-      <button type="submit">Sign in</button>
-    </form>
-    <p role="status" id="notice"></p>
+  <header class="mast"><a class="brand" href="/admin"><img src="/pagermaid/assets/mark.svg" width="38" height="38" alt="">RustMaid</a>
+    <label class="language" data-icon="globe"><select id="language" data-aria="language"></select><span data-icon="down"></span></label>
+  </header>
+  <main>
+    <div class="scene" aria-hidden="true"></div>
+    <div class="entry">
+      <h1 data-i18n="loginTitle"></h1>
+      <form id="login" method="post">
+        <label><span data-i18n="webKey"></span><input name="password" type="password" autocomplete="current-password" autofocus></label>
+        <button class="primary" type="submit" data-icon="right" data-i18n="signIn"></button>
+      </form>
+      <p role="status" id="notice"></p>
+    </div>
   </main>
 </body>
 </html>

@@ -383,7 +383,8 @@ fn native_clock_language_and_system_info_through_live_commands() -> Result<()> {
     );
     let report = lang_reply.text;
     assert!(report.contains(tr("lang_current_lang")) && report.contains(current_lang));
-    assert!(report.contains(tr("lang_all_lang")) && report.contains("en，ja，zh-cn，zh-tw"));
+    let codes = ["en", "ja", "zh-cn", "zh-tw"].join(tr("lang_separator"));
+    assert!(report.contains(tr("lang_all_lang")) && report.contains(&codes));
     for bad in ["../zh-cn", "zz-missing", "en extra"] {
         assert_eq!(response(&services, &format!(",lang {bad}"))?.text, report);
         assert_eq!(fs::read(&file)?, external.as_bytes());
@@ -460,7 +461,7 @@ fn native_clock_language_and_system_info_through_live_commands() -> Result<()> {
         assert!((os.total_memory() as f64 / 1024f64.powi(power) - number).abs() <= 0.051);
     }
     if fs2::total_space(&data).is_ok_and(|total| total > 0) {
-        assert!(fields["Disk"].contains(" / "));
+        assert!(fields[tr("sysinfo_disk")].contains(" / "));
     }
 
     let changed = response(&services, ",lang ja")?.text;

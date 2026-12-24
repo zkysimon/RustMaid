@@ -206,6 +206,9 @@ async fn identity_localized_hidden_source_is_plain_text_and_does_not_reveal_name
         lang,
     )
     .await;
+    assert!(actions[0]
+        .text
+        .starts_with("对话: -7\n发送者: 42\n消息: 213"));
     assert!(actions[0].text.contains("转发来源: 已隐藏"));
     assert!(!actions[0].text.contains("Private Hidden Name"));
     let styles = styled_parts(&actions[0]);

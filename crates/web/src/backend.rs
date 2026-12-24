@@ -114,6 +114,17 @@ pub trait Management: Send + Sync + 'static {
     async fn query(&self, query: Query) -> WebResult<Value>;
     async fn apply(&self, change: Change) -> WebResult<()>;
 
+    /// The effective built-in language for this instance, when it is one of the
+    /// languages exposed by the management page.
+    async fn language(&self) -> Option<String> {
+        None
+    }
+
+    /// Help rows localized for a requested supported language.
+    async fn localized_commands(&self, _language: &str) -> WebResult<Value> {
+        self.query(Query::Commands).await
+    }
+
     /// Rows for the historical worker model with numeric catalog versions.
     async fn legacy_remote_plugins(&self) -> WebResult<Value> {
         self.query(Query::RemotePlugins).await

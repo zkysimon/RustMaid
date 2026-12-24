@@ -21,6 +21,96 @@ impl Login for NoAccount {
     }
 }
 
+#[test]
+fn localized_help_only_replaces_builtin_text() {
+    let mut current = json!([
+        {
+            "plugin": crate::contract::BUILTINS,
+            "handler": "help",
+            "command": "help",
+            "description": "English help",
+            "parameters": "old parameters",
+            "priority": 7
+        },
+        {
+            "plugin": "third-party",
+            "handler": "help",
+            "command": "help",
+            "description": "Plugin help",
+            "parameters": "plugin parameters",
+            "priority": 1
+        }
+    ]);
+    let localized = vec![json!({
+        "plugin": crate::contract::BUILTINS,
+        "handler": "help",
+        "command": "help",
+        "description": "Localized help",
+        "parameters": "localized parameters"
+    })];
+
+    localize_builtin_rows(&mut current, &localized).unwrap();
+
+    assert_eq!(current[0]["description"], "Localized help");
+    assert_eq!(current[0]["parameters"], "localized parameters");
+    assert_eq!(current[0]["priority"], 7);
+    assert_eq!(current[1]["description"], "Plugin help");
+    assert_eq!(current[1]["parameters"], "plugin parameters");
+    assert_eq!(current[1]["priority"], 1);
+}
+
+#[test]
+fn help_language_whitelist_excludes_custom_catalogs() {
+    assert!(supported_language("zh-cn"));
+    assert!(supported_language("zh-tw"));
+    assert!(supported_language("en"));
+    assert!(supported_language("ja"));
+    assert!(!supported_language("custom"));
+    assert!(!supported_language("ZH-CN"));
+}
+
+#[tokio::test]
+async fn browser_language_localizes_the_live_command_list_without_changing_the_instance(
+) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let instance = Instance::open(dir.path())?;
+    let config = dir.path().join("data/config.yml");
+    let original = fs::read(&config)?;
+    let runtime = Runtime::open(instance, None, Arc::new(NoAccount))?;
+    runtime.start_plugins().await?;
+    let console = Console {
+        runtime: runtime.clone(),
+        account: Arc::new(NoAccount),
+    };
+    let current = console.query(Query::Commands).await.unwrap();
+    assert!(!current.as_array().unwrap().is_empty());
+    for language in crate::setup::LANGUAGES {
+        let rows = console.localized_commands(language).await.unwrap();
+        let catalog = Catalog::load(dir.path(), Some(language));
+        for (command, key) in [
+            ("help", "help_des"),
+            ("apt install", "apt_install_des"),
+            ("sudo on", "sudo_on_des"),
+        ] {
+            let row = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["command"] == command)
+                .unwrap();
+            assert_eq!(
+                row["use"],
+                catalog.text(key, "missing"),
+                "{language}: {command}"
+            );
+        }
+    }
+    assert_eq!(current, console.query(Query::Commands).await.unwrap());
+    assert_eq!(original, fs::read(config)?);
+    runtime.close_plugins().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn passkey_console_uses_dedicated_steps_and_redacts_adapter_errors() -> Result<()> {
     struct FakeLogin;

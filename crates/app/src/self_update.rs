@@ -856,7 +856,7 @@ pub(crate) async fn ready() -> Result<()> {
 }
 
 fn is_service(cli: &Cli) -> bool {
-    matches!(cli.command, None | Some(Operation::Run))
+    matches!(cli.command, None | Some(Operation::Run(_)))
 }
 
 pub(crate) fn entry() -> Result<Cli> {

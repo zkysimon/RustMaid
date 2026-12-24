@@ -3,7 +3,6 @@ use grammers_tl_types::{enums as e, functions as f, types as t};
 use pagermaid_model::Action;
 
 use crate::{
-    invalid,
     peer::{chat_matches, chat_protected, Dialog, Reply},
     profile_error, translated_error, Command,
 };
@@ -75,7 +74,10 @@ fn image(reply: &Reply) -> Result<Image> {
         _ => return Err(unsupported()),
     };
     if !(1..=MAX_IMAGE as i64).contains(&size) {
-        return Err(invalid("Choose an image up to 10 MiB."));
+        return Err(translated_error(
+            "pfp_too_large",
+            "Choose an image up to 10 MiB.",
+        ));
     }
     ensure!(dc > 0, "missing Telegram media datacenter");
     Ok(Image {
@@ -159,7 +161,8 @@ impl Command<'_> {
                 )
                 .await?;
             let e::upload::File::File(data) = result else {
-                return Err(invalid(
+                return Err(translated_error(
+                    "pfp_unavailable",
                     "The image is unavailable through the managed media connection.",
                 ));
             };

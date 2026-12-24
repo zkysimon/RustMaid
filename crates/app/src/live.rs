@@ -84,7 +84,7 @@ fn supervise<F: std::future::Future<Output = Result<Exit>>>(
                     eprintln!("Local recovery failed: {error:#}");
                     pagermaid_backup::command::require_clean(&instance.root)
                         .context("verify rollback before restarting")?;
-                    response.text = "Local recovery failed. RustMaid restarted. Check the supervisor's error output before using offline restore.".into();
+                    response.text = request.failure;
                 }
                 drop(session_lease);
                 notice = Some((request.owner, response));
@@ -117,6 +117,7 @@ async fn cycle(
             .await
             .context("load plugin registrations")?;
         print_startup_banner(
+            &account,
             &account.identity_label().await?,
             runtime.plugin_summary().await,
         );
@@ -214,7 +215,11 @@ async fn cycle(
     })
 }
 
-fn print_startup_banner(identity: &str, (plugins, handlers, failures): (usize, usize, usize)) {
+fn print_startup_banner(
+    account: &Account,
+    identity: &str,
+    (plugins, handlers, failures): (usize, usize, usize),
+) {
     println!(
         r#"
     ____             __  __  ___      _     __
@@ -225,17 +230,24 @@ fn print_startup_banner(identity: &str, (plugins, handlers, failures): (usize, u
 "#
     );
     println!("  RustMaid {}", pagermaid_model::VERSION);
-    println!("  欢迎回来，{}", identity);
-    println!(
-        "  插件加载  {} 个插件，{} 个处理器{}\n",
-        plugins,
-        handlers,
-        if failures == 0 {
-            String::new()
-        } else {
-            format!("，{} 个插件加载失败", failures)
-        }
-    );
+    let welcome = account
+        .login_text("startup_welcome", "Welcome back, {name}")
+        .replace("{name}", identity);
+    let ready = account
+        .login_text(
+            "startup_plugins",
+            "Plugins: {plugins}, handlers: {handlers}",
+        )
+        .replace("{plugins}", &plugins.to_string())
+        .replace("{handlers}", &handlers.to_string());
+    println!("  {welcome}\n  {ready}");
+    if failures != 0 {
+        let failed = account
+            .login_text("startup_failures", "Plugins that failed to load: {count}")
+            .replace("{count}", &failures.to_string());
+        println!("  {failed}");
+    }
+    println!();
 }
 
 async fn consume(runtime: Arc<Runtime>, mut updates: mpsc::Receiver<Event>) -> Result<()> {

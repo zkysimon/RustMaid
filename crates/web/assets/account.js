@@ -1,4 +1,6 @@
 import {api, el, notice, showError} from "./http.js";
+import {locale, t} from "./i18n.js";
+import {serverMessage} from "./messages.js";
 
 let poll;
 let busy = false;
@@ -18,14 +20,14 @@ function toBase64(buffer) {
 
 async function assertion(options) {
   if (!window.PublicKeyCredential || !navigator.credentials) {
-    throw new Error("This browser requires a secure context with passkey support.");
+    throw new Error(t("secure"));
   }
   const publicKey = {...options, challenge: fromBase64(options.challenge)};
   if (options.allowCredentials) {
     publicKey.allowCredentials = options.allowCredentials.map(item => ({...item, id: fromBase64(item.id)}));
   }
   const credential = await navigator.credentials.get({publicKey});
-  if (!credential) throw new Error("No credential was selected.");
+  if (!credential) throw new Error(t("cancelled"));
   const response = credential.response;
   return {
     id: credential.id, rawId: toBase64(credential.rawId), type: credential.type,
@@ -36,6 +38,23 @@ async function assertion(options) {
       userHandle: response.userHandle ? toBase64(response.userHandle) : null,
     },
   };
+}
+
+let message = "";
+let hint = "";
+let failed = false;
+
+function explain() {
+  el("hint").textContent = hint ? t("hint", hint) : "";
+  notice(serverMessage(message, locale), failed);
+}
+window.addEventListener("localechange", explain);
+
+function step(name) {
+  for (const id of ["phone", "code", "password"]) el(id).hidden = id !== name;
+  el("retry").hidden = name === "phone";
+  el("qr").parentElement.hidden = name !== "phone";
+  if (name) el(name).querySelector("input").focus();
 }
 
 function show(result) {
@@ -50,14 +69,26 @@ function show(result) {
     location.replace("/admin");
     return;
   }
-  if (result.status === 2 || result.status === 4) {
-    el("code").hidden = result.status !== 4;
-    el("password").hidden = result.status !== 2;
-    el("hint").textContent = result.status === 2 && result.content ? "Hint: " + result.content : "";
-    el(result.status === 4 ? "code" : "password").querySelector("input").focus();
-  }
-  notice(result.msg || "");
+  if (result.qr_svg) step(null);
+  if (result.status === 2) step("password");
+  if (result.status === 4) step("code");
+  if (result.status === 3 && el("code").hidden && el("password").hidden) step("phone");
+  hint = result.status === 2 ? result.content : "";
+  message = result.msg || "";
+  failed = result.status === 3 || message === "密码错误";
+  explain();
 }
+
+el("retry").addEventListener("click", () => {
+  clearTimeout(poll);
+  el("qr-image").hidden = true;
+  el("qr-image").removeAttribute("src");
+  el("password").reset();
+  el("code").reset();
+  message = hint = "";
+  explain();
+  step("phone");
+});
 
 async function run(action) {
   if (busy) return;
@@ -67,7 +98,8 @@ async function run(action) {
   try {
     show(await action());
   } catch (error) {
-    showError(error);
+    message = "";
+    showError(error.name === "NotAllowedError" ? new Error(t("cancelled")) : error);
   } finally {
     busy = false;
     for (const button of document.querySelectorAll("button")) button.disabled = false;

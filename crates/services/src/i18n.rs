@@ -81,6 +81,7 @@ impl Table {
         match entries.get(key) {
             // Older custom catalogs use one translation for native and SDK receipts.
             None if key == "restart_complete_native" => entries.get("restart_complete"),
+            None if key == "help_raw_des" => entries.get("help_des"),
             value => value,
         }
         .map(String::as_str)
@@ -169,14 +170,7 @@ impl Services {
     /// Read PGM_LANGUAGE ahead of application_language in the current instance.
     /// Like config(), this is synchronous. Async callers load once on a blocking worker.
     pub fn language(&self) -> Result<Catalog> {
-        let language = match std::env::var("PGM_LANGUAGE") {
-            Ok(name) => Some(name),
-            Err(_) => self
-                .config()?
-                .get("application_language")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned),
-        };
+        let language = self.language_name()?;
         let data = &self.0.dir;
         Ok(Catalog::load(
             data.parent().unwrap_or(data),
@@ -188,6 +182,72 @@ impl Services {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_catalogs_match_before_fallback_and_keep_template_arguments() {
+        let placeholder = regex::Regex::new(r"\{[a-z_]+\}").unwrap();
+        let arguments = |s: &str| {
+            let mut names: Vec<_> = placeholder
+                .find_iter(s)
+                .map(|m| m.as_str().to_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let english = Builtin::En.entries();
+        for code in ["en", "zh-cn", "zh-tw", "ja"] {
+            let source = Builtin::named(code).unwrap().source();
+            let raw: serde_yaml_ng::Mapping = serde_yaml_ng::from_slice(source).unwrap();
+            let entries = strings(source).unwrap();
+            assert_eq!(raw.len(), entries.len(), "{code}: non-string key or value");
+            assert_eq!(
+                entries.keys().collect::<Vec<_>>(),
+                english.keys().collect::<Vec<_>>(),
+                "{code}"
+            );
+            for (key, value) in &entries {
+                assert!(
+                    key == "status_uptime_separator" || !value.trim().is_empty(),
+                    "{code}: {key}"
+                );
+                assert_eq!(arguments(value), arguments(&english[key]), "{code}: {key}");
+                assert!(
+                    !placeholder.replace_all(value, "").contains(['{', '}']),
+                    "{code}: {key}"
+                );
+            }
+        }
+        // These include SDK-only lookups and names assembled dynamically.
+        for key in [
+            "start",
+            "save_id",
+            "msg_ValueError",
+            "profile_entity_info",
+            "restart_complete",
+            "restart_complete_native",
+            "ghost_e_exist",
+            "ghost_e_noexist",
+            "deny_e_exist",
+            "deny_e_noexist",
+            "sp_des",
+            "yp_des",
+            "selfprune_parameters",
+            "yourprune_parameters",
+            "pingdc_1",
+            "pingdc_2",
+            "pingdc_3",
+            "pingdc_4",
+            "pingdc_5",
+        ] {
+            assert!(english.contains_key(key), "{key}");
+        }
+        let example = strings(include_bytes!("../../../languages/custom.yml.example")).unwrap();
+        assert!(!example.is_empty());
+        for (key, value) in example {
+            assert_eq!(arguments(&value), arguments(&english[&key]), "{key}");
+        }
+    }
+
     #[test]
     fn shipped_catalogs_preserve_the_prefix_placeholder_and_fallbacks() {
         let root = tempfile::tempdir().unwrap();

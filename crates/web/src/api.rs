@@ -18,7 +18,7 @@ pub(crate) fn routes() -> Router<Shared> {
     Router::new()
         .route("/status", get(|State(s)| snapshot(s, Query::Status)))
         .route("/health", get(|State(s)| snapshot(s, Query::Health)))
-        .route("/help", get(|State(s)| rows(s, Query::Commands, "command")))
+        .route("/help", get(help))
         .route(
             "/get_local_plugins",
             get(|State(s)| rows(s, Query::LocalPlugins, "name")),
@@ -113,6 +113,25 @@ async fn snapshot(state: Shared, query: Query) -> WebResult<Json<Value>> {
 
 async fn rows(state: Shared, query: Query, key: &str) -> WebResult<Json<Value>> {
     sorted_rows(state.backend.query(query).await?, key)
+}
+
+#[derive(Deserialize)]
+struct Help {
+    lang: Option<String>,
+}
+
+async fn help(
+    State(state): State<Shared>,
+    Parameters(query): Parameters<Help>,
+) -> WebResult<Json<Value>> {
+    match query.lang {
+        None => rows(state, Query::Commands, "command").await,
+        Some(language) if crate::LANGUAGES.contains(&language.as_str()) => {
+            let data = state.backend.localized_commands(&language).await?;
+            sorted_rows(data, "command")
+        }
+        Some(_) => Err(ManagementError::Rejected("Unsupported language")),
+    }
 }
 
 fn sorted_rows(mut data: Value, key: &str) -> WebResult<Json<Value>> {

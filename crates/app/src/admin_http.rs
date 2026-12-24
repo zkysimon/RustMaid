@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, env, io, path::Path, sync::Arc};
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
+use pagermaid_services::i18n::Catalog;
 use pagermaid_web::{
     validate_bind_host, Alias, Change, LoginState, LoginStep, Management, ManagementError, Query,
     WebConfig, WebResult,
@@ -33,8 +34,14 @@ impl Console {
             .map_err(|_| ManagementError::Unavailable)
     }
 
-    async fn commands(&self) -> WebResult<Value> {
+    async fn commands(&self, language: Option<String>) -> WebResult<Value> {
         let (mut data, aliases) = tokio::try_join!(self.read("help"), self.aliases())?;
+        if let Some(language) = language {
+            if !supported_language(&language) {
+                return Err(ManagementError::Rejected("Unsupported language"));
+            }
+            data = self.localize_commands(data, language).await?;
+        }
         let mut commands = BTreeMap::new();
         for mut row in data
             .as_array_mut()
@@ -79,6 +86,61 @@ impl Console {
             commands.into_values().map(|(_, row)| row).collect(),
         ))
     }
+
+    async fn localize_commands(&self, mut data: Value, language: String) -> WebResult<Value> {
+        let root = self.runtime.root().to_owned();
+        tokio::task::spawn_blocking(move || -> WebResult<Value> {
+            let catalog = Catalog::load(&root, Some(&language));
+            let localized = crate::application::builtin_rows(&catalog);
+            localize_builtin_rows(&mut data, &localized)?;
+            Ok(data)
+        })
+        .await
+        .map_err(|_| ManagementError::Unavailable)?
+    }
+}
+
+type CommandKey = (String, String, String, Option<String>);
+
+fn supported_language(language: &str) -> bool {
+    crate::setup::LANGUAGES.contains(&language)
+}
+
+fn command_key(row: &Value) -> Option<CommandKey> {
+    Some((
+        row["plugin"].as_str()?.to_owned(),
+        row["handler"].as_str()?.to_owned(),
+        row["command"].as_str()?.to_owned(),
+        row["parent"]
+            .as_str()
+            .or_else(|| row["__parent_command"].as_str())
+            .map(str::to_owned),
+    ))
+}
+
+fn localize_builtin_rows(data: &mut Value, localized: &[Value]) -> WebResult<()> {
+    let translations: BTreeMap<_, _> = localized
+        .iter()
+        .filter_map(|row| command_key(row).map(|key| (key, row)))
+        .collect();
+    let rows = data.as_array_mut().ok_or(ManagementError::Unavailable)?;
+    for row in rows {
+        let Some(plugin) = row["plugin"].as_str() else {
+            continue;
+        };
+        if !crate::contract::is_builtin(plugin) {
+            continue;
+        }
+        let Some(source) = command_key(row).and_then(|key| translations.get(&key)) else {
+            continue;
+        };
+        for field in ["description", "parameters"] {
+            if source[field].is_string() {
+                row[field] = source[field].clone();
+            }
+        }
+    }
+    Ok(())
 }
 
 fn change_error(error: anyhow::Error) -> ManagementError {
@@ -99,11 +161,22 @@ fn preview_alias(aliases: &BTreeMap<String, String>, message: &str) -> String {
 
 #[async_trait]
 impl Management for Console {
+    async fn language(&self) -> Option<String> {
+        self.runtime
+            .configured_language()
+            .await
+            .filter(|name| supported_language(name))
+    }
+
+    async fn localized_commands(&self, language: &str) -> WebResult<Value> {
+        self.commands(Some(language.to_owned())).await
+    }
+
     async fn query(&self, query: Query) -> WebResult<Value> {
         match query {
             Query::Status => self.read("status").await,
             Query::Health => self.read("health").await,
-            Query::Commands => self.commands().await,
+            Query::Commands => self.commands(None).await,
             Query::LocalPlugins => self.read("plugins").await,
             Query::RemotePlugins => self.read("catalog.list").await,
             Query::Aliases => {
