@@ -165,6 +165,11 @@ fn image_scope(bytes: &[u8], target: Target) -> Result<&str> {
     Ok(value)
 }
 
+#[cfg(target_os = "linux")]
+fn scoped_store(stores: &Path, marker: &[u8], target: Target) -> Result<PathBuf> {
+    Ok(stores.join(image_scope(marker, target)?))
+}
+
 /// Parent of this installation's .rustmaid-updates. Official images leave the
 /// embedded binaries read-only. Bound the selection by the exact bundled image
 /// revision/flavor so recreating with a different (even older) image honors it.
@@ -180,7 +185,7 @@ pub fn update_state_root(base: &Path) -> Result<PathBuf> {
                 "image update marker must be owned by root"
             );
             let bytes = read_small(&marker, 128)?;
-            return Ok(Path::new(IMAGE_STATES).join(image_scope(&bytes, Target::host()?)?));
+            return scoped_store(Path::new(IMAGE_STATES), &bytes, Target::host()?);
         }
     }
     Ok(base.to_owned())
@@ -332,17 +337,17 @@ pub(crate) fn check_worker_override(
 ) -> Result<()> {
     let paired = current.join(target.binary(true));
     let installed = metadata(&paired)?.is_some();
-    if installed {
-        ensure!(
-            with_legacy,
-            "this installation includes the managed legacy worker; update both archives together"
-        );
-        check_trusted_path(&paired)?;
-    }
+    ensure!(
+        installed && with_legacy,
+        "self-update requires the complete RustMaid package with its paired Python worker"
+    );
+    check_node(&paired, false)?;
+    check_trusted_path(&paired)?;
     if let Some(path) = explicit {
         ensure!(
-            with_legacy && installed && same_path(path, &paired),
-                "external legacy worker cannot be paired with this release; use the managed worker before updating");
+            same_path(path, &paired),
+            "external Python worker cannot be paired with this release; use the managed worker before updating"
+        );
     }
     Ok(())
 }
@@ -375,6 +380,39 @@ mod image_tests {
         ] {
             assert!(image_scope(bad.as_bytes(), target).is_err());
         }
+    }
+
+    #[test]
+    fn upgrading_from_either_alpha3_image_does_not_reuse_or_delete_its_overlay() -> Result<()> {
+        let target = Target("x86_64-unknown-linux-gnu");
+        let old = "970bd003c804c982c0b34be2567bb070aa09b8a6";
+        let new = "2000000000000000000000000000000000000000";
+        let work = tempfile::tempdir()?;
+        let stores = work.path().join(".rustmaid-releases");
+        fs::create_dir(&stores)?;
+        let session = work.path().join("account.session");
+        fs::write(&session, b"keep")?;
+        let marker = |commit: &str, variant: &str| format!("{commit}-{variant}-{}\n", target.0);
+        let fresh = scoped_store(&stores, marker(new, "legacy").as_bytes(), target)?;
+        for variant in ["core", "legacy"] {
+            let key = marker(old, variant);
+            let previous = scoped_store(&stores, key.as_bytes(), target)?;
+            let pointer = previous.join(".rustmaid-updates/selection.json");
+            fs::create_dir_all(pointer.parent().unwrap())?;
+            fs::write(&pointer, b"alpha.3 pointer")?;
+            assert_ne!(previous, fresh);
+            assert!(!fresh.join(".rustmaid-updates/selection.json").exists());
+            // Recreating the previous image selects its previous immutable state.
+            assert_eq!(
+                fs::read(
+                    scoped_store(&stores, key.as_bytes(), target)?
+                        .join(".rustmaid-updates/selection.json")
+                )?,
+                b"alpha.3 pointer"
+            );
+        }
+        assert_eq!(fs::read(session)?, b"keep");
+        Ok(())
     }
 
     #[test]

@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{feed::parse_directory, CatalogSource, Dialect, MODIFY_SOURCE, PYRO_SOURCE};
+use crate::{CatalogSource, Dialect, MODIFY_SOURCE, PYRO_SOURCE};
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -24,32 +24,6 @@ impl Settings {
             .iter()
             .flatten()
             .filter_map(|(name, value)| Some((name.clone(), Dialect::from_name(value.as_str()?)?)))
-            .collect()
-    }
-
-    // Keep invalid native settings local to native operations. In particular an unsafe
-    // native URL must neither disable the historical feeds nor trigger a default source.
-    pub fn native_sources(&self) -> Vec<Result<Url>> {
-        let primary = self.plugin_sources.as_ref().and_then(|s| s.get("native"));
-        let extra = self
-            .plugin_catalog_remotes
-            .iter()
-            .filter(|(_, kind)| kind == "native")
-            .map(|(url, _)| url);
-        let mut seen = BTreeSet::new();
-        primary
-            .into_iter()
-            .chain(extra)
-            .map(|v| {
-                parse_directory(
-                    v.as_str()
-                        .context("native catalog source must be a URL string")?,
-                )
-            })
-            .filter(|result| match result {
-                Ok(url) => seen.insert(url.clone()),
-                Err(_) => true,
-            })
             .collect()
     }
 
@@ -160,20 +134,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_sources_require_explicit_configuration_and_deduplicate_normalized_urls() {
-        assert!(Settings::default().native_sources().is_empty());
+    fn retired_sources_are_ignored_without_affecting_python_sources() {
         let settings: Settings = serde_yaml_ng::from_str(
-            "plugin_sources: {native: 'HTTPS://REPO.EXAMPLE:443/plugins///'}\nplugin_catalog_remotes: [['https://repo.example/plugins', native]]",
-        ).unwrap();
-        let native = settings
-            .native_sources()
-            .into_iter()
-            .collect::<Result<Vec<_>>>()
-            .unwrap();
-        assert_eq!(
-            native.iter().map(Url::as_str).collect::<Vec<_>>(),
-            ["https://repo.example/plugins/"]
-        );
+            "plugin_sources: {native: 'not-a-url'}\nplugin_catalog_remotes: [[42, native]]",
+        )
+        .unwrap();
         assert_eq!(
             settings.sources().unwrap(),
             Settings::default().sources().unwrap()

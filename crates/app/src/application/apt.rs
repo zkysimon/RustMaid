@@ -3,6 +3,8 @@
 //! a destination, a catalog index, or code to run.
 pub(super) mod available;
 #[cfg(test)]
+use crate::packages::Family;
+#[cfg(test)]
 mod tests;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -12,19 +14,15 @@ use pagermaid_services::i18n::Catalog as Language;
 use serde_json::{json, Value};
 
 use super::Runtime;
-use crate::{
-    catalog_admin::Changes,
-    contract::MANAGEMENT,
-    local_apt,
-    packages::{self, Family},
-};
+use crate::{catalog_admin::Changes, contract::MANAGEMENT, local_apt, packages};
 
 const CHILDREN: &[&str] = &[
     "install", "remove", "status", "enable", "disable", "upload", "update", "search", "show",
     "list", "export", "move", "setting",
 ];
 
-const USAGE: &str = "[list|update|search|show|status|install|remove|enable|disable|upload|export|source|setting]";
+const USAGE: &str =
+    "[list|update|search|show|status|install|remove|enable|disable|upload|export|source|setting]";
 
 pub(super) fn registrations() -> Vec<Value> {
     let row = |name: &str, handler: &str| {
@@ -105,7 +103,7 @@ pub(super) fn sensitive(handler: &str, args: &[&str]) -> bool {
 }
 
 /// A synchronous file helper may have already staged the owner's choice when
-/// the native chat handler arrives. Keep its undo token until activation.
+/// the built-in chat handler arrives. Keep its undo token until activation.
 #[derive(Default)]
 pub(super) struct PacketState {
     result: tokio::sync::OnceCell<std::result::Result<(), String>>,
@@ -184,24 +182,44 @@ impl Drop for PacketState {
 /// Classify owner commands before catalog construction or media transfer.
 /// A filename is only known after the checked Telegram reply is read; do not
 /// imply that attachment validation has already completed.
-fn command_notice(runtime: &Runtime, event: &Event, handler: &str, args: &[&str], has_child: bool)
-    -> Option<super::progress::Notice> {
+fn command_notice(
+    runtime: &Runtime,
+    event: &Event,
+    handler: &str,
+    args: &[&str],
+    has_child: bool,
+) -> Option<super::progress::Notice> {
     use super::progress::Notice;
-    match (handler,args) {
-        ("apt.update", [] | [_]) => Some(Notice::delayed("progress_apt_update","Updating plugins…")),
+    match (handler, args) {
+        ("apt.update", [] | [_]) => {
+            Some(Notice::delayed("progress_apt_update", "Updating plugins…"))
+        }
         ("apt.install", []) if has_child => {
             let host = crate::user_commands::Managed(runtime.transport.as_ref());
-            pagermaid_user_commands::original_package_reply(event,&host).ok().filter(|v|*v)
-                .map(|_| Notice::delayed("progress_apt_check","Checking plugin…"))
+            pagermaid_user_commands::original_package_reply(event, &host)
+                .ok()
+                .filter(|v| *v)
+                .map(|_| Notice::delayed("progress_apt_check", "Checking plugin…"))
         }
-        ("apt.install", [_, ..]) => Some(Notice::delayed("progress_apt_install","Installing plugins…")),
-        ("apt.list", _) | ("apt.show" | "apt.search", [_])
-            | ("apt.export", _) | ("apt.status", []) => Some(Notice::delayed("progress_apt_read","Reading plugin information…")),
-        ("apt_source", ["add", _] | ["add", _, "pyro" | "modify" | "native"] | ["del", _])
-            => Some(Notice::delayed("progress_apt_source","Updating plugin sources…")),
-        ("apt.enable" | "apt.disable" | "apt.remove", [_])
-            => Some(Notice::delayed("progress_apt_change","Applying plugin changes…")),
-        ("reload", [] | [_]) => Some(Notice::delayed("progress_reload","Reloading plugins…")),
+        ("apt.install", [_, ..]) => Some(Notice::delayed(
+            "progress_apt_install",
+            "Installing plugins…",
+        )),
+        ("apt.list", _)
+        | ("apt.show" | "apt.search", [_])
+        | ("apt.export", _)
+        | ("apt.status", []) => Some(Notice::delayed(
+            "progress_apt_read",
+            "Reading plugin information…",
+        )),
+        ("apt_source", ["add", _] | ["add", _, "pyro" | "modify"] | ["del", _]) => Some(
+            Notice::delayed("progress_apt_source", "Updating plugin sources…"),
+        ),
+        ("apt.enable" | "apt.disable" | "apt.remove", [_]) => Some(Notice::delayed(
+            "progress_apt_change",
+            "Applying plugin changes…",
+        )),
+        ("reload", [] | [_]) => Some(Notice::delayed("progress_reload", "Reloading plugins…")),
         _ => None,
     }
 }
@@ -310,13 +328,14 @@ impl Runtime {
                     let dir = self.root().join("plugins");
                     match packages::find(&dir, &lookup) {
                         Ok(package) => {
-                            ensure!(package.family == Family::Legacy, "select a plugin file");
                             if historical_selector(selection) {
                                 ensure!(
                                     !local_apt::is_managed(self.root(), &package.name)?,
                                     "installed package belongs to a different or conflicting source"
                                 );
-                            } else if let Some(change) = remove_distribution(self.root(), &package, selection)? {
+                            } else if let Some(change) =
+                                remove_distribution(self.root(), &package, selection)?
+                            {
                                 return Ok(Some(Staged::Removed(change)));
                             }
                             ensure!(package.path.is_file(), "select a plugin file");
@@ -384,45 +403,49 @@ impl Runtime {
             let owned_state = state.clone();
             let prepare = async {
                 if sensitive {
-                // Detach the mutation from the requesting packet's cancellation;
-                // keep its lock and undo token through the worker receipt.
-                tokio::spawn(async move {
-                    let args = owned_args.iter().map(String::as_str).collect::<Vec<_>>();
-                    runtime
-                        .prepare_apt(
-                            &owned_event,
-                            &owned_handler,
-                            &args,
-                            has_child,
-                            &owned_prefix,
-                            &owned_spelling,
-                            sensitive,
-                            owned_state,
-                        )
-                        .await
-                })
-                .await
-                .context("plugin transaction task")?
-            } else {
-                self.prepare_apt(
-                    event,
-                    handler,
-                    args,
-                    has_child,
-                    prefix,
-                    spelling,
-                    sensitive,
-                    state.clone(),
-                )
-                .await
-            }
+                    // Detach the mutation from the requesting packet's cancellation;
+                    // keep its lock and undo token through the worker receipt.
+                    tokio::spawn(async move {
+                        let args = owned_args.iter().map(String::as_str).collect::<Vec<_>>();
+                        runtime
+                            .prepare_apt(
+                                &owned_event,
+                                &owned_handler,
+                                &args,
+                                has_child,
+                                &owned_prefix,
+                                &owned_spelling,
+                                sensitive,
+                                owned_state,
+                            )
+                            .await
+                    })
+                    .await
+                    .context("plugin transaction task")?
+                } else {
+                    self.prepare_apt(
+                        event,
+                        handler,
+                        args,
+                        has_child,
+                        prefix,
+                        spelling,
+                        sensitive,
+                        state.clone(),
+                    )
+                    .await
+                }
             };
             // The mutation lock has been released before delivering either a
             // bounded document snapshot or a reply to the pinned owner packet.
             let (prepared, _) = super::progress::run(
-                self,event,attachment_owner,command_notice(self,event,handler,args,has_child),
-                prepare
-            ).await;
+                self,
+                event,
+                attachment_owner,
+                command_notice(self, event, handler, args, has_child),
+                prepare,
+            )
+            .await;
             let text = match prepared {
                 Ok(None) => return Ok(()),
                 Ok(Some(Reply::Text(text))) => text,
@@ -622,7 +645,10 @@ impl Apt<'_> {
             ("reload", []) => {
                 self.runtime.reload_all_command_locked().await?;
                 self.text("reload_all_success", "Reloaded {count} handlers.")
-                    .replace("{count}", &self.runtime.registered().await.len().to_string())
+                    .replace(
+                        "{count}",
+                        &self.runtime.registered().await.len().to_string(),
+                    )
                     .into()
             }
             ("reload", [name]) => match self.runtime.reload_named_locked(name).await {
@@ -920,7 +946,7 @@ impl Apt<'_> {
     }
 
     async fn install_snapshot(&self, filename: &str, bytes: Vec<u8>) -> Result<FormattedText> {
-        use crate::package_exchange::{self, ArchiveOffer};
+        use crate::package_exchange;
 
         let root = self.runtime.root();
         let mut changes = Changes::default();
@@ -942,10 +968,7 @@ impl Apt<'_> {
                 // A direct owner reply selects the file itself, even when the
                 // previous distribution is offline or has different contents.
                 match packages::find(&root.join("plugins"), name) {
-                    Ok(p) => ensure!(
-                        p.family == Family::Legacy && p.path.is_file(),
-                        "a different package kind owns this name"
-                    ),
+                    Ok(p) => ensure!(p.path.is_file(), "a different package kind owns this name"),
                     Err(error) if error.is::<packages::NotInstalled>() => (),
                     Err(error) => return Err(error),
                 }
@@ -984,17 +1007,9 @@ impl Apt<'_> {
             }
             name.to_owned()
         } else {
-            let offer = match package_exchange::match_archive_document(
-                root,
-                &self.catalog,
-                filename,
-                &bytes,
-            )
-            .await?
-            {
-                ArchiveOffer::Native(p) => available::Offer::Native(p),
-                ArchiveOffer::Python(p) => available::Offer::Distribution(p),
-            };
+            let offer = available::Offer::Distribution(
+                package_exchange::match_archive_document(root, filename, &bytes).await?,
+            );
             let name = offer.name().to_owned();
             offer
                 .stage(root, &self.catalog, false, &mut changes)
@@ -1157,21 +1172,22 @@ impl Apt<'_> {
         // A bare remove asks the publication transaction directly. It
         // validates the selected receipt, installed digest and conflicting
         // historical record once; no need to parse every other receipt first.
-        let managed = package.family == Family::Legacy
-            && (handler != "apt.remove" || historical_selector(selector))
+        let managed = (handler != "apt.remove" || historical_selector(selector))
             && local_apt::is_managed(self.runtime.root(), name)?;
         ensure!(
             !managed || !pagermaid_catalog::local_versions(self.runtime.root())?.contains_key(name),
             "conflicting installed sources"
         );
-        let historical = package.family == Family::Legacy && package.path.is_file() && !managed;
+        let historical = package.path.is_file() && !managed;
         if !historical && historical_selector(selector) {
             return Ok(self.not_installed());
         }
         if handler == "apt.remove" {
-            let distribution = if package.family == Family::Legacy && !historical_selector(selector) {
+            let distribution = if !historical_selector(selector) {
                 remove_distribution(self.runtime.root(), &package, selector)?
-            } else { None };
+            } else {
+                None
+            };
             let removal = if distribution.is_some() {
                 distribution
             } else if historical {
@@ -1234,7 +1250,7 @@ impl Apt<'_> {
         }
         let (add, url, requested) = match args {
             ["add", url] => (true, *url, None),
-            ["add", url, kind @ ("pyro" | "modify" | "native")] => (true, *url, Some(*kind)),
+            ["add", url, kind @ ("pyro" | "modify")] => (true, *url, Some(*kind)),
             ["del", url] => (false, *url, None),
             _ => return Ok(self.argument_error().into()),
         };
@@ -1289,7 +1305,6 @@ fn local_selector(selector: &str) -> (String, String) {
     match selector.split_once(':') {
         Some(("pyro" | "modify", name)) => (format!("legacy:{name}"), selector.to_owned()),
         Some(("legacy", name)) => (selector.to_owned(), name.to_owned()),
-        Some(("native", name)) => (format!("pm:{name}"), selector.to_owned()),
         _ => (selector.to_owned(), selector.to_owned()),
     }
 }

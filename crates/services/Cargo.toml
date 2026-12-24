@@ -1,6 +1,6 @@
 [package]
 name = "pagermaid-services"
-description = "Persistent settings, permissions, storage, timers and built-in commands for PagerMaid"
+description = "Persistent settings, permissions, storage and built-in commands for PagerMaid"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

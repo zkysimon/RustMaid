@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared by the Bash installers in a source checkout or extracted core archive.
+# Shared by the Bash installers in a source checkout or extracted complete release.
 release_dir() {
     (cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 }
@@ -22,7 +22,7 @@ native_binary() {
         candidate=bin/rustmaid
     fi
     if [[ ! -x $candidate || -d $candidate ]]; then
-        echo "Missing $candidate. Unpack the core archive, run 'cargo build --locked --release -p rustmaid' in the source checkout, or set PAGERMAID_BIN." >&2
+        echo "Missing $candidate. Unpack the complete release, run 'cargo build --locked --release -p rustmaid -p pagermaid-legacy-host' in the source checkout, or set PAGERMAID_BIN." >&2
         return 1
     fi
     printf '%s/%s\n' "$(cd -- "$(dirname -- "$candidate")" && pwd -P)" "$(basename -- "$candidate")"

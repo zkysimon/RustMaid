@@ -19,8 +19,6 @@ async fn reports_append_once_and_preserve_in_flight_bindings() -> Result<()> {
         Arc::new(Replay::new(None)?),
     )?;
     let plugins = root.path().join("plugins");
-    fs::create_dir(plugins.join("broken_native"))?;
-    fs::write(plugins.join("broken_native/plugin.toml"), "id = [")?;
     runtime.start_plugins().await?;
     let initial = runtime.generation().await?;
     let update = |generation: &Arc<Generation>, rows: &[Value], issues: &[Value]| {
@@ -46,7 +44,8 @@ async fn reports_append_once_and_preserve_in_flight_bindings() -> Result<()> {
     assert!(next.registrations.starts_with(&old.registrations));
     assert_eq!(next.registrations.len(), old.registrations.len() + 1);
     assert_eq!(next.registrations.last().unwrap()["handler"], "1");
-    assert_eq!(next.issues, [initial.issues[0].clone(), issues[0].clone()]);
+    assert!(initial.issues.is_empty());
+    assert_eq!(next.issues, [issues[0].clone()]);
     assert!(Arc::ptr_eq(&old.extensions, &next.extensions));
     assert!(Arc::ptr_eq(&old.worker_updates, &next.worker_updates));
     assert_eq!(*next.active_packets.borrow(), 1);

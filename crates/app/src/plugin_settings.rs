@@ -4,10 +4,35 @@ use std::path::Path;
 
 use anyhow::{bail, ensure, Result};
 use pagermaid_services::Services;
-use pagermaid_wasm::{validate_setting_key, validate_settings, Capability, Metadata};
 use serde_json::Value;
 
-use crate::packages::{self, Family};
+use crate::packages;
+use std::collections::BTreeMap;
+
+fn validate_setting_key(key: &str) -> Result<()> {
+    ensure!(
+        !key.is_empty() && key.len() <= 128 && !key.chars().any(char::is_control),
+        "invalid plugin setting key"
+    );
+    Ok(())
+}
+
+fn validate_settings(entries: &BTreeMap<String, String>) -> Result<()> {
+    ensure!(entries.len() <= 64, "too many plugin settings");
+    for (key, value) in entries {
+        validate_setting_key(key)?;
+        ensure!(value.len() <= 16 * 1024, "setting value is too large");
+    }
+    ensure!(
+        entries
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .sum::<usize>()
+            <= 128 * 1024,
+        "settings byte quota exceeded"
+    );
+    Ok(())
+}
 
 pub(crate) fn execute(
     root: &Path,
@@ -18,28 +43,6 @@ pub(crate) fn execute(
 ) -> Result<Value> {
     let directory = root.join("plugins");
     let package = packages::find(&directory, plugin)?;
-    if plugin != package.name {
-        // A compatibility selector cannot write the winning package's settings
-        // through a shadowed installation with different permissions.
-        let selected = packages::find(&directory, &package.name)?;
-        ensure!(
-            selected.path == package.path,
-            "settings belong to the selected package {:?}",
-            package.name
-        );
-    }
-    if package.family == Family::Native {
-        let manifest = Metadata::load(&package.path)?;
-        ensure!(
-            manifest.id == package.name,
-            "installed directory and manifest plugin IDs differ"
-        );
-        ensure!(
-            manifest.capabilities.contains(&Capability::Settings),
-            "plugin {:?} does not declare the settings capability",
-            manifest.id
-        );
-    }
     let scope = &package.name;
     validate_setting_key(key)?;
 
@@ -97,27 +100,12 @@ mod tests {
         assert!(setting("clock", Some(&"x".repeat(16 * 1024 + 1)), false).is_err());
         assert_eq!(setting("clock", None, false)?, "first clock");
 
-        let native = plugins.join("clock");
-        fs::create_dir(&native)?;
-        let manifest = native.join("plugin.toml");
-        let metadata = include_str!("../../wasm/tests/fixtures/services/plugin.toml")
-            .replace("services-test", "clock");
-        fs::write(&manifest, &metadata)?;
+        let old = plugins.join("clock");
+        fs::create_dir(&old)?;
+        fs::write(old.join("plugin.toml"), "obsolete")?;
         let services = Services::open(root.join("data"))?;
-        assert_eq!(
-            services.plugin_setting("clock", "label")?.as_deref(),
-            Some("first clock")
-        );
-        assert_eq!(setting("clock", None, false)?, "first clock");
-        setting("clock", Some("second clock"), false)?;
-        assert_eq!(setting("pm:clock", None, false)?, "second clock");
-        assert!(setting("legacy:clock", Some("wrong owner"), false).is_err());
-
-        fs::write(&manifest, metadata.replace(r#""settings", "#, ""))?;
-        assert!(setting("clock", Some("unauthorized"), false).is_err());
-        assert!(setting("legacy:clock", None, true).is_err());
-        fs::remove_file(manifest)?;
-        assert_eq!(setting("clock", None, false)?, "second clock");
+        assert_eq!(setting("legacy:clock", None, false)?, "first clock");
+        assert!(setting("pm:clock", Some("rejected"), false).is_err());
         setting("clock", None, true)?;
         assert_eq!(services.plugin_setting("clock", "label")?, None);
         Ok(())

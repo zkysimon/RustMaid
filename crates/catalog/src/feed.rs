@@ -86,8 +86,7 @@ pub(crate) async fn read_list(response: Response) -> Result<Vec<serde_json::Valu
     Ok(feed.list)
 }
 
-// reqwest sets the redirect policy on the shared Client. Only historical requests opt
-// into redirects. A native index, manifest or component must come from its fixed URL.
+// Only actual historical Python downloads opt in to following redirects. Candidate source probes never follow redirects.
 tokio::task_local! { static HISTORICAL_GET: (); }
 
 async fn historical_get(client: &Client, url: Url) -> Result<Response> {
@@ -107,6 +106,27 @@ pub(crate) fn redirect_policy() -> reqwest::redirect::Policy {
             attempt.follow()
         }
     })
+}
+
+impl crate::Catalog {
+    /// Check the candidate at its exact URL, without following redirects or fetching code.
+    pub async fn probe_source(&self, url: &str) -> Result<()> {
+        let base = parse_directory(url)?;
+        let response = self
+            .remote_client()
+            .await?
+            .get(child_url(&base, &["list.json"]))
+            .send()
+            .await?;
+        ensure!(
+            read_list(response)
+                .await?
+                .into_iter()
+                .any(|v| Row::historical(v).is_some()),
+            "empty or unsupported Python catalog index"
+        );
+        Ok(())
+    }
 }
 
 fn allowed_url(url: &Url) -> bool {
@@ -161,13 +181,9 @@ pub(crate) struct Row {
     des_short: String,
 }
 
-pub(crate) fn has_native_hash_fields(row: &serde_json::Value) -> bool {
-    row.get("manifest_sha256").is_some() || row.get("wasm_sha256").is_some()
-}
-
 impl Row {
     pub(crate) fn historical(value: serde_json::Value) -> Option<Self> {
-        if has_native_hash_fields(&value) {
+        if value.get("manifest_sha256").is_some() || value.get("wasm_sha256").is_some() {
             return None;
         }
         let row: Self = serde_json::from_value(value).ok()?;

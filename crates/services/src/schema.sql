@@ -11,6 +11,8 @@ CREATE TABLE pm_policy (
 CREATE TABLE pm_plugin_settings (
     plugin TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (plugin, key)
 );
+-- Reserved on-disk v1 tables for compatibility with older binaries.
+-- The Python-only host neither schedules nor consumes former guest callbacks.
 CREATE TABLE pm_kv (
     plugin TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (plugin, key)
 );

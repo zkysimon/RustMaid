@@ -123,7 +123,7 @@ impl Runtime {
         if selected.len() > 1
             || selected
                 .iter()
-                .any(|p| p.family != Family::Legacy || !p.path.is_file())
+                .any(|p| !p.path.is_file())
         {
             return Ok(false);
         }
@@ -150,7 +150,7 @@ impl Runtime {
             };
             let known = installed
                 .iter()
-                .filter(|p| p.enabled && p.family == Family::Legacy)
+                .filter(|p| p.enabled)
                 .map(|p| p.name.clone())
                 .collect();
             let report = LegacyReport::validate(
@@ -227,7 +227,6 @@ impl Runtime {
                 previous.extensions.invalidate_global_proof();
                 *self.current.write().await = Some(replacement);
                 self.health.reloaded();
-                self.timer_changed.notify_one();
                 Ok(true)
             }
             Ok(false) => Ok(false),
@@ -245,7 +244,7 @@ impl Runtime {
         let package = self.catalog_package(selector)?;
         ensure!(package.enabled, "plugin is disabled");
         let mut uncertain = false;
-        let result = if package.family == Family::Legacy && package.path.is_file() {
+        let result = if package.path.is_file() {
             self.reconcile_locked(&package.name, &mut uncertain).await
         } else {
             Ok(false)

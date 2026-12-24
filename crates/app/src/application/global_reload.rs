@@ -5,7 +5,7 @@ use super::Runtime;
 use crate::{
     builtins,
     extensions::{LegacyReport, LoadMode},
-    packages::{self, Family},
+    packages,
     routing::Routes,
 };
 use anyhow::{ensure, Context, Result};
@@ -109,6 +109,19 @@ fn directory(
             .map_err(|_| anyhow::anyhow!("invalid reload filename"))?;
         let label = format!("{prefix}/{name}");
         let kind = entry.file_type()?;
+        if plugins && kind.is_dir() {
+            // App inventory and worker discovery never treat a directory with a
+            // component manifest as Python, even if __init__.py is present.
+            // No-follow throughout: uncertainty, other directories and symlinks
+            // must still select the conservative full-generation path.
+            let parent = packages::open_directory(dir)?;
+            if packages::open_child(&parent, &name)?
+                .symlink_metadata("plugin.toml")
+                .is_ok()
+            {
+                continue;
+            }
+        }
         if kind.is_dir() && !plugins && name == "built-in" {
             directory(hash, budget, &entry.path(), &label, false, true)?;
         } else {
@@ -141,13 +154,10 @@ pub(super) async fn proof(root: &Path, include_source: bool) -> Option<[u8; 32]>
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || -> Result<[u8; 32]> {
         // The facade also rechecks its own dialect/config and source profile.
-        // No native extension may be reused by the global fast lane.
+        // Package directories and non-code inputs require a full reload.
         let packages = packages::discover(&root.join("plugins"))?;
         ensure!(
-            !packages.is_empty()
-                && packages
-                    .iter()
-                    .all(|p| p.family == Family::Legacy && p.path.is_file()),
+            !packages.is_empty() && packages.iter().all(|p| p.path.is_file()),
             "non-flat Python inventory"
         );
         let data = fs::symlink_metadata(root.join("data"))?;
@@ -245,8 +255,7 @@ impl Runtime {
         let installed = packages::discover(&self.root().join("plugins"))?;
         let mut owners = BTreeSet::new();
         for p in installed.iter().filter(|p| p.enabled) {
-            if p.family != Family::Legacy
-                || !owners.insert(p.name.clone())
+            if !owners.insert(p.name.clone())
                 || crate::contract::is_builtin(&p.name)
                 || p.name.contains(['.', '/', '\\', ':'])
                 || p.name.chars().any(char::is_control)
@@ -364,7 +373,6 @@ impl Runtime {
                 }
                 *self.current.write().await = Some(replacement);
                 self.health.reloaded();
-                self.timer_changed.notify_one();
                 Ok(true)
             }
             Ok(false) => Ok(false),
@@ -455,6 +463,24 @@ done
         assert!(retirement_budget(MAX_RETIRED - 1, 1));
         assert!(!retirement_budget(MAX_RETIRED, 1));
         assert!(!retirement_budget(usize::MAX, 1));
+    }
+
+    #[tokio::test]
+    async fn retired_directory_does_not_defeat_global_python_reload_proof() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let _instance = Instance::open(root.path())?;
+        fs::write(root.path().join("plugins/sample.py"), "pass\n")?;
+        let before = proof(root.path(), true).await.context("missing baseline")?;
+        let retired = root.path().join("plugins/retired");
+        fs::create_dir(&retired)?;
+        fs::write(retired.join("plugin.toml"), b"former installed component")?;
+        fs::write(retired.join("__init__.py"), b"raise AssertionError")?;
+        assert_eq!(proof(root.path(), true).await, Some(before));
+        fs::remove_file(retired.join("plugin.toml"))?;
+        assert!(proof(root.path(), true).await.is_none(), "Python package directories require full reload");
+        fs::remove_file(retired.join("__init__.py"))?;
+        assert!(proof(root.path(), true).await.is_none(), "unknown directories remain conservative");
+        Ok(())
     }
 
     #[tokio::test]
@@ -574,6 +600,10 @@ done
         for id in ["first", "second"] {
             fs::write(root.path().join(format!("plugins/{id}.py")), source(id))?;
         }
+        let retired = root.path().join("plugins/retired");
+        fs::create_dir(&retired)?;
+        fs::write(retired.join("plugin.toml"), b"former component")?;
+        fs::write(retired.join("__init__.py"), b"raise AssertionError")?;
         let runtime = Runtime::open(instance, Some(Path::new(&host)), Arc::new(Mock))?;
         runtime.start_plugins().await?;
         let mut warm = event();

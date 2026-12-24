@@ -213,9 +213,9 @@ impl Index {
                     "plugin, handler and kind must be nonempty".into(),
                 ));
             }
-            if row.builtin && row.dialect != Dialect::Pm {
+            if row.builtin != (row.dialect == Dialect::Pm) {
                 return Err(RouterError::Registration(
-                    "builtins use the pm dialect".into(),
+                    "the pm dialect is reserved for builtins".into(),
                 ));
             }
             let id = index.registrations.len();
@@ -306,9 +306,9 @@ impl Index {
             } else {
                 (call.slot, true, 0)
             };
-            // A selected native command can reply even if the legacy worker is frozen.
-            let native_command = row.dialect == Dialect::Pm && row.command.is_some();
-            (!native_command, call.priority, within_group)
+            // A selected builtin command can reply even if the legacy worker is frozen.
+            let builtin_command = row.builtin && row.command.is_some();
+            (!builtin_command, call.priority, within_group)
         });
         Dispatch::new(chosen)
     }

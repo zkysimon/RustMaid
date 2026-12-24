@@ -1,4 +1,4 @@
-//! Historical records are genuine Pydantic models from the optional worker bundle.
+//! Historical records are genuine Pydantic models from the Python plugin worker bundle.
 use super::*;
 
 pub(super) fn valid_name(name: &str) -> bool {

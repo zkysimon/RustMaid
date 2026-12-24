@@ -1,12 +1,12 @@
 # RustMaid 离线兼容验收
 
-用同一个 Rust 实例加载 Pyro 的 `get_status.py`、Modify 的 `hyperlink.py` 和原生 Wasm `ping` 组件。四条合成更新应产生五次有序的出站操作。所有 Telegram 响应都来自本地文件，所有 ID、访问哈希和消息都是测试数据。完整输入和响应脚本可以独立于旧 PagerMaid 发行包使用。[输入](../rust-tests/fixtures/events.ndjson) · [预期请求及模拟响应](../rust-tests/fixtures/responses.ndjson) · [预期输出](../rust-tests/fixtures/expected.ndjson)
+用同一个 Rust 实例加载 Pyro 的 `get_status.py`和 Modify 的 `hyperlink.py`。三条合成更新应产生四次有序的出站操作。所有 Telegram 响应都来自本地文件，所有 ID、访问哈希和消息都是测试数据。完整输入和响应脚本可以独立于旧 PagerMaid 发行包使用。[输入](../rust-tests/fixtures/events.ndjson) · [预期请求及模拟响应](../rust-tests/fixtures/responses.ndjson) · [预期输出](../rust-tests/fixtures/expected.ndjson)
 
 ## 最终兼容审计
 
 ### 当前插件行为
 
-- 使用普通命令名，如 `,ping`。聊天、终端和控制台按同一插件名选取安装源、启停和更新，已启用的原生插件在命令重名时优先。整套应用使用 `-update`，插件使用 `-apt update`。[使用说明](../README.md)
+- 使用普通命令名，如 `,ping`。聊天、终端和控制台按同一插件名选取安装源、启停和更新。整套应用使用 `-update`，插件使用 `-apt update`。[使用说明](../README.md)
 - 在收藏夹，直接发送 `,help id` 会编辑这条命令，显示用法和权限。Telegram 有时把收藏夹内本人发出的消息标为入站，RustMaid 会用当前登录账号、原始发送者和收藏来源核对。转发到收藏夹的命令文本不会触发这项补正。[收藏夹消息判断](../crates/model/src/saved_message.rs)
 - 帮助、状态和插件列表会保留粗体、行内代码及适用的链接。当前登录的 Telegram 账号有 Premium 时，可表示为富文本的正文使用 Telegram 的富消息布局。普通账号收到带格式实体的常规消息。帮助中的插件说明和别名按原文显示，`,apt export` 输出可直接复制的安装命令。`,log` 和 `,uslog` 将文字笔记存入本人的收藏夹，并保留 Telegram 格式实体或解析笔记中的 Markdown。[消息格式](../crates/model/src/formatted.rs) · [Telegram 发送实现](../crates/telegram/src/actions/text.rs)
 - 套接字和账号会话由主进程持有。受管插件可在已获授权的账号上下文中调用旧 Web 启停、二维码登录和管理接口。兼容函数 `login(user)` 保留单参数形式，HTTP 请求和凭据从当前请求上下文取得。真实部署域名、浏览器和 Telegram 的端到端互通仍需对应的在线账号验证。
@@ -51,7 +51,7 @@ Windows x64（CPython 3.13.15）和 Linux x86_64（CPython 3.10.22）分别核�
 
 ### RustMaid 改名后的验证
 
-项目显示名为 **RustMaid**，Cargo 主包和可执行命令为 `rustmaid`，可选工作进程仍使用 `pagermaid-legacy-host`。在两个平台用旧程序创建的临时实例做升级检查时，旧程序运行期间新程序均被同一实例锁拦住。旧程序退出后，`rustmaid` 通过原有的 `PAGERMAID_ROOT` 打开实例，保留配置文件的原始字节，并识别已安装的 Wasm 插件。
+项目显示名为 **RustMaid**，Cargo 主包和可执行命令为 `rustmaid`，Python 工作进程仍使用 `pagermaid-legacy-host`。在两个平台用旧程序创建的临时实例做升级检查时，旧程序运行期间新程序均被同一实例锁拦住。旧程序退出后，`rustmaid` 通过原有的 `PAGERMAID_ROOT` 打开实例，保留配置文件的原始字节，并保留安装目录。旧版的原生插件行为不适用于当前版本。
 
 改名源码（`a178a6e9ea5a3950`）的 Windows 和 Linux 调试构建均复现冻结审计的全部 3,018 行观测和 521 项绑定，混合回放均匹配 5 个有序动作。Linux 全工作区 300 项通过，0 失败、0 跳过。Windows 的 4 项 CLI 入口测试及旧重启回执恢复测试通过。Windows 首次混合回放在工作进程启动阶段超时，按相同的 30 秒启动时限复测通过。[改名后验证记录](../rust-tests/observed/rustmaid-rename.json)
 
@@ -65,49 +65,13 @@ Windows x64（CPython 3.13.15）和 Linux x86_64（CPython 3.10.22）分别核�
 
 ## 运行回放
 
-当前示例组件在话题中响应普通命令 `,ping`。上方的冻结报告使用改动前的回放输入，复核历史二进制时应配套使用当时的事件和组件。[冻结时的回放输入](https://github.com/zkysimon/RustMaid/blob/f8170be29f6d8097ddd4b42f42ed9d3c107ecc83/rust-tests/fixtures/events.ndjson)
+按[安装说明](../INSTALL.md)准备配套的主程序、worker、CPython 和两个 SDK；固定插件样本来自下节列出的历史归档。以无凭据临时实例运行：
 
-测试使用 Rust 主程序和包含 `plugin.toml`、`plugin.wasm` 的打包示例。也可以直接指定编译得到的组件文件，此时使用仓库示例清单。Windows 验收使用 PowerShell 7.4 或以上版本，Linux 可直接使用 Bash。混合模式还需要与主程序配套的旧插件宿主、它使用的 CPython 及两个固定的 SDK。若依赖装在虚拟环境中，将 `VIRTUAL_ENV` 指向该环境。下面的 `snapshots` 是保存 Pyro ZIP 的本地目录。[构建示例组件](../examples/ping/README.md) · [旧宿主](../crates/legacy-host/README.md)
-
-```powershell
-$ext = if ($IsWindows) { '.exe' } else { '' }
-$app = "./target/debug/rustmaid$ext"
-$hostExe = "./target/debug/pagermaid-legacy-host$ext"
-$ping = './crates/wasm/tests/fixtures/ping.wasm'
-
-./rust-tests/check-replay.ps1 -Application $app -PingPackage $ping -ArchiveDirectory ./snapshots -LegacyHost $hostExe
-./rust-tests/check-replay.ps1 -Application $app -PingPackage $ping -NativeOnly
+```sh
+bash rust-tests/check-replay.sh ./target/release/rustmaid ./snapshots ./target/release/pagermaid-legacy-host
 ```
 
-验收脚本把两个经校验的源码和组件装入新建的临时实例，运行以下入口。它保留子进程的标准错误，单独解析标准输出，逐行检查 `{"type":"action","action":{...}}`。退出失败、缺少请求、请求顺序或字段不符、多余输出都会使验收失败。`-NativeOnly` 对相同的四条更新只装入原生组件，期望唯一的 `pong` 回复，可以在没有旧插件归档及 Python 的环境中验证。[验收脚本](../rust-tests/check-replay.ps1)
-
-```text
-rustmaid --root ROOT --legacy-host WORKER replay events.ndjson --responses responses.ndjson
-```
-
-在 Linux 上从仓库根目录运行 Bash 验收。脚本使用系统的 `unzip`、GNU coreutils、Perl 及其标准库 `JSON::PP`，沿用同一份来源清单和 SHA-256。它对标准输出独立解析 JSON，对混合模式要求恰好五条、原生模式恰好一条，并检查每条操作的字段和顺序。将 `bin` 指向实际构建目录。本次 Linux 验证使用工具链的 `main-verified-target/debug`。
-
-```bash
-bin="${PAGERMAID_TEST_BIN:-${CARGO_TARGET_DIR:-target}/debug}"
-archives="${PAGERMAID_TEST_CATALOG_DIR:-./snapshots}"
-bash rust-tests/check-replay.sh "$bin/rustmaid" crates/wasm/tests/fixtures/ping.wasm "$archives" "$bin/pagermaid-legacy-host"
-bash rust-tests/check-replay.sh "$bin/rustmaid" crates/wasm/tests/fixtures/ping.wasm --native-only
-```
-
-Linux 和 Windows 的检查都创建独立的实例目录，只复制指定的清单和组件，运行后清理。子进程只继承必要的操作系统及 SDK 运行路径。Linux 脚本支持 `VIRTUAL_ENV`，也可从指向虚拟环境解释器的 `PYO3_PYTHON` 定位已安装的 SDK。[Linux 验收脚本](../rust-tests/check-replay.sh)
-
-### 预期和实际观测到的出站请求
-
-事件含 `id`、`chat_id`、`sender_id`、`text`、`outgoing`、`kind`、`topic_id` 和 `raw`。前三条的 `raw.tl` 为一个装箱的 layer 233 更新，`raw.users` 和 `raw.chats` 是独立装箱的实体，均使用标准 Base64。测试账号为 101。三个编辑请求的目标都是 `inputPeerUser(user_id=202, access_hash=202)`。第四条直接使用归一化事件字段。`responses.ndjson` 每行的 `expect` 匹配一个操作，`value` 是返回给调用方的本地结果。`expected.ndjson` 保存独立的完整标准输出，验收会检查每个 JSON 对象的所有字段。
-
-| 更新 | 按顺序观察的请求 |
-| --- | --- |
-| 1，自己发出的 `,get_status` | ① `users.getUsers([inputUserSelf])`，返回含有高级用户和限时表情状态的向量。② `messages.editMessage` 编辑对话 202 的消息 1，正文为「你的自定义 emoji 状态是 🔥 （有效期至：2024-01-01 08:00:00）」。`MessageEntityCustomEmoji` 的文档 ID 为 17，UTF-16 的 offset 为 16、length 为 2。 |
-| 2，自己发出的 `-hl https://example.invalid/catalog` | ③ 编辑对话 202 的消息 2 为「正在生成 . . .」，无实体并设置 `no_webpage`。④ 再次编辑同一条消息，正文为七个 U+3164，带有 offset 0、length 7 的 `MessageEntityTextUrl`，URL 与输入相同并设置 `no_webpage`。 |
-| 3，对方发出的 `-hl https://example.invalid/denied` | 零次请求。此监听器声明了 `outgoing=True`。 |
-| 4，自己在话题 17 发出的 `,ping` | ⑤ `reply`，正文 `pong`，`chat_id=-1000000000901`、`message_id=4`、`extra.topic_id=17`。 |
-
-前四个请求的 `expect.extra.tl` 取自旧版单一客户端 RPC 边界的**实际序列化请求**，覆盖方法、标志位、目标、文本、实体及顺序。模拟的编辑响应由相同的离线用户、消息和时间生成。已用固定的 Pyrogram 与 Telethon 解码器逐个读至数据末尾。还在隔离的旧版测试副本内重放了前三条输入，通过两个原样回调核对了四个请求的每个字节及第三条输入的静默行为。原生回复由示例组件的契约给出。[旧版回调断言](https://github.com/zkysimon/RustMaid/blob/12727dc2ca29df4e5285cf7760dfc30bf6e02c86/tests/unified/catalog/callbacks.py) · [旧版离线消息工厂](https://github.com/zkysimon/RustMaid/blob/12727dc2ca29df4e5285cf7760dfc30bf6e02c86/tests/unified/offline.py) · [原生 ping 源码](../examples/ping/src/lib.rs)
+Windows 源码构建可用 PowerShell 7.4+ 的 `rust-tests/check-replay.ps1 -Application … -ArchiveDirectory … -LegacyHost …`。回放检查 Pyro 状态命令、Modify 超链接编辑、忽略未授权消息，核对四个 RPC 操作和消息实体。内置 Rust ping 由发布包的独立回放检查，不是外部插件。
 
 ## 已发布插件来源
 
@@ -126,17 +90,6 @@ $reviewed = Join-Path ([IO.Path]::GetTempPath()) 'pagermaid-reviewed-callbacks'
 ```
 
 首次取得归档时，在 `snapshots` 下保存为 `pyro-cc82a684c63381abfa87738621e9515865f3c64a.zip`。回放阶段只读取本地文件。[固定 Pyro ZIP（GitHub 反代）](https://git.llc/codeload/TeamPGM/PagerMaid_Plugins_Pyro/zip/cc82a684c63381abfa87738621e9515865f3c64a)
-
-## 新版 Rust 验证
-
-2026-12-21 在 Ubuntu 24.04 WSL2 x86_64 上实际运行了 `pagermaid` 与 `pagermaid-legacy-host` 2.0.0-alpha.1（Rust 1.100.1 release）、CPython 3.10.22 和两份固定的 layer 233 SDK。使用 `build/PagerMaid-Rust/examples/ping` 内原样配套的清单与 23,269 字节 Wasm 组件（Rust 1.100.1，SHA-256 `47932ac86e0ea650e3c254f73f16ab78908e5e91f9456b7e20955ec653544e78`）。两个原样旧插件和原生组件在同一临时实例中执行。
-
-| 入口 | 实际输出 | 退出码 |
-| --- | --- | --- |
-| 主程序混合回放 | 上表的五条有序记录，共 876 字节。完整 stdout 与预期文件逐字节相同，SHA-256 `139e7d0ba09b5382ec22b0bda45b9e034d3414c2f9dc978fab9cd2a0e2a7f850`。四个原始 RPC 均使用主 DC，入站 `-hl` 没有产生第六条请求。 | 0 |
-| 主程序原生回放 | 相同四条输入，只产生最后一条话题回复，120 字节，SHA-256 `d9056f18e341d2c63430664f26e58584d142caf557607f85ed5ca74aaeb30616`。 | 0 |
-
-直接启动指定二进制后，又用同批、逐字节核对的可执行文件副本捕获 stdout 复测，以免并行构建替换文件影响指纹。独立旧宿主也实际注册了 Pyro `get_status`、Modify `hl` 的消息及编辑监听。通过其标准管道送入前两条更新，四个 RPC 均与预期 TL 字节相符。[Linux 运行记录与二进制指纹](../rust-tests/observed/linux.json) · [完整混合回放 stdout](../rust-tests/fixtures/expected.ndjson)
 
 ### 迁移时需核对的接口
 

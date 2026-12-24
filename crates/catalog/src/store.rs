@@ -136,7 +136,7 @@ impl Document {
     }
 }
 
-/// Read only the version index for the native package listing. Local Web
+/// Read only the version index for the package listing. Local Web
 /// queries do not need to open plugin code, parse mirrors or build an HTTP client.
 pub fn local_versions(root: &Path) -> Result<BTreeMap<String, Option<f64>>> {
     let root = root.canonicalize()?;
@@ -506,7 +506,11 @@ impl Files<'_> {
                 prior.records.version.is_none() && prior.origin()?.is_none(),
                 "existing catalog metadata owns this filename"
             );
-            let manual = prior.records.dialect.clone().or(prior.records.legacy.clone());
+            let manual = prior
+                .records
+                .dialect
+                .clone()
+                .or(prior.records.legacy.clone());
             (enabled, manual)
         } else {
             // A reply replaces the selected single file, never its upstream
@@ -547,6 +551,13 @@ impl Files<'_> {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
             };
+            match entry.symlink_metadata("plugin.toml") {
+                // A retired component lives in a separate directory and cannot
+                // shadow a Python file of the same name.
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
             match entry.symlink_metadata("__init__.py") {
                 Ok(_) => bail!("a Python directory package already owns {name:?}"),
                 Err(e) if e.kind() == ErrorKind::NotFound => (),
@@ -851,7 +862,9 @@ impl Files<'_> {
         let mut maps = Manifests::read(self)?;
         let snapshot = self.inspect(name, &maps)?;
         if snapshot.local.is_some() {
-            return self.remove_snapshot(maps, snapshot, qualifier, Some(sources), false).map(Some);
+            return self
+                .remove_snapshot(maps, snapshot, qualifier, Some(sources), false)
+                .map(Some);
         }
         let origin = snapshot.origin()?;
         if origin.is_none() && snapshot.records.version.is_none() {

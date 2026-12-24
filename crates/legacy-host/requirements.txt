@@ -1,4 +1,4 @@
-# Install only in the optional worker's CPython environment.
+# Install only in the plugin worker's CPython environment.
 pyrogram @ git+https://github.com/TeamPGM/pyrogram@cdd0860a0db19e9aa14af754a33ed110c5c3f97e
 telethon @ git+https://github.com/TeamPGM/Telethon@e0143b4d8750b67da638b1f3a55881477ddeed9d
 apscheduler==3.11.3

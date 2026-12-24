@@ -14,7 +14,6 @@ use serde::Serialize;
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Family {
-    Native,
     Legacy,
 }
 
@@ -147,12 +146,15 @@ fn inventory(dir: &Dir, directory: &Path, selected: Option<&str>) -> Result<Vec<
             let Ok(child) = open_child(dir, name) else {
                 continue;
             };
+            // Never reinterpret an old component directory as Python, even if it
+            // contains an unrelated __init__.py. Its files and user state stay untouched.
             if child
                 .symlink_metadata("plugin.toml")
-                .is_ok_and(|m| m.is_file() || m.is_symlink())
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && child
+                    .symlink_metadata("__init__.py")
+                    .is_ok_and(|m| m.is_file())
             {
-                (Family::Native, base)
-            } else if child.metadata("__init__.py").is_ok_and(|m| m.is_file()) {
                 (Family::Legacy, base)
             } else {
                 continue;
@@ -205,7 +207,6 @@ pub(crate) fn find(directory: &Path, selector: &str) -> Result<Package> {
 
 fn find_in(dir: &Dir, directory: &Path, selector: &str) -> Result<Package> {
     let (family, name) = match selector.split_once(':') {
-        Some(("pm" | "native", name)) => (Some(Family::Native), name),
         Some(("legacy", name)) => (Some(Family::Legacy), name),
         Some(_) => bail!("invalid plugin selector {selector:?}"),
         None => (None, selector),
@@ -217,7 +218,7 @@ fn find_in(dir: &Dir, directory: &Path, selector: &str) -> Result<Package> {
     let package = matches
         .next()
         .ok_or_else(|| NotInstalled(selector.to_owned()))?;
-    // The inventory sorts native before legacy, matching command dispatch.
+    // Reject ambiguous active/disabled or file/directory copies of the Python package.
     ensure!(
         !matches.any(|other| other.family == package.family),
         "multiple installed copies of {selector:?}; inspect the plugin files"
@@ -414,27 +415,21 @@ mod tests {
     }
 
     #[test]
-    fn bare_name_targets_native_then_the_remaining_python_file() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let plugins = dir.path();
-        fs::create_dir(plugins.join("ping"))?;
-        fs::write(plugins.join("ping/plugin.toml"), b"native")?;
-        fs::write(plugins.join("ping.py"), b"async def ping(): pass")?;
-
-        assert_eq!(find(plugins, "ping")?.family, Family::Native);
-        assert!(set_enabled(plugins, "ping", false)?);
-        assert!(!find(plugins, "ping")?.enabled);
-        assert!(find(plugins, "legacy:ping")?.enabled);
-        assert!(plugins.join("ping.disabled/plugin.toml").is_file());
-
-        Removal::stage(plugins, "ping")?.rollback()?;
-        assert!(!find(plugins, "ping")?.enabled);
-        Removal::stage(plugins, "ping")?.commit()?;
-        assert_eq!(find(plugins, "ping")?.family, Family::Legacy);
-        assert!(set_enabled(plugins, "ping", false)?);
+    fn retired_directory_never_shadows_or_changes_with_same_name_python() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join("ping"))?;
+        fs::write(root.join("ping/plugin.toml"), "old")?;
+        fs::write(root.join("ping/__init__.py"), "# not a Python package")?;
+        fs::write(root.join("ping.py"), "# actual Python")?;
+        assert_eq!(find(root, "ping")?.path, root.join("ping.py"));
+        assert!(set_enabled(root, "ping", false)?);
+        Removal::stage(root, "ping")?.commit()?;
+        assert!(discover(root)?.is_empty());
+        assert_eq!(fs::read(root.join("ping/plugin.toml"))?, b"old");
         assert_eq!(
-            fs::read(plugins.join("ping.py.disabled"))?,
-            b"async def ping(): pass"
+            fs::read(root.join("ping/__init__.py"))?,
+            b"# not a Python package"
         );
         Ok(())
     }
@@ -493,28 +488,39 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn selected_find_matches_full_inventory_on_name_and_family_boundaries() -> Result<()> {
-        let scratch=tempfile::tempdir()?;
-        let dir=scratch.path();
-        for name in ["p.py","p.py.py","P.py","other.py","unrelated.py.disabled"] {
-            fs::write(dir.join(name),b"# fixture")?;
+        let scratch = tempfile::tempdir()?;
+        let dir = scratch.path();
+        for name in [
+            "p.py",
+            "p.py.py",
+            "P.py",
+            "other.py",
+            "unrelated.py.disabled",
+        ] {
+            fs::write(dir.join(name), b"# fixture")?;
         }
         fs::create_dir(dir.join("p"))?;
-        fs::write(dir.join("p/plugin.toml"),b"# fixture")?;
+        fs::write(dir.join("p/plugin.toml"), b"# fixture")?;
         fs::create_dir(dir.join("p.py.disabled"))?;
-        fs::write(dir.join("p.py.disabled/__init__.py"),b"# fixture")?;
-        for (selector,name,family) in [
-            ("p","p",None),
-            ("legacy:p","p",Some(Family::Legacy)),
-            ("pm:p","p",Some(Family::Native)),
-            ("P","P",None),
+        fs::write(dir.join("p.py.disabled/__init__.py"), b"# fixture")?;
+        for (selector, name, family) in [
+            ("p", "p", None),
+            ("legacy:p", "p", Some(Family::Legacy)),
+            ("P", "P", None),
         ] {
-            let full=discover(dir)?.into_iter().find(|p|p.name==name && family.is_none_or(|f|f==p.family)).unwrap();
-            let exact=find(dir,selector)?;
-            assert_eq!((exact.path,exact.family,exact.enabled),(full.path,full.family,full.enabled));
+            let full = discover(dir)?
+                .into_iter()
+                .find(|p| p.name == name && family.is_none_or(|f| f == p.family))
+                .unwrap();
+            let exact = find(dir, selector)?;
+            assert_eq!(
+                (exact.path, exact.family, exact.enabled),
+                (full.path, full.family, full.enabled)
+            );
         }
         // p.py directory and p.py.py file are two distinct installed copies of
         // the same legacy package; optimized lookup must keep ambiguity refusal.
-        assert!(find(dir,"legacy:p.py").is_err());
+        assert!(find(dir, "legacy:p.py").is_err());
         Ok(())
     }
 
@@ -522,29 +528,43 @@ mod tests {
     #[ignore = "offline same-fixture lookup benchmark"]
     fn exact_lookup_inventory_benchmark() -> Result<()> {
         use std::time::Instant;
-        let root=tempfile::tempdir()?;
-        let directory=root.path();
+        let root = tempfile::tempdir()?;
+        let directory = root.path();
         for i in 0..28 {
-            let dir=directory.join(format!("peer{i}.disabled"));
+            let dir = directory.join(format!("peer{i}.disabled"));
             fs::create_dir(&dir)?;
-            fs::write(dir.join("__init__.py"),b"# dormant")?;
+            fs::write(dir.join("__init__.py"), b"# dormant")?;
         }
-        fs::write(directory.join("selected.py"),b"# selected")?;
-        let directory_handle=open_directory(directory)?;
-        let mut old=Vec::new(); let mut new=Vec::new();
+        fs::write(directory.join("selected.py"), b"# selected")?;
+        let directory_handle = open_directory(directory)?;
+        let mut old = Vec::new();
+        let mut new = Vec::new();
         for n in 0..101 {
-            for baseline in if n%2==0 { [true,false] } else { [false,true] } {
-                let start=Instant::now();
-                let result=if baseline {
-                    inventory(&directory_handle,directory,None)?.into_iter().find(|p|p.name=="selected").unwrap()
-                } else { find_in(&directory_handle,directory,"selected")? };
-                assert_eq!(result.name,"selected");
-                if baseline {old.push(start.elapsed());} else {new.push(start.elapsed());}
+            for baseline in if n % 2 == 0 {
+                [true, false]
+            } else {
+                [false, true]
+            } {
+                let start = Instant::now();
+                let result = if baseline {
+                    inventory(&directory_handle, directory, None)?
+                        .into_iter()
+                        .find(|p| p.name == "selected")
+                        .unwrap()
+                } else {
+                    find_in(&directory_handle, directory, "selected")?
+                };
+                assert_eq!(result.name, "selected");
+                if baseline {
+                    old.push(start.elapsed());
+                } else {
+                    new.push(start.elapsed());
+                }
             }
         }
-        old.sort(); new.sort();
+        old.sort();
+        new.sort();
         println!("same fixture n=101: full inventory {:?}, selected {:?}; unrelated directory opens 28->0, file type queries 29->1, names still enumerated",old[50],new[50]);
         Ok(())
     }
-
 }

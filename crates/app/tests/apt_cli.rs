@@ -11,7 +11,6 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
@@ -52,25 +51,7 @@ async fn success(root: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
-const WASM: &[u8] = include_bytes!("../../wasm/tests/fixtures/services/plugin.wasm");
-
-fn release_wasm(version: usize) -> Vec<u8> {
-    let mut wasm = WASM.to_vec();
-    if version >= 2 {
-        // Change the fixture's identify() version in its data section. Release 3
-        // advertises a new manifest but deliberately serves this older guest.
-        let at = wasm.windows(5).position(|s| s == b"0.1.0").unwrap();
-        wasm[at..at + 5].copy_from_slice(b"0.2.0");
-    }
-    wasm
-}
-
 fn reply(path: &str, version: usize) -> Option<Vec<u8>> {
-    let native_version = format!("0.{version}.0");
-    let manifest = include_str!("../../wasm/tests/fixtures/services/plugin.toml").replace(
-        "version = \"0.1.0\"",
-        &format!("version = \"{native_version}\""),
-    );
     let historical = |name: &str| {
         json!({
             "name": name, "version": version, "section": "cli", "maintainer": "test",
@@ -87,14 +68,10 @@ fn reply(path: &str, version: usize) -> Option<Vec<u8>> {
         "/extra/alpha/main.py" => format!("# release {version}\n").into_bytes(),
         "/empty/list.json" => br#"{"list":[]}"#.to_vec(),
         "/new/list.json" => json!({"list": [historical("from-mixed"), {
-            "name": "services-test", "version": native_version, "des": "source fixture",
-            "manifest_sha256": format!("{:x}", Sha256::digest(manifest.as_bytes())),
-            "wasm_sha256": format!("{:x}", Sha256::digest(release_wasm(version))),
-        }]})
-        .to_string()
-        .into_bytes(),
-        "/new/services-test/plugin.toml" => manifest.into_bytes(),
-        "/new/services-test/plugin.wasm" => release_wasm(version),
+            "name":"retired-only","version":"1.0.0","manifest_sha256":"unused","wasm_sha256":"unused"
+        }]}).to_string().into_bytes(),
+        "/wasm-only/list.json" => br#"{"list":[{"name":"retired-only","version":"1.0.0","wasm_sha256":"unused"}]}"#.to_vec(),
+        "/original/services-test/main.py" => format!("# original {version}\n").into_bytes(),
         _ => return None,
     })
 }
@@ -178,7 +155,12 @@ async fn sources_and_named_transactions_use_the_same_namespace() -> Result<()> {
     assert_eq!(historical["source"], format!("{new}/"));
     let details: Value = serde_json::from_str(&success(root, &["show", "services-test"]).await?)?;
     assert_eq!(details["name"], "services-test");
-    assert_eq!(details["source"], format!("{new}/"));
+    assert_eq!(details["source"], original);
+    assert!(!run(root, &["show", "retired-only"]).await?.status.success());
+    assert!(!run(root, &["source", "add", &format!("{base}/wasm-only")])
+        .await?
+        .status
+        .success());
     let filtered: Vec<Value> =
         serde_json::from_str(&success(root, &["search", "^SERvices-test$"]).await?)?;
     assert_eq!(filtered, [details]);
@@ -196,7 +178,7 @@ async fn sources_and_named_transactions_use_the_same_namespace() -> Result<()> {
         assert!(!root.join("plugins/version.json").exists());
     }
 
-    // A failure after both package formats have staged restores files and catalog manifests.
+    // A failure after both Python packages have staged restores files and catalog manifests.
     assert!(
         !run(root, &["install", "services-test", "alpha", "unavailable"])
             .await?
@@ -210,18 +192,15 @@ async fn sources_and_named_transactions_use_the_same_namespace() -> Result<()> {
     assert!(!versions.exists() && !origins.exists());
 
     success(root, &["install", "services-test", "alpha"]).await?;
-    assert!(plugins.join("services-test/plugin.wasm").is_file());
-    assert!(!plugins.join("services-test.py").exists());
+    assert!(plugins.join("services-test.py").is_file());
     success(root, &["disable", "services-test"]).await?;
     success(root, &["disable", "alpha"]).await?;
     version.store(2, Ordering::Relaxed);
     success(root, &["update"]).await?;
     let alpha = plugins.join("alpha.py.disabled");
-    let component = plugins.join("services-test.disabled/plugin.wasm");
+    let second = plugins.join("services-test.py.disabled");
     assert_eq!(fs::read(&alpha)?, b"# release 2\n");
-    assert!(
-        fs::read_to_string(plugins.join("services-test.disabled/plugin.toml"))?.contains("0.2.0")
-    );
+    assert_eq!(fs::read(&second)?, b"# original 2\n");
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(&versions)?)?["alpha"],
         2.0
@@ -232,14 +211,14 @@ async fn sources_and_named_transactions_use_the_same_namespace() -> Result<()> {
     );
     let before = (
         alpha.metadata()?.modified()?,
-        component.metadata()?.modified()?,
+        second.metadata()?.modified()?,
     );
     success(root, &["update", "alpha", "services-test"]).await?;
     assert_eq!(
         before,
         (
             alpha.metadata()?.modified()?,
-            component.metadata()?.modified()?
+            second.metadata()?.modified()?
         )
     );
     assert_eq!(
@@ -251,20 +230,9 @@ async fn sources_and_named_transactions_use_the_same_namespace() -> Result<()> {
     assert_eq!(fs::read(root.join("alpha.py"))?, b"# release 2\n");
     success(root, &["install", "./alpha.py"]).await?;
     assert!(alpha.is_file() && !plugins.join("alpha.py").exists());
-    success(root, &["upload", "services-test"]).await?;
-    let archive = root.join("services-test.tar.gz");
-    let imported = root.join("imported");
-    offline_instance(&imported)?;
-    success(&imported, &["install", archive.to_str().unwrap()]).await?;
-    success(&imported, &["update", "services-test"]).await?;
-    assert_eq!(
-        fs::read(imported.join("plugins/services-test/plugin.wasm"))?,
-        release_wasm(2)
-    );
-
-    // A new release whose guest identity disagrees with its manifest rejects the whole update.
+    // Updating the first package rolls back if another selected target is not installed.
     version.store(3, Ordering::Relaxed);
-    assert!(!run(root, &["update", "alpha", "services-test"])
+    assert!(!run(root, &["update", "alpha", "absent"])
         .await?
         .status
         .success());
@@ -273,7 +241,6 @@ async fn sources_and_named_transactions_use_the_same_namespace() -> Result<()> {
         serde_json::from_slice::<Value>(&fs::read(&versions)?)?["alpha"],
         2.0
     );
-    assert_eq!(fs::read(&component)?, release_wasm(2));
     fs::write(root.join("alpha.py"), "private")?;
     assert!(!run(root, &["install", "./alpha.py"])
         .await?

@@ -3,45 +3,24 @@
 .SYNOPSIS
 Replay fixed, local Telegram updates against an installed Rust app in a fresh instance.
 #>
-[CmdletBinding(DefaultParameterSetName = 'Mixed')]
+[CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $Application,
-    [Parameter(Mandatory)] [Alias('PingPackage')] [string] $PingComponent,
-    [Parameter(Mandatory, ParameterSetName = 'Mixed')] [string] $ArchiveDirectory,
-    [Parameter(ParameterSetName = 'Mixed')] [string] $LegacyHost,
-    [Parameter(Mandatory, ParameterSetName = 'Native')] [switch] $NativeOnly
+    [Parameter(Mandatory)] [string] $ArchiveDirectory,
+    [string] $LegacyHost
 )
 $ErrorActionPreference = 'Stop'
 $fixtures = Join-Path $PSScriptRoot 'fixtures'
 $app = (Resolve-Path -LiteralPath $Application).Path
-$ping = (Resolve-Path -LiteralPath $PingComponent).Path
-if ([IO.Directory]::Exists($ping)) {
-    $manifest = Join-Path $ping 'plugin.toml'
-    $ping = Join-Path $ping 'plugin.wasm'
-} else {
-    $manifest = Join-Path $PSScriptRoot '../examples/ping/plugin.toml'
-}
 if ($LegacyHost) { $LegacyHost = (Resolve-Path -LiteralPath $LegacyHost).Path }
 
 $root = [IO.Directory]::CreateTempSubdirectory('pagermaid-rust-replay-').FullName
 try {
     $installed = Join-Path $root 'plugins'
-    if (-not $NativeOnly) {
-        & (Join-Path $PSScriptRoot 'prepare-samples.ps1') -ArchiveDirectory $ArchiveDirectory -Destination $installed
-    }
-    $package = [IO.Directory]::CreateDirectory((Join-Path $installed 'ping')).FullName
-    [IO.File]::Copy($manifest, (Join-Path $package 'plugin.toml'))
-    [IO.File]::Copy($ping, (Join-Path $package 'plugin.wasm'))
-
+    & (Join-Path $PSScriptRoot 'prepare-samples.ps1') -ArchiveDirectory $ArchiveDirectory -Destination $installed
     $responseFile = Join-Path $fixtures 'responses.ndjson'
     $expected = [IO.File]::ReadAllLines((Join-Path $fixtures 'expected.ndjson'))
-    if ($NativeOnly) {
-        $lines = @([IO.File]::ReadAllLines($responseFile) | Where-Object { ($_ | ConvertFrom-Json).expect.op -ne 'raw' })
-        $responseFile = Join-Path $root 'native-responses.ndjson'
-        [IO.File]::WriteAllLines($responseFile, [string[]] $lines)
-        $expected = @($expected | Where-Object { ($_ | ConvertFrom-Json).action.op -ne 'raw' })
-    }
-    $wantedCount = if ($NativeOnly) { 1 } else { 5 }
+    $wantedCount = 4
     if ($expected.Count -ne $wantedCount) { throw "Expected $wantedCount records in the fixture, found $($expected.Count)." }
 
     $start = [Diagnostics.ProcessStartInfo]::new($app)

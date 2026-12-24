@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use rustpython_parser::{
     ast::{self, Visitor},
-    lexer, Mode, Parse, Tok,
+    lexer, Mode, Parse, StringKind, Tok,
 };
 
 use crate::Dialect;
@@ -119,6 +119,41 @@ fn inspect_statement(statement: &[Tok], evidence: &mut Evidence) {
             }
         }
         _ => {
+            // Only direct keywords of Telegram message methods count, never nested
+            // helper calls, strings, comments or enum constants.
+            let mut frames = Vec::new();
+            for (i, token) in statement.iter().enumerate() {
+                match token {
+                    Tok::Lpar => {
+                        let direct = i >= 3
+                            && !(i >= 4 && matches!(statement[i - 4], Tok::Dot))
+                            && matches!(&statement[i-3..i],
+                                [Tok::Name { name: receiver }, Tok::Dot, Tok::Name { name: method }]
+                                if message_format_call(receiver, method));
+                        frames.push(direct);
+                    }
+                    Tok::Lsqb | Tok::Lbrace => frames.push(false),
+                    Tok::Rpar | Tok::Rsqb | Tok::Rbrace => {
+                        frames.pop();
+                    }
+                    Tok::Name { name }
+                        if name == "parse_mode"
+                            && frames.last() == Some(&true)
+                            && i > 0
+                            && matches!(statement[i - 1], Tok::Comma | Tok::Lpar) =>
+                    {
+                        if let [Tok::Equal, Tok::String {
+                            value,
+                            kind: StringKind::String | StringKind::RawString | StringKind::Unicode,
+                            ..
+                        }, Tok::Comma | Tok::Rpar, ..] = &statement[i + 1..]
+                        {
+                            evidence.text_mode |= modify_mode(value);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             for window in statement.windows(3) {
                 if let [Tok::Name { name: from }, Tok::Dot, Tok::Name { name: prop }] = window {
                     evidence.attribute(from, prop);
@@ -128,10 +163,22 @@ fn inspect_statement(statement: &[Tok], evidence: &mut Evidence) {
     }
 }
 
+fn message_format_call(receiver: &str, method: &str) -> bool {
+    matches!(receiver, "message" | "msg" | "event" | "context")
+        && matches!(method, "edit" | "reply" | "respond")
+}
+
+fn modify_mode(value: &str) -> bool {
+    ["html", "md", "markdown"]
+        .iter()
+        .any(|s| value.eq_ignore_ascii_case(s))
+}
+
 #[derive(Default)]
 struct Evidence {
     sdk: BTreeSet<Dialect>,
     api: BTreeSet<Dialect>,
+    text_mode: bool,
 }
 
 impl Evidence {
@@ -140,6 +187,10 @@ impl Evidence {
             .into_iter()
             .find(|candidates| candidates.len() == 1)
             .and_then(|candidates| candidates.first().copied())
+            .or_else(|| {
+                (self.text_mode && self.sdk.is_empty() && self.api.is_empty())
+                    .then_some(Dialect::Modify)
+            })
     }
 
     fn reference(&mut self, name: &str) {
@@ -201,6 +252,21 @@ impl Visitor for Evidence {
         }
     }
 
+    fn visit_expr_call(&mut self, node: ast::ExprCall) {
+        if let ast::Expr::Attribute(method) = node.func.as_ref() {
+            if let ast::Expr::Name(receiver) = method.value.as_ref() {
+                if message_format_call(receiver.id.as_str(), method.attr.as_str()) {
+                    self.text_mode |= node.keywords.iter().any(|kw| {
+                        kw.arg.as_ref().is_some_and(|k| k.as_str() == "parse_mode")
+                            && matches!(&kw.value, ast::Expr::Constant(c)
+                                if matches!(&c.value, ast::Constant::Str(s) if modify_mode(s)))
+                    });
+                }
+            }
+        }
+        self.generic_visit_expr_call(node);
+    }
+
     fn visit_expr_attribute(&mut self, node: ast::ExprAttribute) {
         if let ast::Expr::Name(receiver) = node.value.as_ref() {
             self.attribute(receiver.id.as_str(), node.attr.as_str());
@@ -243,6 +309,28 @@ mod tests {
         let mut dense = b"import telethon\n".to_vec();
         dense.extend(b"pass;".repeat(33_000));
         assert_eq!(verified_source_dialect(&dense), None);
+    }
+
+    #[test]
+    fn string_parse_mode_is_only_weak_direct_message_call_evidence() {
+        for (source, want) in [
+            (
+                "message.edit(encode(x), parse_mode='HTML')",
+                Some(Dialect::Modify),
+            ),
+            (
+                "import pyrogram; msg.edit(x, parse_mode='html')",
+                Some(Dialect::Pyro),
+            ),
+            ("message.edit(encode(x, parse_mode='html'))", None),
+            ("other.message.edit(x, parse_mode='html')", None),
+            ("message.edit(x, parse_mode=ParseMode.HTML)", None),
+            ("message.edit(x, parse_mode='html' + suffix)", None),
+        ] {
+            for detector in [verified_source_dialect, source_dialect] {
+                assert_eq!(detector(source.as_bytes()), want, "{source}");
+            }
+        }
     }
 
     #[test]

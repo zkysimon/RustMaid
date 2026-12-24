@@ -1,8 +1,5 @@
 //! The only server is a loopback fixture. All fetched plugin bodies are inert bytes.
 
-#[path = "catalog/native.rs"]
-mod native;
-
 use std::{
     collections::BTreeMap,
     fs,
@@ -196,6 +193,42 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     files
+}
+
+#[tokio::test]
+async fn new_source_probe_never_follows_redirects_or_fetches_retired_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Fixture::new().await;
+    let manager = server.manager(root.path());
+    let mut retired = row("old", 1);
+    retired["wasm_sha256"] = "retired".into();
+    server.feed("retired", vec![retired.clone()]);
+    server.feed("target", vec![retired, row("usable", 1)]);
+    server.redirect(
+        "/pyro/list.json",
+        format!("{}/target/list.json", server.base),
+    );
+    server.feed("modify", vec![]);
+    assert!(manager
+        .probe_source(&format!("{}/pyro/", server.base))
+        .await
+        .is_err());
+    assert_eq!(server.count("/target/list.json"), 0);
+    assert!(manager
+        .probe_source(&format!("{}/retired/", server.base))
+        .await
+        .is_err());
+    manager
+        .probe_source(&format!("{}/target/", server.base))
+        .await
+        .unwrap();
+    assert_eq!(server.count("/target/list.json"), 1);
+    // Existing Python sources (unlike new-source probes) may follow an approved redirect.
+    let list = manager.list().await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].qualified_name.ends_with(":usable"));
+    assert_eq!(server.count("/target/list.json"), 2);
+    assert_eq!(server.count("/target/old/main.py"), 0);
 }
 
 #[tokio::test]

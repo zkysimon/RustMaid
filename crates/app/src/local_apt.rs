@@ -15,7 +15,7 @@ use cap_std::fs::Dir;
 
 use crate::{
     package_exchange::{read_python_source, PythonArtifact},
-    packages::{self, open_child, open_directory, Family},
+    packages::{self, open_child, open_directory},
 };
 
 use receipt::{Origin, Receipt, Snapshot};
@@ -172,6 +172,12 @@ fn lookup_in(root: &Path, plugins: &Dir, name: &str) -> Result<Option<Offer>> {
         }
         if directory {
             let child = open_child(&dir, &slot)?;
+            // Do not consider leftover alpha.3 component directories as local Python sources.
+            match child.symlink_metadata("plugin.toml") {
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
             match child.symlink_metadata("__init__.py") {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 result => {
@@ -202,7 +208,7 @@ fn slots(name: &str) -> [(String, bool); 4] {
 pub(crate) fn lookup(root: &Path, name: &str) -> Result<Option<Offer>> {
     let name = match name.split_once(':') {
         Some(("legacy", name)) => name,
-        Some(("pm" | "native" | "pyro" | "modify", _)) => return Ok(None),
+        Some(("pyro" | "modify", _)) => return Ok(None),
         Some(_) => bail!("invalid Python package selector"),
         None => name,
     };
@@ -239,12 +245,7 @@ pub(crate) fn offers(root: &Path) -> Result<Vec<Offer>> {
     let plugins = open_directory(&root.join("plugins"))?;
     let mut names = Receipt::names(&plugins)?;
     match packages::discover(&root.join("packages")) {
-        Ok(entries) => names.extend(
-            entries
-                .into_iter()
-                .filter(|p| p.family == Family::Legacy)
-                .map(|p| p.name),
-        ),
+        Ok(entries) => names.extend(entries.into_iter().map(|p| p.name)),
         Err(e) if not_found(&e) => (),
         Err(e) => return Err(e),
     }
@@ -450,7 +451,8 @@ pub(crate) fn stage_detach_file(root: &Path, name: &str) -> Result<Option<LocalC
         return Ok(None);
     };
     ensure!(
-        !record.snapshot.directory() && !pagermaid_catalog::local_versions(root)?.contains_key(name),
+        !record.snapshot.directory()
+            && !pagermaid_catalog::local_versions(root)?.contains_key(name),
         "conflicting Python package or source"
     );
     let slot = installed_slot(root, name, false)?.context("managed Python file is missing")?;

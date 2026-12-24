@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use pagermaid_model::Action;
 use serde_json::Value;
 
-/// Both old SDK calls and native components use the same account endpoint.
+/// The Pyro and Modify SDK bridges use the same account endpoint.
 #[async_trait]
 pub trait Transport: Send + Sync {
     async fn invoke(&self, action: Action) -> Result<Value>;

@@ -136,7 +136,7 @@ async fn mirror(
 }
 
 #[tokio::test]
-async fn browser_uses_one_catalog_and_rolls_back_rejected_generations() -> Result<()> {
+async fn browser_uses_one_python_catalog_and_ignores_retired_component_directories() -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let version = Arc::new(AtomicUsize::new(1));
@@ -188,7 +188,7 @@ async fn browser_uses_one_catalog_and_rolls_back_rejected_generations() -> Resul
             .collect::<Vec<_>>()
     };
     assert_eq!(named("ping").len(), 1);
-    assert_eq!(named("ping")[0]["version"], "0.1.0");
+    assert_eq!(named("ping")[0]["version"], 1.0);
     assert_eq!(named("solo").len(), 1);
     assert_eq!(named("solo")[0]["des_short"], "/modify/list.json");
     assert_eq!(
@@ -268,95 +268,25 @@ async fn browser_uses_one_catalog_and_rolls_back_rejected_generations() -> Resul
     assert_eq!(fs::read_to_string(&state)?, "user data");
     assert!(!crate::local_apt::managed_names(root)?.contains("calendar"));
 
-    // Start a live generation before the package changes. A broken neighbour
-    // must reject the candidate and undo the staged install, including its receipt.
-    runtime.reload().await?;
-    let broken = plugins.join("broken");
-    fs::create_dir(&broken)?;
-    fs::write(broken.join("plugin.toml"), "invalid manifest")?;
-    assert!(console.apply(remote("ping", true)).await.is_err());
-    assert!(!plugins.join("ping").exists());
-    assert!(!runtime
-        .registered()
-        .await
-        .iter()
-        .any(|row| row["plugin"] == "ping"));
-    fs::remove_file(broken.join("plugin.toml"))?;
-    fs::remove_dir(broken)?;
-
-    let source = root.join("packages/ping");
-    fs::create_dir_all(&source)?;
-    let manifest = include_str!("../../../../examples/ping/plugin.toml");
-    let component = include_bytes!("../../../wasm/tests/fixtures/ping.wasm");
-    fs::write(source.join("plugin.toml"), manifest)?;
-    fs::write(source.join("plugin.wasm"), component)?;
-    console.apply(remote("ping", true)).await.unwrap();
-    fs::write(plugins.join("ping.py.disabled"), "# keep this package")?;
+    // An alpha.3 component and its receipt remain untouched, even when a
+    // Python distribution with the same name is removed or reinstalled.
+    let old = plugins.join("ping");
+    fs::create_dir(&old)?;
+    fs::write(old.join("plugin.toml"), "retired")?;
+    fs::write(old.join(".rustmaid-apt.json"), "untouched")?;
+    fs::write(plugins.join("ping.py.disabled"), "# Python")?;
     let local = console.query(Query::LocalPlugins).await.unwrap();
     assert_eq!(local.as_array().unwrap().len(), 1);
-    assert_eq!(local[0]["selector"], "ping");
-    assert!(console
-        .plugin_setting("ping", "label", Some("ungranted"), false)
-        .await
-        .is_err());
-    assert!(console
-        .plugin_setting("legacy:ping", "label", Some("shadowed"), false)
-        .await
-        .is_err());
-    assert_eq!(services.plugin_setting("ping", "label")?, None);
-    let commands = console.query(Query::Commands).await.unwrap();
-    let ping: Vec<_> = commands
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| row["command"] == "ping")
-        .collect();
-    assert_eq!(ping.len(), 1);
-    assert_eq!(ping[0]["plugin"], "ping");
-    console.apply(enable("ping", false)).await.unwrap();
-    assert!(plugins.join("ping.disabled/plugin.wasm").is_file());
-
-    // Publish a new version of the fixture with the matching guest identity.
-    let mut next = component.to_vec();
-    let offset = next
-        .windows(5)
-        .position(|v| v == b"0.1.0")
-        .context("missing fixture version")?;
-    next[offset..offset + 5].copy_from_slice(b"0.2.0");
-    fs::write(source.join("plugin.wasm"), next)?;
-    fs::write(
-        source.join("plugin.toml"),
-        manifest.replace("0.1.0", "0.2.0"),
-    )?;
-    assert_eq!(
-        console.show_plugin("ping").await.unwrap()["update_available"],
-        true
-    );
-    console.update_plugin("ping").await.unwrap();
-    assert_eq!(
-        console.query(Query::LocalPlugins).await.unwrap()[0]["version"],
-        "0.2.0"
-    );
-    assert!(plugins.join("ping.disabled/plugin.wasm").is_file());
-    console.apply(enable("ping", true)).await.unwrap();
-    console.apply(remote("ping", false)).await.unwrap();
-    assert_eq!(
-        fs::read_to_string(plugins.join("ping.py.disabled"))?,
-        "# keep this package"
-    );
+    assert_eq!(local[0]["name"], "ping");
+    assert!(console.apply(enable("pm:ping", false)).await.is_err());
     console
         .apply(Change::RemoveLocalPlugin {
             plugin: "ping".into(),
         })
         .await
         .unwrap();
-    assert!(console
-        .query(Query::LocalPlugins)
-        .await
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(!plugins.join("ping.py.disabled").exists());
+    assert_eq!(fs::read(old.join(".rustmaid-apt.json"))?, b"untouched");
     runtime.close_plugins().await?;
     feed.abort();
     Ok(())
@@ -472,7 +402,10 @@ async fn legacy_management_uses_the_running_instances_protected_routes() -> Resu
             ("add_command_alias", aliases.clone()),
             ("set_ignore_group_status", json!({"id":-42,"status":true})),
             ("remove_local_plugin", json!({"plugin":"z"})),
-            ("set_remote_plugin_status", json!({"plugin":"z","status":true})),
+            (
+                "set_remote_plugin_status",
+                json!({"plugin":"z","status":true}),
+            ),
             ("bot_update", json!({})),
             ("bot_restart", json!({})),
             ("get_log", json!(2)),

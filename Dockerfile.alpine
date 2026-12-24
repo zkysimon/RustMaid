@@ -7,50 +7,31 @@ COPY Cargo.toml Cargo.lock config.gen.yml INSTALL.md LICENSE NOTICE.md ./
 COPY LICENSES/ LICENSES/
 COPY crates/ crates/
 COPY compat/python/ compat/python/
-COPY examples/ping/ examples/ping/
 COPY languages/built-in/ languages/built-in/
 COPY utils/ utils/
 
-FROM builder AS build-core
-RUN rustup target add wasm32-unknown-unknown \
-    && bash utils/package.sh core /tmp/core.tar.gz \
-    && mkdir /release && tar -xzf /tmp/core.tar.gz -C /release
-
-FROM builder AS build-legacy
 COPY pagermaid/assets/gm_policy.csv pagermaid/assets/gm_model.conf pagermaid/assets/
 COPY pagermaid/_legacy_emoji.txt pagermaid/_legacy_emoji.txt
 COPY pagermaid/web/html/*.html pagermaid/web/html/
 RUN apk add --no-cache python3-dev py3-pip tzdata && python3 -m venv /tmp/build-env
 # The embedding worker dynamically links the distribution's libpython.
 RUN RUSTFLAGS='-C target-feature=-crt-static' PYO3_PYTHON=/tmp/build-env/bin/python \
-    bash utils/package.sh legacy /tmp/legacy.tar.gz \
-    && mkdir /release && tar -xzf /tmp/legacy.tar.gz -C /release
+    bash utils/package.sh /tmp/rustmaid.tar.gz \
+    && mkdir /release && tar -xzf /tmp/rustmaid.tar.gz -C /release
 
-FROM alpine:3.23 AS core
+FROM alpine:3.23 AS runtime
 # The legacy parent link lets both mount destinations reach the same workdir.
-RUN apk add --no-cache ca-certificates libgcc \
+RUN apk add --no-cache ca-certificates libgcc python3 py3-pip tzdata \
     && addgroup -g 10001 -S rustmaid \
     && adduser -D -H -u 10001 -G rustmaid -h /rustmaid rustmaid \
     && mkdir -p /rustmaid/workdir && chmod 0700 /rustmaid/workdir \
     && chown rustmaid:rustmaid /rustmaid/workdir \
     && ln -s /rustmaid /pagermaid \
     && ln -s /opt/rustmaid /opt/pagermaid
-COPY --from=build-core /release/ /opt/rustmaid/
+COPY --from=builder /release/ /opt/rustmaid/
 COPY utils/docker-config.sh /usr/local/bin/rustmaid-entrypoint
 ENV PATH="/opt/rustmaid/bin:${PATH}"
 WORKDIR /rustmaid/workdir
-USER 10001:10001
-RUN /opt/rustmaid/bin/rustmaid --version \
-    && test -r /opt/rustmaid/examples/ping/plugin.wasm \
-    && ! command -v python3 && ! command -v python \
-    && test -z "$(find /usr/lib -name 'libpython*.so*' -print -quit)"
-ENTRYPOINT ["/bin/sh", "/usr/local/bin/rustmaid-entrypoint"]
-CMD ["run"]
-
-FROM core AS legacy
-USER root
-RUN apk add --no-cache python3 py3-pip tzdata
-COPY --from=build-legacy /release/ /opt/rustmaid/
 ENV VIRTUAL_ENV=/opt/rustmaid/venv
 # pip already compiles the read-only base image venv. Avoid two wheels
 # claiming the same cache paths there; keep every original dependency hash.
@@ -64,5 +45,5 @@ RUN python3 -m venv "$VIRTUAL_ENV" \
 ENV PATH="/opt/rustmaid/venv/bin:${PATH}" \
     RUSTMAID_LEGACY_DEPS=.rustmaid-python/musl
 USER 10001:10001
-
-FROM core AS runtime
+ENTRYPOINT ["/bin/sh", "/usr/local/bin/rustmaid-entrypoint"]
+CMD ["run"]

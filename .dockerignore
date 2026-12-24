@@ -12,10 +12,6 @@
 !crates/*/build.rs
 !crates/*/src/**/*.rs
 !crates/*/tests/**/*.rs
-!crates/plugin-sdk/wit/**/*.wit
-!crates/wasm/tests/fixtures/ping.wasm
-!crates/wasm/tests/fixtures/services/plugin.toml
-!crates/wasm/tests/fixtures/services/plugin.wasm
 !crates/web/assets/*.html
 !crates/web/assets/*.css
 !crates/web/assets/*.js
@@ -34,9 +30,6 @@
 !languages/built-in/zh-cn.yml
 !languages/built-in/zh-tw.yml
 !languages/built-in/ja.yml
-!examples/ping/Cargo.toml
-!examples/ping/plugin.toml
-!examples/ping/src/lib.rs
 !utils/package.sh
 !utils/docker.md
 !utils/legacy-requirements.txt
@@ -45,3 +38,4 @@
 !utils/install-common.sh
 !utils/configure.sh
 !utils/docker-config.sh
+!utils/build-sdk-bytecode.py

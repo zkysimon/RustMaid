@@ -208,7 +208,7 @@ def measure(program):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("program", type=Path, help="path to the extracted core archive's bin/rustmaid[.exe]")
+    parser.add_argument("program", type=Path, help="path to the extracted unified archive's bin/rustmaid[.exe]")
     parser.add_argument("--report", type=Path, help="write the successful measurement as UTF-8 JSON")
     args = parser.parse_args()
     program = args.program.resolve(strict=True)

@@ -25,6 +25,7 @@ pub enum Dialect {
     Pyro,
     #[serde(alias = "telethon")]
     Modify,
+    /// Internal wire dialect of trusted Rust builtins, never an external plugin.
     Pm,
 }
 
@@ -93,11 +94,10 @@ fn allow_sudo() -> bool {
 impl Registration {
     /// Lower values win ownership of a shared command spelling, for every prefix.
     pub fn command_precedence(&self) -> u8 {
-        match (self.builtin, self.dialect) {
-            (false, Dialect::Pm) => 0,
-            (true, _) => 1,
-            (false, Dialect::Pyro) => 2,
-            (false, Dialect::Modify) => 3,
+        match self.dialect {
+            Dialect::Pm => 0, // validated as a trusted builtin at index construction
+            Dialect::Pyro => 1,
+            Dialect::Modify => 2,
         }
     }
 
@@ -249,7 +249,7 @@ impl Router {
     }
 
     /// Route with a host's packet-specific enablement and resolved sudo grants.
-    /// For every prefix, the order is enabled native plugins, builtins, Pyro,
+    /// For every prefix, the order is builtins, Pyro,
     /// then Modify. Registrations from the selected source must pass their own
     /// event and permission checks.
     pub fn route_resolved(

@@ -1,4 +1,4 @@
-"""Plan reproducible release numbers and check both archives against the plan."""
+"""Plan reproducible release numbers and check both component manifests against the plan."""
 import argparse
 import json
 from pathlib import Path
@@ -103,12 +103,11 @@ def planned_version(commit, ref_type, ref_name):
     return base
 
 
-def verified_title(version, commit, target, ref_type, ref_name, core, legacy):
+def verified_title(version, commit, target, ref_type, ref_name, archive):
     checked_version(version)
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("invalid build commit")
-    for kind, archive, path in (("core", core, "./RELEASE-INFO.json"),
-                                ("legacy", legacy, "./legacy/RELEASE-INFO.json")):
+    for kind, path in (("core", "./RELEASE-INFO.json"), ("legacy", "./legacy/RELEASE-INFO.json")):
         with tarfile.open(archive, "r:gz") as tar:
             matches = [member for member in tar.getmembers() if member.name == path]
             if len(matches) != 1 or not matches[0].isfile() or not 0 < matches[0].size <= 65536:
@@ -132,7 +131,7 @@ if __name__ == "__main__":
     for arg in ("commit", "ref_type", "ref_name"):
         plan.add_argument(arg)
     verify = commands.add_parser("verify")
-    for arg in ("version", "commit", "target", "ref_type", "ref_name", "core", "legacy"):
+    for arg in ("version", "commit", "target", "ref_type", "ref_name", "archive"):
         verify.add_argument(arg)
     args = vars(parser.parse_args())
     if args.pop("command") == "plan":

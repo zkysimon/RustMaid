@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use pagermaid_catalog::{Applied, Catalog};
 use serde_json::{json, Value};
 
-use crate::{local_apt::LocalChange, native_apt::NativeChange, packages::Family};
+use crate::{local_apt::LocalChange, packages::Family};
 
 pub(crate) type UpdatedPackages = BTreeSet<(Family, String)>;
 
@@ -37,7 +37,6 @@ impl fmt::Display for ActivationRestored {
 
 enum Change {
     Legacy(Applied),
-    Native(NativeChange),
     Local(LocalChange),
     State(crate::packages::StateChange),
     Removal(crate::packages::Removal),
@@ -47,7 +46,6 @@ impl Change {
     fn changed(&self) -> bool {
         match self {
             Self::Legacy(change) => change.changed(),
-            Self::Native(change) => change.changed(),
             Self::Local(change) => change.changed(),
             Self::State(_) | Self::Removal(_) => true,
         }
@@ -58,7 +56,6 @@ impl Change {
             Self::Legacy(change) => {
                 change.accept();
             }
-            Self::Native(change) => change.accept(),
             Self::Local(change) => change.accept(),
             Self::State(change) => change.commit(),
             Self::Removal(change) => change.commit()?,
@@ -69,7 +66,6 @@ impl Change {
     async fn rollback(self) -> Result<()> {
         match self {
             Self::Legacy(change) => change.rollback().await,
-            Self::Native(change) => change.rollback(),
             Self::Local(change) => change.rollback(),
             Self::State(change) => change.rollback(),
             Self::Removal(change) => change.rollback(),
@@ -112,22 +108,9 @@ impl Changes {
     }
 
     #[cfg(test)]
-    pub fn push_native(&mut self, change: NativeChange) {
-        self.untracked |= change.changed();
-        self.entries.push(Change::Native(change));
-    }
-
-    #[cfg(test)]
     pub fn push_local(&mut self, change: LocalChange) {
         self.untracked |= change.changed();
         self.entries.push(Change::Local(change));
-    }
-
-    pub fn push_native_for(&mut self, change: NativeChange, name: String) {
-        if change.changed() {
-            self.record_update(Family::Native, name);
-        }
-        self.entries.push(Change::Native(change));
     }
 
     pub fn push_local_for(&mut self, change: LocalChange, name: String) {

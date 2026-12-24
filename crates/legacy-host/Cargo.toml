@@ -1,6 +1,6 @@
 [package]
 name = "pagermaid-legacy-host"
-description = "Optional CPython worker for Pyrogram and Telethon plugins"
+description = "CPython worker for Pyrogram and Telethon plugins"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

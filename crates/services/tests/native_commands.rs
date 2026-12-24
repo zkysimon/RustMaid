@@ -49,7 +49,7 @@ fn help_lists_and_details_style_only_the_intended_literal_fragments() -> Result<
     services.set_alias("search", alias)?;
     let parameters = "<🔣ARG> **literal** `&`";
     let description = "📚 [read](https://example.org/) **literal**\n<b>& more</b>";
-    let mut plugin = Registration::command(Dialect::Pm, "sample", "search", "search");
+    let mut plugin = Registration::command(Dialect::Modify, "sample", "search", "search");
     plugin
         .metadata
         .insert("parameters".into(), parameters.into());

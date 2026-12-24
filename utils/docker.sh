@@ -163,7 +163,14 @@ select_image() {
     local service_image source_fields=()
     service_image=$(sed -n 's/^image: //p' <<< "$fields")
     [[ -z ${RUSTMAID_DOCKERFILE:-} ]] || source_fields+=('dockerfile: ${RUSTMAID_DOCKERFILE}')
-    [[ -z ${RUSTMAID_IMAGE_TARGET:-} ]] || source_fields+=('target: ${RUSTMAID_IMAGE_TARGET}')
+    # Old official source targets now refer to the same Python-capable image.
+    if [[ -n ${RUSTMAID_IMAGE_TARGET:-} ]]; then
+        case "${RUSTMAID_DOCKERFILE:-Dockerfile}:$RUSTMAID_IMAGE_TARGET" in
+            Dockerfile:core|Dockerfile:legacy|Dockerfile.alpine:core|Dockerfile.alpine:legacy)
+                export RUSTMAID_IMAGE_TARGET=runtime ;;
+        esac
+        source_fields+=('target: ${RUSTMAID_IMAGE_TARGET}')
+    fi
     [[ -z ${RUSTMAID_SOURCE_DIR:-} ]] || source_fields+=('context: ${RUSTMAID_SOURCE_DIR}')
     if grep -q '^build:' <<< "$fields"; then
         build_image=true

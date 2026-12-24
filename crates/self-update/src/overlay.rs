@@ -218,7 +218,7 @@ pub fn legacy_site_packages(worker_exe: &Path, abi: &str) -> Result<Option<PathB
     crate::probe::abi(&version.join("legacy"), target)?;
     ensure!(
         core.commit == commit && legacy.commit == commit && core.version == legacy.version,
-        "managed worker and core identities differ"
+        "managed Python worker and RustMaid executable identities differ"
     );
     let layer = store.join("python").join(commit);
     install::check_trusted_path(&layer)?;

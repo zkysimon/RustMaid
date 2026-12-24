@@ -10,12 +10,11 @@ use pagermaid_catalog::{Catalog, CatalogSource, Dialect, RemotePlugin};
 
 use crate::{
     catalog_admin::Changes,
-    local_apt, native_apt,
+    local_apt,
     packages::{self, Family, Package},
 };
 
 pub(crate) enum Offer {
-    Native(native_apt::Offer),
     Python(RemotePlugin),
     Distribution(local_apt::Offer),
     Local(Package),
@@ -28,7 +27,6 @@ pub(crate) fn bare_name(selector: &str) -> &str {
 impl Offer {
     pub(crate) fn name(&self) -> &str {
         match self {
-            Self::Native(p) => &p.name,
             Self::Distribution(p) => &p.name,
             Self::Python(p) => bare_name(&p.qualified_name),
             Self::Local(p) => &p.name,
@@ -37,7 +35,6 @@ impl Offer {
 
     pub(crate) fn version(&self) -> String {
         match self {
-            Self::Native(p) => p.version.clone(),
             Self::Distribution(p) => p.version.clone(),
             Self::Python(p) => p
                 .version
@@ -48,7 +45,6 @@ impl Offer {
 
     pub(crate) fn description(&self) -> &str {
         match self {
-            Self::Native(p) => &p.description,
             Self::Distribution(p) => &p.description,
             Self::Python(p) => &p.des_short,
             Self::Local(_) => "",
@@ -57,7 +53,6 @@ impl Offer {
 
     pub(crate) fn source(&self, _catalog: &Catalog) -> &str {
         match self {
-            Self::Native(p) => &p.source,
             Self::Distribution(p) => &p.source,
             Self::Local(_) => "Local",
             Self::Python(p) => &p.remote_source,
@@ -72,20 +67,14 @@ impl Offer {
         changes: &mut Changes,
     ) -> Result<bool> {
         let name = self.name().to_owned();
-        let (family, changed) = match self {
-            Self::Native(p) => {
-                let applied = native_apt::stage(root, catalog, &p, update).await?;
-                let changed = applied.changed();
-                changes.push_native_for(applied, name.clone());
-                (Family::Native, changed)
-            }
+        let changed = match self {
             Self::Distribution(p) => {
                 // Keep publication synchronous with taking the undo token. Dropping
                 // the requesting future must not detach a pending disk mutation.
                 let applied = local_apt::stage(root, &p, update)?;
                 let changed = applied.changed();
                 changes.push_local_for(applied, name.clone());
-                (Family::Legacy, changed)
+                changed
             }
             Self::Python(p) => {
                 let applied = if update || p.installed {
@@ -98,12 +87,12 @@ impl Offer {
                 };
                 let changed = applied.changed();
                 changes.push(applied);
-                (Family::Legacy, changed)
+                changed
             }
             Self::Local(p) => bail!("no configured source for {:?}", p.name),
         };
         if changed {
-            changes.record_update(family, name);
+            changes.record_update(Family::Legacy, name);
         }
         Ok(changed)
     }
@@ -111,7 +100,6 @@ impl Offer {
 
 fn inventory(root: &Path) -> Result<BTreeMap<String, Package>> {
     let mut local = BTreeMap::new();
-    // discover sorts by name, then native before Python, as in packages::find.
     for package in packages::discover(&root.join("plugins"))? {
         local.entry(package.name.clone()).or_insert(package);
     }
@@ -141,11 +129,7 @@ pub(crate) async fn list(
         .context("invalid plugin search pattern")?;
     let directory = root.to_owned();
     let distributions = tokio::task::spawn_blocking(move || local_apt::offers(&directory));
-    let (native, python, distributions) = tokio::join!(
-        native_apt::offers(root, catalog),
-        catalog.list(),
-        distributions
-    );
+    let (python, distributions) = tokio::join!(catalog.list(), distributions);
     let mut failure = None;
     let mut rows = BTreeMap::new();
     for p in reachable(python, &mut failure) {
@@ -160,28 +144,14 @@ pub(crate) async fn list(
     let local = inventory(root)?;
     let historical = pagermaid_catalog::local_versions(root)?;
     for p in reachable(distributions?, &mut failure) {
-        if !local
-            .get(&p.name)
-            .is_some_and(|l| l.family == Family::Native || historical.contains_key(&p.name))
-        {
+        if !historical.contains_key(&p.name) {
             rows.insert(p.name.clone(), Offer::Distribution(p));
         }
     }
-    for p in reachable(native, &mut failure) {
-        if !local
-            .get(&p.name)
-            .is_some_and(|l| l.family == Family::Legacy)
-        {
-            rows.insert(p.name.clone(), Offer::Native(p));
-        }
-    }
     for (name, package) in local {
-        let matches = match (rows.get(&name), package.family) {
-            (Some(Offer::Native(_)), Family::Native) => true,
-            (Some(Offer::Distribution(_)), Family::Legacy) => true,
-            (Some(Offer::Python(offer)), Family::Legacy) => {
-                offer.installed && historical.contains_key(&name)
-            }
+        let matches = match rows.get(&name) {
+            Some(Offer::Distribution(_)) => true,
+            Some(Offer::Python(offer)) => offer.installed && historical.contains_key(&name),
             _ => false,
         };
         if !matches {
@@ -204,46 +174,14 @@ pub(crate) async fn lookup(
     catalog: &Catalog,
     selector: &str,
 ) -> Result<Option<Offer>> {
-    resolve(root, catalog, selector, false).await
-}
-
-async fn resolve(
-    root: &Path,
-    catalog: &Catalog,
-    selector: &str,
-    for_install: bool,
-) -> Result<Option<Offer>> {
     let (local_selector, python_selector) = super::local_selector(selector);
     let local = match packages::find(&root.join("plugins"), &local_selector) {
         Ok(p) => Some(p),
         Err(e) if e.is::<packages::NotInstalled>() => None,
         Err(e) => return Err(e),
     };
-    let family = match selector.split_once(':') {
-        Some(("pm" | "native", _)) => Some(Family::Native),
-        Some(("legacy" | "pyro" | "modify", _)) => Some(Family::Legacy),
-        Some(_) => bail!("invalid plugin name"),
-        None => local.as_ref().map(|p| p.family),
-    };
-    let native_selector = match family {
-        // A native package and an existing .py have separate installation slots.
-        // Only install can add the preferred package. An update always follows
-        // the source of the installed winner.
-        Some(Family::Legacy)
-            if for_install && !selector.contains(':') && native_apt::is_native_id(selector) =>
-        {
-            Some(format!("pm:{selector}"))
-        }
-        Some(Family::Legacy) => None,
-        _ => Some(local_selector),
-    };
-    if let Some(native_selector) = native_selector {
-        if let Some(offer) = native_apt::lookup(root, catalog, &native_selector).await? {
-            return Ok(Some(Offer::Native(offer)));
-        }
-    }
     let explicit_source = selector.starts_with("pyro:") || selector.starts_with("modify:");
-    if family != Some(Family::Native) {
+    {
         let name = bare_name(selector);
         let tracked =
             local.is_some() && pagermaid_catalog::local_versions(root)?.contains_key(name);
@@ -307,7 +245,7 @@ pub(crate) async fn stage(
     } else {
         pagermaid_catalog::check_install_selector(selector)?;
     }
-    let offer = resolve(root, catalog, selector, !update)
+    let offer = lookup(root, catalog, selector)
         .await
         .context(StageFailure::Source)?
         .context(StageFailure::Source)?;
@@ -330,8 +268,7 @@ pub(crate) async fn update_candidates(root: &Path, _catalog: &Catalog) -> Result
         Ok(inventory(&root)?
             .into_values()
             .filter(|p| {
-                p.family == Family::Native
-                    || distributions.contains(&p.name)
+                distributions.contains(&p.name)
                     || historical
                         .get(&p.name)
                         .copied()
@@ -346,35 +283,21 @@ pub(crate) async fn update_candidates(root: &Path, _catalog: &Catalog) -> Result
 
 /// An exported install command contains only names, including when a locally
 /// approved origin is an absolute private path.
-pub(crate) async fn installed_names(root: &Path, catalog: &Catalog) -> Result<Vec<String>> {
+pub(crate) async fn installed_names(root: &Path, _catalog: &Catalog) -> Result<Vec<String>> {
     let local = inventory(root)?;
     let historical = pagermaid_catalog::local_versions(root)?;
     let managed = local_apt::managed_names(root)?;
     let mut names = BTreeSet::new();
-    if local.values().any(|p| p.family == Family::Native) {
-        for p in native_apt::offers(root, catalog).await? {
-            if local
-                .get(&p.name)
-                .is_some_and(|l| l.family == Family::Native)
-            {
-                names.insert(p.name);
-            }
-        }
-    }
     if !managed.is_empty() {
         let directory = root.to_owned();
         let offers = tokio::task::spawn_blocking(move || local_apt::offers(&directory)).await??;
         for offer in offers {
-            if managed.contains(&offer.name)
-                && local
-                    .get(&offer.name)
-                    .is_some_and(|p| p.family == Family::Legacy)
-            {
+            if managed.contains(&offer.name) && local.contains_key(&offer.name) {
                 names.insert(offer.name);
             }
         }
     }
-    for p in local.into_values().filter(|p| p.family == Family::Legacy) {
+    for p in local.into_values() {
         if historical
             .get(&p.name)
             .copied()
@@ -393,12 +316,11 @@ pub(crate) fn source_urls(catalog: &Catalog) -> Vec<String> {
         .sources()
         .iter()
         .map(|s| s.url().to_owned())
-        .chain(catalog.native_sources())
         .filter(|url| seen.insert(url.clone()))
         .collect()
 }
 
-/// Classify both formats from one response so a mixed feed is added atomically.
+/// A candidate must have at least one valid Python plugin.
 pub(crate) async fn add_source(
     root: &Path,
     catalog: &Catalog,
@@ -408,31 +330,21 @@ pub(crate) async fn add_source(
     let source = CatalogSource::new(catalog.source_dialect(url), url)?;
     let url = source.url();
     let existing = catalog.sources().iter().find(|s| s.url() == url);
-    let has_native = catalog.native_sources().iter().any(|s| s == url);
-    let probe = catalog.probe_source(url).await?;
-    let native = !probe.native.is_empty();
-    let historical = probe.historical;
-    ensure!(native || historical, "empty plugin source");
+    catalog.probe_source(url).await?;
     let dialect = match requested {
         None => existing.map_or(source.dialect, |s| s.dialect),
-        Some("native") if native => source.dialect,
-        Some("pyro") if historical => Dialect::Pyro,
-        Some("modify") if historical => Dialect::Modify,
-        _ => bail!("source does not contain the requested packages"),
+        Some("pyro") => Dialect::Pyro,
+        Some("modify") => Dialect::Modify,
+        _ => bail!("unsupported Python source type"),
     };
-    if (!native || has_native) && (!historical || existing.is_some()) {
+    if existing.is_some() {
         return Ok(false);
     }
     let data = root.join("data");
     let url = url.to_owned();
     tokio::task::spawn_blocking(move || {
         let services = pagermaid_services::Services::open(data)?;
-        if native && historical {
-            services.add_mixed_plugin_source(&url, dialect.as_str())
-        } else {
-            let kind = if native { "native" } else { dialect.as_str() };
-            services.change_plugin_source(&url, Some(kind))
-        }
+        services.change_plugin_source(&url, Some(dialect.as_str()))
     })
     .await?
 }

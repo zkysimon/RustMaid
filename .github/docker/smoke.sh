@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# != 2 || ( $2 != core && $2 != legacy ) ]]; then
-    echo 'Usage: bash .github/docker/smoke.sh IMAGE core|legacy' >&2
+if [[ $# != 1 ]]; then
+    echo 'Usage: bash .github/docker/smoke.sh IMAGE' >&2
     exit 2
 fi
 image=$(docker image inspect --format '{{.Id}}' "$1")
-flavor=$2
 root=/rustmaid/workdir
 old_root=/pagermaid/workdir
 volume=$(docker volume create)
@@ -70,24 +69,7 @@ printf '\n# Keep this smoke-test setting on restart.\n' >>data/config.yml
 sha256sum data/config.yml >config.sha256
 SH
 app init
-app apt install ping
-# Reopen the same volume at the historical mount target and dispatch the installed plugin.
-printf '%s\n' '{"id":7,"chat_id":23,"sender_id":1,"outgoing":true,"text":",ping"}' |
-    run "$old_root" "$image" replay - |
-    jq -es 'map([.type, .action.op, .action.text, .action.chat_id, .action.message_id])
-        == [["action", "reply", "pong", 23, 7]] or error("Unexpected ping replay: \(.)")' >/dev/null
-
-if [[ $flavor == core ]]; then
-    in_image <<'SH'
-if command -v python || command -v python2 || command -v python3; then
-    echo 'Unexpected Python interpreter in the core image' >&2
-    exit 1
-fi
-test ! -e /opt/rustmaid/bin/pagermaid-legacy-host
-test -z "$(find /usr /opt/rustmaid \( -name 'libpython*.so*' -o -name 'python[23].[0-9]*' \) -print -quit)"
-SH
-else
-    in_image <<'SH'
+in_image <<'SH'
 cat >plugins/probe_pyro.py <<'PYRO'
 import sys
 from PIL import Image, __version__ as pillow_version
@@ -114,13 +96,12 @@ async def observe(event):
     pass
 MODIFY
 SH
-    app --root "$root" apt status --json |
+run "$old_root" "$image" apt status --json |
         jq -es 'if length != 1 then error("Expected one apt status report") else .[0] end
             | .load_errors == []
             and any(.registrations[]; .plugin == "probe_pyro" and .dialect == "pyro")
             and any(.registrations[]; .plugin == "probe_modify" and .dialect == "modify")
             or error("Legacy registration check failed: \(.load_errors)")' >/dev/null
-fi
 # Each selection must create its instance in the private volume.
 run "$old_root" --env "PAGERMAID_ROOT=$old_root/from-old-env" "$image" init
 run "$root" --env "PAGERMAID_ROOT=$root/unused" --env "RUSTMAID_ROOT=$root/from-new-env" "$image" init
@@ -132,4 +113,4 @@ test -s from-flag/data/config.yml
 test ! -e unused
 sha256sum --check config.sha256
 SH
-printf 'Verified %s (%s, %s)\n' "$1" "$flavor" "$image"
+printf 'Verified %s (%s)\n' "$1" "$image"

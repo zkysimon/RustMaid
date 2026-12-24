@@ -295,12 +295,6 @@ fn admin(services: &Services, operation: &str, params: Value) -> Result<Value> {
             services.set_plugin_dialect(string("plugin")?, dialect)?;
             Ok(Value::Null)
         }
-        "kv.get" => Ok(json!(services.kv_get(string("plugin")?, string("key")?)?)),
-        "kv.put" => {
-            services.kv_put(string("plugin")?, string("key")?, string("value")?)?;
-            Ok(Value::Null)
-        }
-        "kv.delete" => Ok(json!(services.kv_delete(string("plugin")?, string("key")?)?)),
         "setting.get" => Ok(json!(
             services.plugin_setting(string("plugin")?, string("key")?)?
         )),
@@ -314,27 +308,6 @@ fn admin(services: &Services, operation: &str, params: Value) -> Result<Value> {
             services.set_plugin_setting(string("plugin")?, string("key")?, setting)?;
             Ok(Value::Null)
         }
-        "timer.set" => {
-            services.timer_set(
-                string("plugin")?,
-                string("key")?,
-                params["delay_ms"].as_u64().context("expected delay_ms")?,
-            )?;
-            Ok(Value::Null)
-        }
-        "timers.take_due" => {
-            let end = match params.get("through_ms") {
-                Some(_) => id("through_ms")?,
-                None => pagermaid_services::now_ms()?,
-            };
-            let limit = params["limit"]
-                .as_u64()
-                .context("expected a nonnegative timer limit")?;
-            Ok(json!(services.take_due(end, usize::try_from(limit)?)?))
-        }
-        "timer.cancel" => Ok(json!(
-            services.timer_cancel(string("plugin")?, string("key")?)?
-        )),
         _ => bail!("unknown service operation {operation:?}"),
     }
 }

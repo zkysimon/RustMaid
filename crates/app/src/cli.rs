@@ -16,7 +16,7 @@ pub struct Cli {
     /// Instance containing data/config.yml and plugins/.
     #[arg(long, env = instance_root_env(), default_value = ".", global = true)]
     pub root: PathBuf,
-    /// Optional package worker executable. Defaults to the worker beside rustmaid.
+    /// Override the Python plugin worker executable (default: beside rustmaid).
     #[arg(long, env = "PAGERMAID_LEGACY_HOST", global = true)]
     pub legacy_host: Option<PathBuf>,
     #[command(subcommand)]
@@ -65,7 +65,7 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum AptCommand {
-    /// Install packages by name or install one local package file or directory.
+    /// Install Python plugins by name or from a local .py file.
     #[command(alias = "move")]
     Install {
         #[arg(required = true, value_name = "NAME_OR_PATH")]
@@ -127,7 +127,7 @@ pub enum SourceCommand {
     /// Validate and add a source URL.
     Add {
         url: String,
-        #[arg(hide = true, value_parser = ["native", "pyro", "modify"])]
+        #[arg(hide = true, value_parser = ["pyro", "modify"])]
         kind: Option<String>,
     },
     /// Delete a custom source URL.

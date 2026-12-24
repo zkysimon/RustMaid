@@ -104,36 +104,29 @@ fn old_qualifiers_and_wrong_direction_prefixes_do_not_invoke_commands() {
 }
 
 #[test]
-fn native_ping_precedes_the_builtin_and_legacy_plugins_and_checks_its_own_grant() {
+fn builtins_precede_pyro_and_modify_without_an_external_pm_dialect() {
     let mut cfg = config();
     cfg.sudo.insert(42, ["modules.ping".into()].into());
     let mut builtin = command(Dialect::Pm, "@pagermaid", "ping");
     builtin.builtin = true;
-    let others = vec![
-        builtin,
-        command(Dialect::Modify, "m", "ping"),
-        command(Dialect::Pyro, "p", "ping"),
-    ];
-    let mut rows = others.clone();
-    let mut native = command(Dialect::Pm, "ping", "ping");
-    native.kind = "message".into();
-    rows.push(native);
-    let mut router = Router::new(cfg, rows).unwrap();
-
-    for text in [",ping", "-ping", "，ping", ".ping"] {
-        assert_eq!(plugins(calls(&router, text, true)), ["ping"], "{text}");
-    }
-    assert!(calls(&router, "/ping", false).is_empty()); // Only the builtin grant.
+    let mut router = Router::new(
+        cfg,
+        vec![
+            command(Dialect::Modify, "m", "ping"),
+            command(Dialect::Pyro, "p", "ping"),
+            builtin,
+        ],
+    )
+    .unwrap();
     assert!(router
-        .route(&event(",ping", true, "edited"))
-        .next()
-        .is_none());
-    for text in [",pm:ping", ",pyro:ping", "-modify:ping"] {
-        assert!(calls(&router, text, true).is_empty(), "{text}");
-    }
-
-    router.replace_registrations(others).unwrap();
-    for (text, outgoing) in [(",ping", true), ("-ping", true), ("/ping", false)] {
+        .replace_registrations(vec![command(Dialect::Pm, "external", "ping")])
+        .is_err());
+    for (text, outgoing) in [
+        (",ping", true),
+        ("-ping", true),
+        ("，PiNg", true),
+        ("/ping", false),
+    ] {
         assert_eq!(
             plugins(calls(&router, text, outgoing)),
             ["@pagermaid"],
@@ -322,13 +315,13 @@ fn one_update_interleaves_sdks_and_obeys_filter_continue_group_and_global_stop()
         listener(Dialect::Pyro, "p-skip", "message", 5),
         listener(Dialect::Modify, "m", "raw", 5),
         listener(Dialect::Pyro, "p-continue", "new", 5),
-        listener(Dialect::Pm, "n", "message", 5),
+        listener(Dialect::Modify, "n", "message", 5),
         listener(Dialect::Pyro, "p-handled", "*", 5),
         listener(Dialect::Pyro, "closed", "message", 5),
         listener(Dialect::Modify, "m2", "message", 5),
         listener(Dialect::Pyro, "next-group", "raw", 6),
         listener(Dialect::Modify, "stop", "message", 7),
-        listener(Dialect::Pm, "after-stop", "message", 8),
+        listener(Dialect::Modify, "after-stop", "message", 8),
     ];
     let router = Router::new(config(), rows).unwrap();
     let original = event("unrelated", false, "message");
@@ -375,7 +368,7 @@ fn priorities_include_legacy_edit_and_sudo_groups_and_skipped_handlers_do_not_st
         config(),
         vec![
             stop,
-            listener(Dialect::Pm, "before", "edited", 57),
+            listener(Dialect::Modify, "before", "edited", 57),
             listener(Dialect::Modify, "after", "edited", 59),
         ],
     )
@@ -426,7 +419,7 @@ fn registrations_from_the_winning_sdk_keep_their_filters_grants_and_groups() {
 #[test]
 fn running_packet_pins_rows_and_failed_reloads_leave_the_previous_generation_intact() {
     let old = listener(Dialect::Modify, "old", "message", 4);
-    let fresh = listener(Dialect::Pm, "new", "message", 3);
+    let fresh = listener(Dialect::Modify, "new", "message", 3);
     let mut router = Router::new(config(), vec![old]).unwrap();
     let packet = event("notice", false, "message");
     let mut pinned = router.route(&packet);
@@ -478,7 +471,7 @@ fn each_unicode_scalar_matches_one_command_character() {
         vec![
             command(Dialect::Pyro, "mixed", "βθκπρφ"),
             command(Dialect::Modify, "ligature", "ﬆ"),
-            command(Dialect::Pm, "sharp", "ß"),
+            command(Dialect::Modify, "sharp", "ß"),
         ],
     )
     .unwrap();
@@ -490,7 +483,7 @@ fn each_unicode_scalar_matches_one_command_character() {
 }
 
 #[test]
-fn native_commands_precede_observers_and_ordinary_events_keep_their_order() {
+fn builtin_commands_precede_observers_and_ordinary_events_keep_their_order() {
     let mut prefix = command(Dialect::Pm, "@pagermaid", "prefix");
     prefix.builtin = true;
     prefix.sudo = false;
@@ -499,10 +492,15 @@ fn native_commands_precede_observers_and_ordinary_events_keep_their_order() {
         vec![
             listener(Dialect::Pyro, "early", "raw", -100),
             listener(Dialect::Modify, "earlier", "messages", i32::MIN),
-            listener(Dialect::Pm, "native-observer", "raw", -1),
+            listener(Dialect::Modify, "late-observer", "raw", -1),
             command(Dialect::Pyro, "legacy", "old"),
             prefix,
-            command(Dialect::Pm, "ping", "ping"),
+            {
+                let mut ping = command(Dialect::Pm, "@pagermaid", "ping");
+                ping.builtin = true;
+                ping.permission = Some("plugins.ping".into());
+                ping
+            },
         ],
     )
     .unwrap();
@@ -519,22 +517,22 @@ fn native_commands_precede_observers_and_ordinary_events_keep_their_order() {
     ] {
         assert_eq!(
             handlers(text, outgoing),
-            [handler, "earlier", "early", "native-observer"],
+            [handler, "earlier", "early", "late-observer"],
             "{text}"
         );
     }
     assert_eq!(
         handlers(".old", true),
-        ["earlier", "early", "native-observer", "old"]
+        ["earlier", "early", "late-observer", "old"]
     );
     for (text, outgoing) in [("/prefix", false), (",pm:prefix", true), ("notice", false)] {
         assert_eq!(
             handlers(text, outgoing),
-            ["earlier", "early", "native-observer"]
+            ["earlier", "early", "late-observer"]
         );
     }
     let mut stopped = router.route(&event(".ping", true, "message"));
-    assert_eq!(stopped.next().unwrap().registration.plugin, "ping");
+    assert_eq!(stopped.next().unwrap().registration.plugin, "@pagermaid");
     stopped.complete(Propagation::Stop);
     assert!(stopped.next().is_none());
 }

@@ -146,7 +146,7 @@ fn explicit_archive_reads_a_bounded_regular_file_and_requires_one_package_kind()
         read_python_source(&path)?,
         PythonArtifact::Directory(valid.clone())
     );
-    assert!(matches!(explicit_archive(&path)?, ArchiveOffer::Python(p) if p.name == "library"));
+    assert_eq!(explicit_archive(&path)?.name, "library");
 
     let alias = tmp.path().join("linked.tar.gz");
     fs::hard_link(&path, &alias)?;
@@ -154,7 +154,7 @@ fn explicit_archive_reads_a_bounded_regular_file_and_requires_one_package_kind()
     fs::remove_file(alias)?;
 
     let mut mixed = valid;
-    mixed.insert(MANIFEST_FILE.into(), Some(b"id = 'library'\n".to_vec()));
+    mixed.insert("plugin.toml".into(), Some(b"id = 'library'\n".to_vec()));
     fs::write(&path, archive::pack(&mixed)?)?;
     assert!(read_python_source(&path).is_err());
     assert!(explicit_archive(&path).is_err());
@@ -170,7 +170,7 @@ fn explicit_archive_reads_a_bounded_regular_file_and_requires_one_package_kind()
 async fn local_documents_match_the_receiving_instances_approved_distribution() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let catalog = Catalog::new(root)?;
+    Catalog::new(root)?;
     let source = root.join("packages/library");
     fs::create_dir_all(source.join("resources"))?;
     fs::write(
@@ -183,18 +183,14 @@ async fn local_documents_match_the_receiving_instances_approved_distribution() -
         unreachable!()
     };
     let bytes = archive::pack(&members)?;
-    let ArchiveOffer::Python(offer) =
-        match_archive_document(root, &catalog, "library.tar.gz", &bytes).await?
-    else {
-        panic!("expected a Python directory offer");
-    };
+    let offer = match_archive_document(root, "library.tar.gz", &bytes).await?;
     fs::write(source.join("commands.py"), b"# changed after matching\n")?;
     assert!(local_apt::stage(root, &offer, false).is_err());
     assert!(!root.join("plugins/library").exists());
     fs::write(source.join("commands.py"), b"command = 'hello'\n")?;
     members.insert("resources/private.log".into(), Some(b"unapproved".to_vec()));
     assert!(
-        match_archive_document(root, &catalog, "library.tar.gz", &archive::pack(&members)?)
+        match_archive_document(root, "library.tar.gz", &archive::pack(&members)?)
             .await
             .is_err()
     );
@@ -205,10 +201,10 @@ async fn local_documents_match_the_receiving_instances_approved_distribution() -
     assert!(match_local_document(root, "sample.py", b"# private edit").is_err());
 
     let other = tempfile::tempdir()?;
-    let other_catalog = Catalog::new(other.path())?;
+    Catalog::new(other.path())?;
     assert!(match_local_document(other.path(), "sample.py", file)?.is_none());
     assert!(
-        match_archive_document(other.path(), &other_catalog, "library.tar.gz", &bytes)
+        match_archive_document(other.path(), "library.tar.gz", &bytes)
             .await
             .is_err()
     );
@@ -269,7 +265,7 @@ async fn installed_python_upload_excludes_runtime_files_and_reinstalls_from_the_
     let sender = tempfile::tempdir()?;
     let recipient = tempfile::tempdir()?;
     let sender_catalog = Catalog::new(sender.path())?;
-    let recipient_catalog = Catalog::new(recipient.path())?;
+    Catalog::new(recipient.path())?;
     let original = sender.path().join("approved/library");
     let destination_source = recipient.path().join("packages/library");
     for source in [&original, &destination_source] {
@@ -299,16 +295,8 @@ async fn installed_python_upload_excludes_runtime_files_and_reinstalls_from_the_
     assert_eq!(document.filename, "library.tar.gz");
     let members = archive::unpack(&document.bytes)?;
     assert!(!members.contains_key("assets/session.log"));
-    let ArchiveOffer::Python(offer) = match_archive_document(
-        recipient.path(),
-        &recipient_catalog,
-        &document.filename,
-        &document.bytes,
-    )
-    .await?
-    else {
-        panic!("expected a local Python offer");
-    };
+    let offer =
+        match_archive_document(recipient.path(), &document.filename, &document.bytes).await?;
     local_apt::stage(recipient.path(), &offer, false)?.accept();
     assert_eq!(
         fs::read(recipient.path().join("plugins/library/assets/default.txt"))?,
@@ -318,105 +306,5 @@ async fn installed_python_upload_excludes_runtime_files_and_reinstalls_from_the_
         .path()
         .join("plugins/library/assets/session.log")
         .exists());
-    Ok(())
-}
-
-#[tokio::test]
-async fn matched_native_offer_rejects_a_changed_component_with_the_same_identity() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path();
-    let catalog = Catalog::new(root)?;
-    let source = root.join("packages/ping");
-    fs::create_dir_all(&source)?;
-    let manifest = include_bytes!("../../../../examples/ping/plugin.toml").as_slice();
-    let wasm = include_bytes!("../../../wasm/tests/fixtures/ping.wasm").as_slice();
-    fs::write(source.join(MANIFEST_FILE), manifest)?;
-    fs::write(source.join(COMPONENT_FILE), wasm)?;
-    let document = tar_document(&[
-        (MANIFEST_FILE, EntryType::Regular, manifest),
-        (COMPONENT_FILE, EntryType::Regular, wasm),
-    ])?;
-    let matched = match_native_document(root, &catalog, "ping.tar.gz", &document).await?;
-
-    // Append an empty custom section. The changed guest still passes the usual
-    // validation and returns exactly the same plugin ID and version.
-    let repacked = [wasm, b"\x00\x04\x03apt"].concat();
-    fs::write(source.join(COMPONENT_FILE), &repacked)?;
-    let fresh = approved_native(root, &catalog, "ping").await?;
-    assert_eq!(fresh.files(&catalog).await?.1, repacked);
-    assert!(native_apt::stage(root, &catalog, &matched, false)
-        .await
-        .is_err());
-    assert!(!root.join("plugins/ping").exists());
-    Ok(())
-}
-
-#[tokio::test]
-async fn native_upload_and_matching_use_only_the_two_approved_files() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path();
-    let catalog = Catalog::new(root)?;
-    let source = root.join("packages/ping");
-    fs::create_dir_all(&source)?;
-    let manifest = include_bytes!("../../../../examples/ping/plugin.toml");
-    let wasm = include_bytes!("../../../wasm/tests/fixtures/ping.wasm");
-    fs::write(source.join(MANIFEST_FILE), manifest)?;
-    fs::write(source.join(COMPONENT_FILE), wasm)?;
-    let offer = approved_native(root, &catalog, "ping").await?;
-    native_apt::stage(root, &catalog, &offer, false)
-        .await?
-        .accept();
-    fs::write(
-        root.join("plugins/ping/session.log"),
-        b"private runtime data",
-    )?;
-    let document = export(root, &catalog, "pm:ping").await?;
-    assert_eq!(document.filename, "ping.tar.gz");
-    let members = archive::unpack(&document.bytes)?;
-    assert_eq!(members.len(), 2);
-    assert_eq!(members[MANIFEST_FILE].as_deref(), Some(manifest.as_slice()));
-    assert_eq!(members[COMPONENT_FILE].as_deref(), Some(wasm.as_slice()));
-    let equivalent = tar_document(&[
-        (COMPONENT_FILE, EntryType::Regular, wasm),
-        (MANIFEST_FILE, EntryType::Regular, manifest),
-    ])?;
-    assert_eq!(
-        match_native_document(root, &catalog, "ping.tar.gz", &equivalent)
-            .await?
-            .name,
-        "ping"
-    );
-    let mut edited = members.clone();
-    edited.insert(COMPONENT_FILE.into(), Some(vec![1]));
-    assert!(
-        match_native_document(root, &catalog, "ping.tar.gz", &archive::pack(&edited)?)
-            .await
-            .is_err()
-    );
-    let mut extra = members;
-    extra.insert("extra".into(), Some(vec![]));
-    assert!(
-        match_archive_document(root, &catalog, "ping.tar.gz", &archive::pack(&extra)?)
-            .await
-            .is_err()
-    );
-    assert!(
-        match_native_document(root, &catalog, "../ping.tar.gz", &equivalent)
-            .await
-            .is_err()
-    );
-    packages::set_enabled(&root.join("plugins"), "pm:ping", false)?;
-    let receipt = root.join("plugins/ping.disabled/.rustmaid-apt.json");
-    let original = fs::read(&receipt)?;
-    fs::write(&receipt, b"invalid receipt")?;
-    assert!(export(root, &catalog, "ping").await.is_err());
-    fs::write(receipt, original)?;
-    fs::rename(source, root.join("unavailable-distribution"))?;
-    assert_eq!(export(root, &catalog, "ping").await?.bytes, document.bytes);
-    fs::write(
-        root.join("plugins/ping.disabled/plugin.toml"),
-        b"# private edit",
-    )?;
-    assert!(export(root, &catalog, "ping").await.is_err());
     Ok(())
 }

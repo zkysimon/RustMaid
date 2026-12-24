@@ -24,6 +24,13 @@ use crate::{
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Old component packages are inert, including ones whose marker is a
+/// dangling link. Never execute an accompanying __init__.py or traverse
+/// an uninspectable directory as a Python package.
+pub(crate) fn permits_python_directory(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path.join("plugin.toml")), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
 fn missing(name: &str) -> PyErr {
     let error = PyModuleNotFoundError::new_err(format!("No module named '{name}'"));
     Python::with_gil(|py| {
@@ -133,7 +140,7 @@ impl Scope {
                 return None;
             }
             path.push(first);
-        } else if self.directory.join(first).join("plugin.toml").is_file() {
+        } else if !permits_python_directory(&self.directory.join(first)) {
             let file = self.directory.join(format!("{first}.py"));
             return (parts.count() == 1 && file.is_file()).then_some((file, false));
         }
@@ -747,7 +754,7 @@ fn find_entries(
         let kind = item.file_type()?;
         let path = item.path();
         let (id, file) = if kind.is_dir()
-            && !path.join("plugin.toml").is_file()
+            && permits_python_directory(&path)
             && path.join("__init__.py").is_file()
         {
             (name, path.join("__init__.py"))

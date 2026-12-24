@@ -1,7 +1,6 @@
-//! Adapter between the app's router and the two external plugin runtimes.
+//! Adapter between the app's router and the Pyro/Modify compatibility worker.
 
 mod deadlines;
-mod native;
 #[cfg(test)]
 mod tests;
 
@@ -9,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
 };
@@ -18,7 +17,7 @@ use anyhow::{bail, ensure, Context, Result};
 use pagermaid_legacy_client::{
     LegacyClient, Propagation, Registration, ReloadPhase, StartupIssue, Timeouts, WorkerStartup,
 };
-use pagermaid_model::{Action, Event};
+use pagermaid_model::Event;
 use serde_json::{json, Value};
 
 use crate::{
@@ -27,7 +26,6 @@ use crate::{
     transport::Transport,
 };
 use deadlines::WorkerDeadlines;
-use native::Native;
 
 struct Legacy {
     client: LegacyClient,
@@ -43,12 +41,10 @@ pub(crate) struct LegacyReport {
 }
 
 pub struct Extensions {
-    native: BTreeMap<String, Arc<Native>>,
     legacy: Option<Legacy>,
     registrations: Vec<Value>,
     issues: Vec<Value>,
-    timer_cursor: AtomicUsize,
-    stopping: Arc<AtomicBool>,
+    stopping: AtomicBool,
     pub(crate) global_proof: std::sync::Mutex<Option<[u8; 32]>>,
 }
 
@@ -124,10 +120,18 @@ impl LegacyReport {
         let mut wire = Vec::with_capacity(registrations.len());
         for row in &registrations {
             check_active(&row.plugin)?;
+            ensure!(
+                !row.builtin
+                    && matches!(
+                        row.dialect,
+                        pagermaid_router::Dialect::Pyro | pagermaid_router::Dialect::Modify
+                    ),
+                "worker may register only Pyro or Modify handlers"
+            );
             wire.push(serde_json::to_value(row)?);
         }
         // A bad worker matcher must be rejected before its rows reach the
-        // combined router that also serves the builtins and native plugins.
+        // combined router that also serves the builtins.
         pagermaid_router::Router::new(Default::default(), registrations)
             .context("validate legacy worker routes")?;
         Ok(Self {
@@ -251,52 +255,25 @@ impl Extensions {
         predecessor: Option<&LegacyClient>,
     ) -> Result<Self> {
         let directory = root.to_owned();
-        let (mut extensions, legacy_names) = native::blocking(move || {
+        let legacy_names = tokio::task::spawn_blocking(move || -> Result<_> {
             let root = directory
                 .canonicalize()
                 .context("resolve plugin instance directory")?;
-            let state_directory = root.join("data/wasm");
-            let mut extensions = Self {
-                native: BTreeMap::new(),
-                legacy: None,
-                registrations: Vec::new(),
-                issues: Vec::new(),
-                timer_cursor: AtomicUsize::new(0),
-                stopping: Arc::new(AtomicBool::new(false)),
-                global_proof: Default::default(),
-            };
-            let mut legacy_names = BTreeSet::new();
-            for package in packages::discover(&root.join("plugins"))?
+            Ok(packages::discover(&root.join("plugins"))?
                 .into_iter()
                 .filter(|p| p.enabled)
-            {
-                match package.family {
-                    Family::Native => {
-                        let candidate = Native::load(
-                            &package,
-                            &state_directory,
-                            Arc::clone(&extensions.stopping),
-                        )
-                        .with_context(|| format!("load native plugin {}", package.path.display()));
-                        if let Some(plugin) = mode.accept(
-                            candidate,
-                            Family::Native,
-                            Some(&package.name),
-                            &mut extensions.issues,
-                        )? {
-                            extensions.registrations.extend(plugin.registrations());
-                            extensions.native.insert(package.name, Arc::new(plugin));
-                        }
-                    }
-                    Family::Legacy => {
-                        legacy_names.insert(package.name);
-                    }
-                }
-            }
-            Ok((extensions, legacy_names))
+                .map(|p| p.name)
+                .collect::<BTreeSet<_>>())
         })
-        .await?;
-
+        .await
+        .context("discover Python plugins")??;
+        let mut extensions = Self {
+            legacy: None,
+            registrations: Vec::new(),
+            issues: Vec::new(),
+            stopping: AtomicBool::new(false),
+            global_proof: Default::default(),
+        };
         if !legacy_names.is_empty() {
             // The worker imports the enabled Python packages in one process. Only
             // publish its registrations after the entire ready frame is accepted.
@@ -463,38 +440,28 @@ impl Extensions {
         Ok(())
     }
 
-    /// Stop admission and reap the optional worker. An in-progress native
-    /// checkpoint finishes even if its original caller was cancelled.
+    /// Stop admission and reap the optional Python worker.
     pub async fn shutdown(&self) -> Result<()> {
         self.stopping.store(true, Ordering::Release);
-        let drain = async {
-            for plugin in self.native.values() {
-                plugin.drain().await;
-            }
-        };
-        let reap = async {
-            if let Some(worker) = &self.legacy {
-                worker
-                    .client
-                    .shutdown()
-                    .await
-                    .context("reap legacy plugin worker")?;
-            }
-            Ok(())
-        };
-        let ((), result) = tokio::join!(drain, reap);
-        result
+        if let Some(worker) = &self.legacy {
+            worker
+                .client
+                .shutdown()
+                .await
+                .context("reap legacy plugin worker")?;
+        }
+        Ok(())
     }
 
     /// Feed the real SDK conversation waiters, including for an update that
     /// has no registered handler. Assign a fresh ID to each delivery, including
     /// consecutive deliveries containing identical event data.
     pub async fn observe_packet(&self, event: &Event, packet_id: u64) -> Result<()> {
+        ensure!(
+            !self.stopping.load(Ordering::Acquire),
+            "extension runtime is shutting down"
+        );
         if let Some(worker) = &self.legacy {
-            ensure!(
-                !self.stopping.load(Ordering::Acquire),
-                "extension runtime is shutting down"
-            );
             let outcome = worker.client.observe_packet(event, packet_id).await?;
             ensure!(
                 outcome.actions.is_empty(),
@@ -519,15 +486,8 @@ impl Extensions {
         let owner = reg["plugin"].as_str().context("missing plugin identity")?;
         check_owner(owner)?;
         let handler = reg["handler"].as_str().context("missing plugin handler")?;
-        // Both guest interfaces receive the original update, including its text and topic.
+        // Both Python dialects receive the original update, including its text and topic.
         match reg["dialect"].as_str() {
-            Some("pm") => {
-                let plugin = self
-                    .native
-                    .get(owner)
-                    .with_context(|| format!("unknown native plugin {owner:?}"))?;
-                plugin.invoke(reg, event).await
-            }
             Some("pyro" | "modify") => {
                 let worker = self.legacy.as_ref().context("legacy worker is inactive")?;
                 let budget = if reg["command"].is_string() {
@@ -564,42 +524,5 @@ impl Extensions {
             }
             dialect => bail!("unknown plugin dialect {dialect:?}"),
         }
-    }
-
-    /// Deliver one due callback and report the earliest remaining Unix epoch
-    /// deadline in milliseconds. Rotating among due plugins lets peers progress
-    /// even when a plugin's earliest timer repeatedly traps.
-    pub async fn poll_timers(&self, now_ms: u64) -> Result<(Vec<Action>, Option<u64>)> {
-        if self.stopping.load(Ordering::Acquire) {
-            return Ok((Vec::new(), None));
-        }
-        let cursor = self.timer_cursor.load(Ordering::Relaxed);
-        let due = self
-            .native
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, plugin))| {
-                plugin
-                    .next_deadline_ms()
-                    .is_some_and(|deadline| deadline <= now_ms)
-            })
-            .min_by_key(|(index, _)| (*index < cursor, *index));
-        let actions = match due {
-            Some((index, (id, plugin))) => {
-                self.timer_cursor.store(index + 1, Ordering::Relaxed);
-                plugin
-                    .dispatch_timer(now_ms)
-                    .await
-                    .with_context(|| format!("dispatch timer for native plugin {id}"))?
-                    .unwrap_or_default()
-            }
-            None => Vec::new(),
-        };
-        let next = self
-            .native
-            .values()
-            .filter_map(|plugin| plugin.next_deadline_ms())
-            .min();
-        Ok((actions, next))
     }
 }

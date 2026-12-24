@@ -53,17 +53,11 @@ fn replay(root: &Path, path: &Path) -> Result<std::process::Output> {
 }
 
 #[test]
-#[ignore = "requires the optional legacy host and its pinned Telegram SDKs"]
-fn three_families_observe_the_same_account_update() -> Result<()> {
+#[ignore = "requires the legacy host and its pinned Telegram SDKs"]
+fn pyro_and_modify_each_observe_one_account_update() -> Result<()> {
     let root = tempfile::tempdir()?;
     let directory = root.path().join("plugins");
-    let component = directory.join("services-test");
-    fs::create_dir_all(&component)?;
-    fs::write(
-        component.join("plugin.wasm"),
-        include_bytes!("../../wasm/tests/fixtures/services/plugin.wasm"),
-    )?;
-    fs::write(component.join("plugin.toml"),"id = \"services-test\"\nversion = \"0.1.0\"\napi_version = \"1.0.0\"\nevents = [\"message\"]\ncapabilities = [\"send\"]\n")?;
+    fs::create_dir_all(&directory)?;
     fs::write(directory.join("pyro_probe.py"), PYRO)?;
     fs::write(directory.join("modify_probe.py"), MODIFY)?;
     fs::create_dir(root.path().join("data"))?;
@@ -84,16 +78,9 @@ fn three_families_observe_the_same_account_update() -> Result<()> {
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
-    let records = String::from_utf8(run.stdout)?
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<serde_json::Result<Vec<Value>>>()?;
     ensure!(
-        records.len() == 1
-            && records[0]["action"]["op"] == "send"
-            && records[0]["action"]["text"] == "redacted"
-            && records[0]["action"]["chat_id"] == event["chat_id"],
-        "unexpected native observation: {records:?}"
+        run.stdout.is_empty(),
+        "observers unexpectedly emitted an action"
     );
     let observations =
         fs::read_to_string(root.path().join("observed.ndjson")).context("SDK observations")?;
@@ -108,12 +95,12 @@ fn three_families_observe_the_same_account_update() -> Result<()> {
     }
     families.sort();
     assert_eq!(families, ["modify", "pyro"]);
-    println!("one update, one Wasm observation, one native Pyrogram callback, one native Telethon callback");
+    println!("one update, one Pyrogram callback and one Telethon callback");
     Ok(())
 }
 
 #[test]
-#[ignore = "requires the optional legacy host and its pinned Telegram SDKs"]
+#[ignore = "requires the legacy host and its pinned Telegram SDKs"]
 fn language_change_reaches_already_installed_python_plugins() -> Result<()> {
     let root = tempfile::tempdir()?;
     fs::create_dir(root.path().join("plugins"))?;
@@ -155,8 +142,22 @@ async def probe_lang(message):
         .lines()
         .map(serde_json::from_str)
         .collect::<serde_json::Result<Vec<Value>>>()?;
+    // Reload may cross the slow-command threshold on a cold or busy worker.
+    // If present, the progress edit and the final receipt must target the same command.
     ensure!(
-        records.len() == 1 && records[0]["action"]["message_id"] == 2,
+        matches!(records.len(), 1 | 2)
+            && records.iter().all(|r| r["action"]["op"] == "edit"
+                && r["action"]["chat_id"] == 101
+                && r["action"]["message_id"] == 2)
+            && (records.len() == 1
+                || matches!(
+                    records[0]["action"]["text"].as_str(),
+                    Some("正在重载插件…" | "Reloading plugins…")
+                ))
+            && records
+                .last()
+                .and_then(|r| r["action"]["text"].as_str())
+                .is_some_and(|text| text.contains("zh-cn")),
         "unexpected language actions: {records:?}"
     );
     assert_eq!(

@@ -181,6 +181,13 @@ fn discovery_matches_installed_python_files_and_packages() {
     for name in ["native", "same"] {
         fs::write(dir.path().join(name).join("plugin.toml"), "").unwrap();
     }
+    #[cfg(unix)]
+    {
+        let stale = dir.path().join("retired");
+        fs::create_dir(&stale).unwrap();
+        fs::write(stale.join("__init__.py"), "raise AssertionError('retired')").unwrap();
+        std::os::unix::fs::symlink("missing-manifest", stale.join("plugin.toml")).unwrap();
+    }
     let listed = crate::imports::entries(dir.path()).unwrap();
     assert_eq!(
         listed.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -210,6 +217,18 @@ fn discovery_uses_python_syntax_and_override_precedence() {
                 &path
             )? == Dialect::Modify
         );
+        for (source, wanted) in [
+            ("message.edit(x, parse_mode='HTML')", Dialect::Modify),
+            (
+                "import pyrogram; msg.edit(x, parse_mode='html')",
+                Dialect::Pyro,
+            ),
+            ("message.edit(inner(x, parse_mode='html'))", Dialect::Pyro),
+            ("other.message.edit(x, parse_mode='html')", Dialect::Pyro),
+            ("message.edit(x, parse_mode=ParseMode.HTML)", Dialect::Pyro),
+        ] {
+            assert!(detect(py, source.as_bytes(), &path)? == wanted, "{source}");
+        }
         let package = root.path().join("package");
         fs::create_dir(&package)?;
         let init = package.join("__init__.py");

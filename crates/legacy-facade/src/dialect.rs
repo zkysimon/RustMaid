@@ -49,6 +49,7 @@ pub(crate) struct Evidence {
     native: BTreeSet<&'static str>,
     apis: BTreeSet<&'static str>,
     context: bool,
+    text_mode: bool,
     pub declares: bool,
     pub dependencies: BTreeSet<String>,
 }
@@ -64,7 +65,7 @@ impl Evidence {
                 };
             }
         }
-        if self.context {
+        if self.context || (self.text_mode && self.apis.is_empty() && self.native.is_empty()) {
             Dialect::Modify
         } else {
             Dialect::Pyro
@@ -176,6 +177,38 @@ pub(crate) fn inspect(py: Python<'_>, source: &[u8], path: &Path) -> PyResult<Ev
                 let func = node.getattr("func")?;
                 if let Ok(name) = func.getattr("attr").or_else(|_| func.getattr("id")) {
                     let name: String = name.extract()?;
+                    // Telethon accepts a text parse mode; Pyrogram generally expects an enum.
+                    // This is weaker evidence than an explicit SDK or framework API.
+                    if matches!(name.as_str(), "edit" | "reply" | "respond")
+                        && func
+                            .getattr("value")
+                            .and_then(|v| v.getattr("id"))
+                            .and_then(|id| id.extract::<String>())
+                            .is_ok_and(|s| {
+                                matches!(s.as_str(), "message" | "msg" | "event" | "context")
+                            })
+                    {
+                        for keyword in node.getattr("keywords")?.try_iter()? {
+                            let keyword = keyword?;
+                            if keyword
+                                .getattr("arg")?
+                                .extract::<Option<String>>()?
+                                .as_deref()
+                                == Some("parse_mode")
+                                && keyword
+                                    .getattr("value")?
+                                    .getattr("value")
+                                    .and_then(|v| v.extract::<String>())
+                                    .is_ok_and(|v| {
+                                        ["html", "markdown", "md"]
+                                            .iter()
+                                            .any(|s| v.eq_ignore_ascii_case(s))
+                                    })
+                            {
+                                evidence.text_mode = true;
+                            }
+                        }
+                    }
                     if matches!(name.as_str(), "__import__" | "import_module") {
                         if let Ok(arg) = node.getattr("args")?.get_item(0) {
                             if let Ok(value) =
@@ -251,7 +284,7 @@ pub(crate) fn inspect_package(
                 continue;
             }
             if kind.is_dir() {
-                if name != "__pycache__" && !path.join("plugin.toml").is_file() {
+                if name != "__pycache__" && crate::imports::permits_python_directory(&path) {
                     directories.push(path);
                 }
                 continue;
@@ -274,6 +307,7 @@ pub(crate) fn inspect_package(
                 evidence.apis.extend(child.apis);
             }
             evidence.context |= child.context;
+            evidence.text_mode |= child.text_mode;
             evidence.declares |= child.declares;
             evidence.dependencies.extend(child.dependencies);
         }

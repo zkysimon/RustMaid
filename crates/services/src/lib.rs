@@ -38,7 +38,6 @@ pub use pagermaid_router::Registration;
 pub use permissions::{
     eligible_message as accepts_builtin_event, permission_for, CommandRules, RuleQuery,
 };
-pub use storage::{now_ms, Timer};
 
 /// Monotonic origin for chat status. The native host initializes this on entry
 /// to main; standalone services initialize it on their first open.

@@ -11,7 +11,6 @@
 mod attachment;
 mod feed;
 mod legacy;
-mod native;
 mod settings;
 mod store;
 mod transaction;
@@ -31,7 +30,6 @@ use tokio::sync::Mutex as AsyncMutex;
 pub use attachment::CheckedAttachment;
 pub use feed::{CatalogSource, MODIFY_SOURCE, PYRO_SOURCE};
 use feed::{Index, Selection};
-pub use native::{NativeRemote, SourceProbe};
 pub use store::local_versions;
 use store::{Files, RestorePoint, Store};
 
@@ -39,7 +37,7 @@ use store::{Files, RestorePoint, Store};
 /// internal (for provenance) and work for existing package-management lookups.
 pub fn check_install_selector(name: &str) -> Result<()> {
     ensure!(
-        !matches!(name.split_once(':'), Some(("pyro" | "modify", _))),
+        !name.contains(':'),
         "install by plugin name without a source-type prefix"
     );
     Ok(())
@@ -173,7 +171,6 @@ struct Inner {
     // TLS/proxy/client initialization until an actual remote feed/download.
     client: OnceLock<Client>,
     sources: Vec<CatalogSource>,
-    native_sources: Vec<Result<reqwest::Url>>,
     store: Store,
     files_lock: Arc<Mutex<()>>,
     index: AsyncMutex<Option<(Instant, Arc<Index>)>>,
@@ -257,7 +254,6 @@ impl Catalog {
             inner: Arc::new(Inner {
                 client: OnceLock::new(),
                 sources,
-                native_sources: settings.native_sources(),
                 store,
                 files_lock,
                 index: AsyncMutex::new(None),
@@ -568,9 +564,10 @@ impl Catalog {
         let catalog = self.clone();
         self.disk(move |files| {
             let Some((plugin, restore)) =
-                files.stage_removal(&name, dialect, &catalog.inner.sources)? else {
-                    return Ok(None);
-                };
+                files.stage_removal(&name, dialect, &catalog.inner.sources)?
+            else {
+                return Ok(None);
+            };
             Ok(Some(Applied {
                 plugin,
                 qualified_name,
@@ -670,18 +667,17 @@ fn numeric(value: &serde_json::Value) -> Option<f64> {
         .filter(|n| n.is_finite())
 }
 
-
 #[cfg(test)]
 mod local_client_tests {
     use super::*;
 
     #[tokio::test]
     async fn offline_removal_does_not_initialize_remote_client() -> Result<()> {
-        let root=tempfile::tempdir()?;
-        let catalog=Catalog::new(root.path())?;
-        std::fs::write(root.path().join("plugins/local.py"),b"# local fixture")?;
+        let root = tempfile::tempdir()?;
+        let catalog = Catalog::new(root.path())?;
+        std::fs::write(root.path().join("plugins/local.py"), b"# local fixture")?;
         assert!(catalog.inner.client.get().is_none());
-        let removed=catalog.remove_local_reversible("local").await?;
+        let removed = catalog.remove_local_reversible("local").await?;
         assert!(catalog.inner.client.get().is_none());
         removed.rollback().await?;
         assert!(catalog.inner.client.get().is_none());
@@ -692,17 +688,29 @@ mod local_client_tests {
     #[test]
     #[ignore = "offline HTTP client initialization comparison, no requests"]
     fn local_catalog_open_client_benchmark() -> Result<()> {
-        let root=tempfile::tempdir()?;
-        let mut old=Vec::new(); let mut new=Vec::new();
+        let root = tempfile::tempdir()?;
+        let mut old = Vec::new();
+        let mut new = Vec::new();
         for n in 0..31 {
-            for baseline in if n%2==0 { [true,false] } else { [false,true] } {
-                let start=Instant::now();
-                let catalog=Catalog::new(root.path())?;
-                if baseline { let _=catalog.inner.client()?; }
-                if baseline { old.push(start.elapsed()); } else { new.push(start.elapsed()); }
+            for baseline in if n % 2 == 0 {
+                [true, false]
+            } else {
+                [false, true]
+            } {
+                let start = Instant::now();
+                let catalog = Catalog::new(root.path())?;
+                if baseline {
+                    let _ = catalog.inner.client()?;
+                }
+                if baseline {
+                    old.push(start.elapsed());
+                } else {
+                    new.push(start.elapsed());
+                }
             }
         }
-        old.sort(); new.sort();
+        old.sort();
+        new.sort();
         println!("same local catalog n=31: eager HTTP client {:?}, deferred {:?}; HTTP client initializations 1->0, requests 0 both",old[15],new[15]);
         Ok(())
     }

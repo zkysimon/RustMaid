@@ -81,6 +81,10 @@ def resolve():
     release = api(f"releases/tags/{tag}")
     if release["draft"] or release["tag_name"] != tag:
         raise SystemExit("Expected a published GitHub release")
+    # Never rebuild the historical two-flavor tags with a new image recipe.
+    names = {a["name"] for a in release.get("assets", [])}
+    if not {"SHA256SUMS", "rustmaid-linux-amd64.tar.gz", "rustmaid-linux-arm64.tar.gz"} <= names:
+        raise SystemExit("Historical/split release: its pinned images are not republished by this workflow")
     obj = api(f"git/ref/tags/{tag}")["object"]
     while obj["type"] == "tag":
         obj = api("git/tags/" + obj["sha"])["object"]
@@ -95,7 +99,8 @@ def resolve():
 
 
 def prepare(tag, commit, target, context):
-    names = {"core": f"rustmaid-core-{target}.tar.gz", "legacy": f"rustmaid-legacy-{target}-py3.10.tar.gz"}
+    arch = {"x86_64-unknown-linux-gnu": "amd64", "aarch64-unknown-linux-gnu": "arm64"}[target]
+    name = f"rustmaid-linux-{arch}.tar.gz"
     release = api(f"releases/tags/{tag}")
     assets = {a["name"]: a for a in release["assets"]}
     context = Path(context)
@@ -103,30 +108,36 @@ def prepare(tag, commit, target, context):
     with tempfile.TemporaryDirectory() as tmp:
         download = Path(tmp)
         command = ["gh", "release", "download", tag, "--repo", repository(), "--dir", tmp]
-        for name in ("SHA256SUMS", *names.values()):
-            command.extend(["--pattern", name])
+        for asset_name in ("SHA256SUMS", name):
+            command.extend(["--pattern", asset_name])
         subprocess.run(command, check=True)
         sums = {}
         for line in (download / "SHA256SUMS").read_text("ascii").splitlines():
-            digest, name = line.split("  ")
-            if name in sums:
+            digest, entry = line.split("  ")
+            if entry in sums:
                 raise ValueError("Duplicate release checksum")
-            sums[name] = digest
-        for name in ("SHA256SUMS", *names.values()):
-            asset = assets[name]
-            with (download / name).open("rb") as stream:
+            sums[entry] = digest
+        for asset_name in ("SHA256SUMS", name):
+            asset = assets[asset_name]
+            with (download / asset_name).open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             if (asset["state"] != "uploaded" or asset["digest"] != "sha256:" + digest
-                    or (name != "SHA256SUMS" and sums.get(name) != digest)):
-                raise SystemExit(f"Release checksum mismatch for {name}")
-        for flavor, name in names.items():
-            dest = context / flavor
-            dest.mkdir()
-            with tarfile.open(download / name, "r:gz") as archive:
-                for member in archive:
-                    if not (member.isreg() or member.isdir()):
-                        raise SystemExit(f"Unexpected member in {name}: {member.name}")
-                    archive.extract(member, dest, filter="data")
+                    or (asset_name != "SHA256SUMS" and sums.get(asset_name) != digest)):
+                raise SystemExit(f"Release checksum mismatch for {asset_name}")
+        dest = context / "release"
+        dest.mkdir()
+        seen = set()
+        with tarfile.open(download / name, "r:gz") as archive:
+            for member in archive:
+                path = Path(member.name)
+                if (not (member.isreg() or member.isdir()) or path.is_absolute()
+                        or ".." in path.parts or path in seen):
+                    raise SystemExit(f"Unexpected member in {name}: {member.name}")
+                seen.add(path)
+                archive.extract(member, dest, filter="data")
+        if not all((dest / "bin" / exe).is_file() for exe in ("rustmaid", "pagermaid-legacy-host")):
+            raise SystemExit("Combined release is missing an executable")
+        for flavor in ("core", "legacy"):
             metadata = dest / ("legacy/RELEASE-INFO.json" if flavor == "legacy" else "RELEASE-INFO.json")
             info = json.loads(metadata.read_bytes())
             if (info["schema"], info["repository"].lower(), info["commit"], info["target"], info["flavor"]) != (
@@ -134,9 +145,9 @@ def prepare(tag, commit, target, context):
                 raise SystemExit(f"Release metadata mismatch for {name}")
             if tag.startswith("v") and tag != f"v{info['version']}":
                 raise SystemExit(f"Archive version differs from release tag {tag}")
-            # A fixed commit/flavor scope for in-container self-update; never use
-            # a repository- or environment-supplied filesystem path at runtime.
-            (context / (flavor + "-scope")).write_text(f"{commit}-{flavor}-{target}\n", encoding="ascii")
+        # Match the existing supervisor's immutable base scope for a release with
+        # both executables. A new commit cannot pick up an old image's overlay.
+        (context / "scope").write_text(f"{commit}-legacy-{target}\n", encoding="ascii")
     shutil.copyfile("utils/docker-config.sh", context / "docker-config.sh")
 
 

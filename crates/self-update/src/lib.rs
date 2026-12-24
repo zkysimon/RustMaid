@@ -34,7 +34,7 @@ pub enum Prepared {
 }
 
 /// Both roots must identify the installation of the actual running executable.
-/// Set `with_legacy` for a paired worker. An external CLI worker override must
+/// Only an installation with its paired Pyro/Modify worker can update. An external CLI worker override must
 /// be checked by the caller, which owns CLI resolution and process relaunch.
 /// `force` re-prepares even the running commit, without overwriting any version.
 /// Paired releases prepare the verified wheels under
@@ -66,7 +66,6 @@ pub async fn prepare(
         &real_base,
         &real_current,
         target,
-        with_legacy,
         force,
     )
     .await
@@ -105,7 +104,7 @@ fn running_info(
         let worker = Info::read(current, target, true)?;
         ensure!(
             worker.commit == core.commit && worker.version == core.version,
-            "running core and legacy release metadata differ"
+            "running RustMaid and Python worker release metadata differ"
         );
     }
     Ok(Some(core))
@@ -116,15 +115,15 @@ async fn prepare_from(
     base: &Path,
     current: &Path,
     target: Target,
-    with_legacy: bool,
     force: bool,
 ) -> Result<Prepared> {
+    let package = target.package_name()?;
     let versions = update_state_root(base)?.join(".rustmaid-updates/versions");
     let running = running_info(
         current,
         current.parent() == Some(versions.as_path()),
         target,
-        with_legacy,
+        true,
     )?;
     let release = github.latest().await?;
     let commit = github.commit(&release).await?;
@@ -137,10 +136,13 @@ async fn prepare_from(
     // without release metadata (or an empty commit) keep the historical path.
     let running_core = if let Some(info) = running {
         Some(info)
-    } else if with_legacy {
-        running_info(current, current.parent() == Some(versions.as_path()), target, false)?
     } else {
-        None
+        running_info(
+            current,
+            current.parent() == Some(versions.as_path()),
+            target,
+            false,
+        )?
     };
     if let Some(info) = running_core.filter(|info| !info.commit.is_empty()) {
         github.ensure_forward(&info.commit, &commit).await?;
@@ -148,11 +150,7 @@ async fn prepare_from(
     let manifest = github.manifest(&release).await?;
     let directory = fs::store(base, "versions")?.join(&commit);
     let cached = fs::metadata(&directory)?.is_some();
-    let layer_destination = if with_legacy {
-        Some(fs::store(base, "python")?.join(&commit))
-    } else {
-        None
-    };
+    let layer_destination = fs::store(base, "python")?.join(&commit);
     let staging = Arc::new(fs::staging(&versions)?);
     let private = staging.path().join("private");
     let layout = private.join(".rustmaid-updates");
@@ -167,20 +165,10 @@ async fn prepare_from(
         .archive(
             &release,
             &manifest,
-            &target.core_name(),
-            &private.join("core.tar.gz"),
+            package,
+            &private.join("release.tar.gz"),
         )
         .await?;
-    if with_legacy {
-        github
-            .archive(
-                &release,
-                &manifest,
-                &target.legacy_name(),
-                &private.join("legacy.tar.gz"),
-            )
-            .await?;
-    }
     let expected = commit.clone();
     let dest = directory.clone();
     let staged = payload.clone();
@@ -190,34 +178,22 @@ async fn prepare_from(
         let _owner = owner;
         let mut inventory = Inventory::default();
         archive::extract(
-            &private.join("core.tar.gz"),
+            &private.join("release.tar.gz"),
             &staged,
-            false,
             target,
             &mut inventory,
         )?;
         let core = Info::read(&staged, target, false)?;
         ensure!(
             core.commit == expected,
-            "core archive does not match the GitHub tag commit"
+            "release archive does not match the GitHub tag commit"
         );
-        let wheel_metadata = if with_legacy {
-            archive::extract(
-                &private.join("legacy.tar.gz"),
-                &staged,
-                true,
-                target,
-                &mut inventory,
-            )?;
-            let worker = Info::read(&staged, target, true)?;
-            ensure!(
-                worker.commit == expected && worker.version == core.version,
-                "legacy archive does not match the selected core release"
-            );
-            Some(probe::legacy(&staged, &inventory, target)?)
-        } else {
-            None
-        };
+        let worker = Info::read(&staged, target, true)?;
+        ensure!(
+            worker.commit == expected && worker.version == core.version,
+            "worker metadata does not match the selected RustMaid release"
+        );
+        let wheel_metadata = probe::legacy(&staged, &inventory, target)?;
         if cached {
             inventory
                 .verify(&dest, true)
@@ -229,44 +205,33 @@ async fn prepare_from(
     .await
     .context("release verification task failed")??;
     let layer = layout.join("python").join(&commit);
-    let receipt = if let (Some(wheel_metadata), Some(dest)) = (&wheel_metadata, &layer_destination)
-    {
-        let exists = fs::metadata(dest)?.is_some();
-        ensure!(
-            !cached || exists,
-            "existing managed legacy version is missing its dependency layer"
-        );
-        fs::private_dir(&layout.join("python"))?;
-        fs::private_dir(&layer)?;
-        probe::install(&payload, &layer, &scratch, target, wheel_metadata).await?;
-        let source = layer.clone();
-        let release_dir = payload.clone();
-        let owner = Arc::clone(&staging);
-        let version = core.version.clone();
-        let receipt = tokio::task::spawn_blocking(move || {
-            let _owner = owner;
-            overlay::Receipt::seal(&source, &release_dir, target, &core)
-        })
-        .await??;
-        probe::preflight(&payload, &scratch, target, &version, true).await?;
-        Some(receipt)
-    } else {
-        probe::preflight(&payload, &scratch, target, &core.version, false).await?;
-        None
-    };
+    ensure!(
+        !cached || fs::metadata(&layer_destination)?.is_some(),
+        "existing managed release is missing its dependency layer"
+    );
+    fs::private_dir(&layout.join("python"))?;
+    fs::private_dir(&layer)?;
+    probe::install(&payload, &layer, &scratch, target, &wheel_metadata).await?;
+    let source = layer.clone();
+    let release_dir = payload.clone();
+    let owner = Arc::clone(&staging);
+    let version = core.version.clone();
+    let receipt = tokio::task::spawn_blocking(move || {
+        let _owner = owner;
+        overlay::Receipt::seal(&source, &release_dir, target, &core)
+    })
+    .await??;
+    probe::preflight(&payload, &scratch, target, &version).await?;
 
-    // Publish the complete layer first. No newly published release can ever
-    // reference a partially installed layer. A later retry verifies an orphaned
-    // immutable layer if the final directory move failed.
-    if let (Some(receipt), Some(dest)) = (receipt, layer_destination) {
-        let owner = Arc::clone(&staging);
-        tokio::task::spawn_blocking(move || {
-            let _owner = owner;
-            receipt.verify_cache(&layer)?;
-            overlay::publish_layer(&layer, &dest, &receipt)
-        })
-        .await??;
-    }
+    // Publish the complete layer before the matching binary directory. A late
+    // failure never activates a partially populated installation.
+    let owner = Arc::clone(&staging);
+    tokio::task::spawn_blocking(move || {
+        let _owner = owner;
+        receipt.verify_cache(&layer)?;
+        overlay::publish_layer(&layer, &layer_destination, &receipt)
+    })
+    .await??;
     if !cached {
         if let Err(error) = publish(&payload, &directory) {
             if fs::metadata(&directory)?.is_none() {

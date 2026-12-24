@@ -13,7 +13,7 @@ use super::{Generation, Runtime, WorkerEndpoint};
 use crate::{
     builtins,
     extensions::{LegacyReport, LoadMode},
-    packages::{self, Family},
+    packages,
     routing::Routes,
 };
 
@@ -89,7 +89,7 @@ impl Generation {
             .iter()
             .map(|i| (i.plugin.as_str(), i.error.as_str()))
             .collect();
-        for previous in self.issues.iter().filter(|i| i["family"] == "legacy") {
+        for previous in &self.issues {
             let plugin = previous["plugin"]
                 .as_str()
                 .context("inactive legacy worker")?;
@@ -115,13 +115,7 @@ impl Generation {
                 "registration report removed or modified a published legacy handler"
             );
         }
-        let mut issues: Vec<_> = self
-            .issues
-            .iter()
-            .filter(|i| i["family"] != "legacy")
-            .cloned()
-            .collect();
-        issues.extend(report.issues);
+        let issues = report.issues;
         if additions.len() == 0 && issues == self.issues {
             return Ok(self);
         }
@@ -152,7 +146,6 @@ fn installed_entrypoints(directory: &Path) -> Result<BTreeSet<String>> {
     let mut counts = HashMap::new();
     for p in packages::discover(directory)? {
         if p.enabled
-            && p.family == Family::Legacy
             && !p.name.contains(['.', '/', '\\', ':'])
             && !p.name.chars().any(char::is_control)
         {

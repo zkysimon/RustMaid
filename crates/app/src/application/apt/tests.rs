@@ -368,14 +368,22 @@ async fn configured_feeds_drive_catalog_reads_source_changes_batch_install_updat
         root.path().join("plugins/component/plugin.toml"),
         "# discovered local fixture",
     )?;
-    assert_eq!(
-        apt.change_local("pm:component", "apt.disable").await?,
-        "Plugin component disabled"
-    );
-    assert_eq!(
-        apt.change_local("pm:component", "apt.enable").await?,
-        "Plugin component enabled"
-    );
+    fs::write(
+        root.path().join("plugins/component/__init__.py"),
+        "# not a plugin",
+    )?;
+    for operation in ["apt.disable", "apt.enable", "apt.remove"] {
+        assert_eq!(
+            apt.change_local("component", operation).await?,
+            apt.not_installed()
+        );
+        assert_eq!(
+            apt.change_local("pm:component", operation).await?,
+            apt.not_installed()
+        );
+    }
+    assert!(root.path().join("plugins/component/plugin.toml").is_file());
+    assert!(root.path().join("plugins/component/__init__.py").is_file());
     assert!(apt
         .sources(&["del", &extra])
         .await?
@@ -654,7 +662,8 @@ async fn paginated_catalog_uses_each_public_name_once_and_preserves_the_command_
 mod hot_unload;
 
 #[tokio::test]
-async fn routed_update_only_edits_progress_after_one_second_and_ignores_cosmetic_failure() -> Result<()> {
+async fn routed_update_only_edits_progress_after_one_second_and_ignores_cosmetic_failure(
+) -> Result<()> {
     use std::time::Duration;
     struct ProgressRpc(Mutex<Vec<Action>>);
     #[async_trait]
@@ -662,7 +671,9 @@ async fn routed_update_only_edits_progress_after_one_second_and_ignores_cosmetic
         async fn invoke(&self, action: Action) -> Result<Value> {
             let progress = action.text == "Updating plugins…";
             self.0.lock().unwrap().push(action);
-            if progress { bail!("cosmetic edit failed"); }
+            if progress {
+                bail!("cosmetic edit failed");
+            }
             Ok(Value::Null)
         }
     }
@@ -672,7 +683,7 @@ async fn routed_update_only_edits_progress_after_one_second_and_ignores_cosmetic
     fs::write(root.path().join("data/config.yml"), format!(
         "application_language: en\ngit_source: '{base}/modify/'\nplugin_sources:\n  pyro: '{base}/pyro/'\n  modify: '{base}/modify/'\n"))?;
     let rpc = Arc::new(ProgressRpc(Mutex::new(Vec::new())));
-    let runtime = Runtime::open(instance,None,rpc.clone())?;
+    let runtime = Runtime::open(instance, None, rpc.clone())?;
     runtime.start_plugins().await?;
 
     // Keep the package operation queued on its existing lock: the notice must
@@ -682,26 +693,36 @@ async fn routed_update_only_edits_progress_after_one_second_and_ignores_cosmetic
     let pending = tokio::spawn(async move { app.dispatch(event(",apt update")).await });
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert!(rpc.0.lock().unwrap().is_empty());
-    tokio::time::timeout(Duration::from_secs(3),async {
+    tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if !rpc.0.lock().unwrap().is_empty() { break; }
+            if !rpc.0.lock().unwrap().is_empty() {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await?;
-    assert_eq!(rpc.0.lock().unwrap().len(),1);
-    assert_eq!(rpc.0.lock().unwrap()[0].text,"Updating plugins…");
+    })
+    .await?;
+    assert_eq!(rpc.0.lock().unwrap().len(), 1);
+    assert_eq!(rpc.0.lock().unwrap()[0].text, "Updating plugins…");
     drop(guard);
     pending.await??;
     let edits = rpc.0.lock().unwrap().clone();
-    assert_eq!(edits.len(),2);
-    assert_ne!(edits[1].text,edits[0].text);
+    assert_eq!(edits.len(), 2);
+    assert_ne!(edits[1].text, edits[0].text);
     for action in edits {
-        assert_eq!((action.op.as_str(), action.chat_id, action.message_id),("edit",-7,Some(13)));
-        assert_eq!(action.extra["topic_id"],2);
+        assert_eq!(
+            (action.op.as_str(), action.chat_id, action.message_id),
+            ("edit", -7, Some(13))
+        );
+        assert_eq!(action.extra["topic_id"], 2);
     }
     rpc.0.lock().unwrap().clear();
     runtime.dispatch(event(",apt update")).await?;
-    assert_eq!(rpc.0.lock().unwrap().len(),1,"quick update should only show its final edit");
+    assert_eq!(
+        rpc.0.lock().unwrap().len(),
+        1,
+        "quick update should only show its final edit"
+    );
     runtime.close_plugins().await?;
     server.abort();
     Ok(())

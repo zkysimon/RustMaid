@@ -6,7 +6,7 @@ on:
     # The release counter reads this same list in JSON flow syntax.
     paths: &code_paths [
       "**/*.rs", "**/*.py", "**/*.sh", "**/*.ps1",
-      "**/*.js", "**/*.html", "**/*.css", "**/*.sql", "**/*.wit",
+      "**/*.js", "**/*.html", "**/*.css", "**/*.sql",
       "**/Dockerfile", "**/Dockerfile.*", "!docs/**"
     ]
   pull_request:
@@ -67,8 +67,7 @@ jobs:
       RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.target }}
       CARGO_BUILD_JOBS: '2'
       CARGO_TARGET_DIR: target
-      CORE_ARCHIVE: rustmaid-core-${{ matrix.target }}.tar.gz
-      LEGACY_ARCHIVE: rustmaid-legacy-${{ matrix.target }}-py${{ matrix.python }}.tar.gz
+      ARCHIVE: rustmaid-linux-${{ matrix.arch == 'x64' && 'amd64' || matrix.arch }}.tar.gz
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,8 +85,8 @@ jobs:
           cache: ${{ github.event_name != 'pull_request' && 'pip' || '' }}
           cache-dependency-path: utils/legacy-requirements.txt
 
-      - name: Install Rust and the Wasm target
-        run: rustup toolchain install "${{ env.RUSTUP_TOOLCHAIN }}" --profile minimal --target wasm32-unknown-unknown
+      - name: Install Rust
+        run: rustup toolchain install "${{ env.RUSTUP_TOOLCHAIN }}" --profile minimal
 
       - name: Verify native runner, Rust host and CPython ABI
         shell: python
@@ -123,16 +122,15 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             target/release
-            target/wasm32-unknown-unknown/release
-          key: cargo-${{ env.CACHE_SCOPE }}-${{ matrix.runner }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'examples/ping/Cargo.toml') }}
+          key: cargo-${{ env.CACHE_SCOPE }}-${{ matrix.runner }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
           restore-keys: |
             cargo-${{ env.CACHE_SCOPE }}-${{ matrix.runner }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ steps.python.outputs.python-version }}-
 
-      - name: Test routing, Wasm dispatch and native CLI entrypoints
+      - name: Test routing and Rust CLI entrypoints
         run: >-
           cargo test --locked --release
-          -p rustmaid -p pagermaid-router -p pagermaid-wasm
-          --test entrypoint --test apt_cli --test parity --test ping
+          -p rustmaid -p pagermaid-router
+          --test entrypoint --test apt_cli --test parity
 
       - name: Test Telegram transport and session import
         run: cargo test --locked --release -p pagermaid-telegram --lib
@@ -152,26 +150,25 @@ jobs:
       - name: Test update verification and plugin catalogs
         run: cargo test --locked --release -p rustmaid-self-update -p pagermaid-catalog
 
-      - name: Package and check Wasm ping and both legacy registrations
+      - name: Package RustMaid and verify both Python dialects
         id: package
         shell: bash
         env:
           PYO3_PYTHON: ${{ steps.python.outputs.python-path }}
         run: |
           set -euo pipefail
-          core_binary=target/release/rustmaid
+          app_binary=target/release/rustmaid
           tar --version | grep -F 'GNU tar'
           jq --version
 
           mkdir -p dist
-          bash utils/package.sh core "dist/$CORE_ARCHIVE" "$core_binary"
-          bash utils/package.sh legacy "dist/$LEGACY_ARCHIVE"
+          bash utils/package.sh "dist/$ARCHIVE" "$app_binary"
           cd dist
           commit=$(git rev-parse --verify HEAD)
           target=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
-          title=$(python3 -B ../.github/scripts/release_version.py verify "$RUSTMAID_RELEASE_VERSION" "$commit" "$target" "$GITHUB_REF_TYPE" "$GITHUB_REF_NAME" "$CORE_ARCHIVE" "$LEGACY_ARCHIVE")
+          title=$(python3 -B ../.github/scripts/release_version.py verify "$RUSTMAID_RELEASE_VERSION" "$commit" "$target" "$GITHUB_REF_TYPE" "$GITHUB_REF_NAME" "$ARCHIVE")
           echo "release_title=$title" >> "$GITHUB_OUTPUT"
-          sha256sum -- "$CORE_ARCHIVE" "$LEGACY_ARCHIVE" > SHA256SUMS
+          sha256sum -- "$ARCHIVE" > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
 
       - name: Test the published Python API and managed update from the archives
@@ -191,8 +188,7 @@ jobs:
           export LD_LIBRARY_PATH="$scratch/py/lib" TMPDIR="$scratch/tmp"
           payload="$scratch/release"
           mkdir -p "$payload"
-          tar -xzf "dist/$CORE_ARCHIVE" -C "$payload"
-          tar -xzf "dist/$LEGACY_ARCHIVE" -C "$payload"
+          tar -xzf "dist/$ARCHIVE" -C "$payload"
 
           app="$payload/bin/rustmaid"
           "$python" -I -B rust-tests/check-release-chat.py "$app" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -233,6 +229,8 @@ jobs:
             | "- \($dialect) historical declarations: \(.matched)/\(.total) exact, \(.changed) changed, \(.missing) missing"' \
             "$scratch/surface.json" >> "$GITHUB_STEP_SUMMARY"
           site_packages=$("$pip_python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))' | tr -d '\r')
+          PAGERMAID_TEST_APP="$app" PAGERMAID_TEST_LEGACY_HOST="$payload/bin/pagermaid-legacy-host" \
+            cargo test --locked --release -p rustmaid --test mixed_observers -- --ignored --test-threads=1
           cargo test --locked --release -p pagermaid-legacy-host --test python_budget
           PAGERMAID_TEST_LEGACY_HOST="$payload/bin/pagermaid-legacy-host" \
             cargo test --locked --release -p rustmaid --bin rustmaid -- \
@@ -245,24 +243,18 @@ jobs:
             commands::system::tests::restart_helpers_preserve_signatures_owner_and_pending_edits_in_both_sdks \
             | tee "$scratch/legacy-commands.log"
           grep -Fq 'test result: ok. 2 passed; 0 failed; 0 ignored;' "$scratch/legacy-commands.log"
+          RUSTMAID_TEST_RELEASE_ARCHIVE="$GITHUB_WORKSPACE/dist/$ARCHIVE" RUSTMAID_TEST_EXPECTED_COMMIT="$GITHUB_SHA" \
+            cargo test --locked --release -p rustmaid-self-update --lib tests::emitted_unified_release_is_accepted_by_updater \
+            -- --ignored --exact
           cargo test --locked --release -p rustmaid-self-update --lib tests::real_packaged_legacy_release \
             -- --exact --ignored
 
-      - name: Upload core archive
+      - name: Upload unified archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ env.CORE_ARCHIVE }}
+          name: ${{ env.ARCHIVE }}
           overwrite: true
-          path: dist/${{ env.CORE_ARCHIVE }}
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload legacy archive
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ env.LEGACY_ARCHIVE }}
-          overwrite: true
-          path: dist/${{ env.LEGACY_ARCHIVE }}
+          path: dist/${{ env.ARCHIVE }}
           archive: false
           if-no-files-found: error
 
@@ -289,7 +281,7 @@ jobs:
       cancel-in-progress: false
 
     steps:
-      - name: Download the native archives
+      - name: Download the two Linux archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: rustmaid-*.tar.gz
@@ -315,7 +307,8 @@ jobs:
           archives = Path("archives")
           digests = {}
           for target in targets:
-              names = [f"rustmaid-core-{target}.tar.gz", f"rustmaid-legacy-{target}-py3.10.tar.gz"]
+              arch = "amd64" if target.startswith("x86_64") else "arm64"
+              names = [f"rustmaid-linux-{arch}.tar.gz"]
               lines = []
               for name in names:
                   path = archives / name

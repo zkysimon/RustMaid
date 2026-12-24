@@ -1,9 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    fs as stdfs, io,
-    process::Command,
-    sync::{Arc, OnceLock},
-};
+use std::{collections::BTreeMap, fs as stdfs, io, sync::Arc};
 
 use flate2::{write::GzEncoder, Compression};
 use serde_json::{json, Value};
@@ -32,40 +27,6 @@ fn info(t: Target, legacy: bool, commit: &str) -> Vec<u8> {
         "version": VERSION,"target":t.0, "flavor":if legacy {"legacy"} else {"core"}}),
     )
     .unwrap()
-}
-
-fn program() -> &'static [u8] {
-    static EXE: OnceLock<Vec<u8>> = OnceLock::new();
-    EXE.get_or_init(|| {
-        // A real, tiny native executable exercises the same process boundary
-        // on MSVC and Linux with no cross-platform shell or external release.
-        let work = tempfile::tempdir().unwrap();
-        let source = work.path().join("fixture.rs");
-        stdfs::write(
-            &source,
-            r#"fn main() {
-            assert_eq!(std::env::args().skip(1).collect::<Vec<_>>(), ["--version"]);
-            assert!(std::env::var_os("PAGERMAID_ROOT").is_none());
-            assert!(std::env::var_os("GITHUB_TOKEN").is_none());
-            println!("rustmaid {}", env!("RUSTMAID_FIXTURE_VERSION"));
-        }"#,
-        )
-        .unwrap();
-        let out = work
-            .path()
-            .join(format!("fixture{}", std::env::consts::EXE_SUFFIX));
-        let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let built = Command::new(compiler)
-            .env("RUSTMAID_FIXTURE_VERSION", VERSION)
-            .arg(&source)
-            .args(["--edition=2021", "-C", "opt-level=s", "-C", "debuginfo=0"])
-            .arg("-o")
-            .arg(&out)
-            .status()
-            .unwrap();
-        assert!(built.success());
-        stdfs::read(out).unwrap()
-    })
 }
 
 fn wheel_zip(package: &str, version: &str, metadata: &[u8]) -> Vec<u8> {
@@ -120,8 +81,6 @@ fn files(target: Target, legacy: bool) -> Files {
         files.insert("legacy/requirements.txt".into(), lock.into_bytes());
     } else {
         for name in [
-            "examples/ping/plugin.toml",
-            "examples/ping/plugin.wasm",
             "INSTALL.md",
             "utils/configure.sh",
             "utils/install.sh",
@@ -233,79 +192,98 @@ fn install() -> (tempfile::TempDir, PathBuf) {
 }
 
 #[tokio::test]
-async fn prepare_reuse_force_and_recheck_all_cached_bytes() {
-    let t = Target::host().unwrap();
-    let mut core = files(t, false);
-    core.insert(t.binary(false).into(), program().to_vec());
+async fn unified_cached_release_rechecks_every_packaged_byte() -> Result<()> {
+    let t = Target("x86_64-unknown-linux-gnu");
+    let mut full = files(t, false);
+    full.extend(files(t, true));
+    let bytes = packed(&full);
     let server = Server::new(routes(
         TAG,
-        Files::from([(t.core_name(), packed(&core))]),
+        Files::from([(t.package_name()?.into(), bytes.clone())]),
         true,
     ))
     .await;
-    let (_tmp, base) = install();
-    stdfs::create_dir(base.join("data")).unwrap();
-    stdfs::write(base.join("data/account.session"), b"untouched").unwrap();
-    let a = prepare_from(&server.github, &base, &base, t, false, false);
-    let b = prepare_from(&server.github, &base, &base, t, false, false);
-    let (a, b) = tokio::join!(a, b);
-    let directory = base.join(".rustmaid-updates/versions").join(COMMIT);
-    let ready = Prepared::Ready {
-        tag: TAG.into(),
-        commit: COMMIT.into(),
-        directory: directory.clone(),
-    };
-    assert_eq!(a.unwrap(), ready);
-    assert_eq!(b.unwrap(), ready);
+    let (work, base) = install();
+    let directory = fs::store(&base, "versions")?.join(COMMIT);
+    fs::private_dir(&directory)?;
+    let archive = work.path().join("release.tar.gz");
+    stdfs::write(&archive, bytes)?;
+    let mut inventory = Inventory::default();
+    archive::extract(&archive, &directory, t, &mut inventory)?;
+    inventory.verify(&directory, true)?;
+    let instance = base.join("data");
+    fs::private_dir(&instance)?;
+    stdfs::write(instance.join("account.session"), b"untouched")?;
+
+    // An identity-only check needs no release assets. force must, however,
+    // validate even an already-selected cache against a fresh unified asset.
+    let offline = Server::new(routes(TAG, Files::new(), true)).await;
     assert_eq!(
-        prepare_from(&server.github, &base, &directory, t, false, false)
-            .await
-            .unwrap(),
+        prepare_from(&offline.github, &base, &directory, t, false).await?,
         Prepared::Current { tag: TAG.into() }
     );
-    assert_eq!(
-        prepare_from(&server.github, &base, &directory, t, false, true)
+    for member in ["utils/docker.md", "legacy/SDK-NOTICES.md"] {
+        let path = directory.join(member);
+        let original = stdfs::read(&path)?;
+        stdfs::write(&path, vec![b'X'; original.len()])?;
+        let error = prepare_from(&server.github, &base, &directory, t, true)
             .await
-            .unwrap(),
-        ready
-    );
-    let member = directory.join("utils/docker.md");
-    let original = stdfs::read(&member).unwrap();
-    stdfs::write(&member, vec![b'X'; original.len()]).unwrap();
-    let mut identity_only = routes(TAG, Files::new(), true);
-    identity_only.retain(|path, _| path.starts_with(API));
-    let offline_assets = Server::new(identity_only).await;
-    assert_eq!(
-        prepare_from(&offline_assets.github, &base, &directory, t, false, false)
-            .await
-            .unwrap(),
-        Prepared::Current { tag: TAG.into() }
-    );
-    assert!(format!(
-        "{:#}",
-        prepare_from(&server.github, &base, &directory, t, false, true)
-            .await
-            .unwrap_err()
-    )
-    .contains("SHA-256 mismatch"));
-    assert!(prepare_from(&server.github, &base, &base, t, false, true)
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("SHA-256 mismatch"),
+            "{error:#}"
+        );
+        stdfs::write(&path, original)?;
+    }
+    fs::private_dir(&directory.join("plugins"))?;
+    let error = prepare_from(&server.github, &base, &directory, t, true)
         .await
-        .is_err());
-    stdfs::write(&member, original).unwrap();
-    stdfs::create_dir(directory.join("plugins")).unwrap();
-    assert!(prepare_from(&server.github, &base, &base, t, false, true)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unexpected member"),
+        "{error:#}"
+    );
+    assert_eq!(stdfs::read(instance.join("account.session"))?, b"untouched");
+    assert_eq!(stdfs::read_dir(directory.parent().unwrap())?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_unified_asset_does_not_fall_back_to_split_release() -> Result<()> {
+    let t = Target("x86_64-unknown-linux-gnu");
+    let base = tempfile::tempdir()?;
+    let old = Files::from([
+        (format!("rustmaid-core-{}.tar.gz", t.0), b"old app".to_vec()),
+        (
+            format!("rustmaid-legacy-{}-py3.10.tar.gz", t.0),
+            b"old worker".to_vec(),
+        ),
+    ]);
+    let server = Server::new(routes(TAG, old, true)).await;
+    let error = prepare_from(&server.github, base.path(), base.path(), t, false)
         .await
-        .is_err());
-    assert_eq!(
-        stdfs::read(base.join("data/account.session")).unwrap(),
-        b"untouched"
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains(&format!(
+            "missing SHA256SUMS entry for {}",
+            t.package_name()?
+        )),
+        "{error:#}"
     );
-    assert_eq!(
-        stdfs::read_dir(directory.parent().unwrap())
-            .unwrap()
-            .count(),
-        1
+    assert!(
+        !base
+            .path()
+            .join(".rustmaid-updates/versions")
+            .join(COMMIT)
+            .exists()
     );
+    assert!(
+        !base
+            .path()
+            .join(".rustmaid-updates/selection.json")
+            .exists()
+    );
+    Ok(())
 }
 
 fn release_row(tag:&str,stamp:&str,pre:bool)->Value {
@@ -365,9 +343,9 @@ async fn ambiguous_or_truncated_release_feed_refuses_to_guess() -> Result<()> {
 
 #[tokio::test]
 async fn verified_release_ancestry_prevents_downgrade_even_with_force() -> Result<()> {
-    let target = Target::host()?;
-    let (_work,base) = install();
-    stdfs::write(base.join("RELEASE-INFO.json"), info(target,false,OTHER))?;
+    let target = Target("x86_64-unknown-linux-gnu");
+    let (_work, base) = install();
+    stdfs::write(base.join("RELEASE-INFO.json"), info(target, false, OTHER))?;
     let cmp = format!("{API}/compare/{OTHER}...{COMMIT}?per_page=1&page=1");
     let path = format!("{API}/releases?per_page=30&page=1");
     let tagref = format!("{API}/git/ref/tags/{TAG}");
@@ -381,9 +359,14 @@ async fn verified_release_ancestry_prevents_downgrade_even_with_force() -> Resul
         responses.insert(cmp.clone(),serde_json::to_vec(&json!({"status":status,"ahead_by":ahead,"behind_by":behind,
             "base_commit":{"sha":OTHER},"merge_base_commit":{"sha":merge}}))?);
         let server = Server::new(responses.clone()).await;
-        for force in [false,true] {
-            let error = prepare_from(&server.github,&base,&base,target,false,force).await.unwrap_err();
-            assert!(format!("{error:#}").contains("refusing automatic downgrade"), "{error:#}");
+        for force in [false, true] {
+            let error = prepare_from(&server.github, &base, &base, target, force)
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("refusing automatic downgrade"),
+                "{error:#}"
+            );
         }
     }
     responses.insert(cmp,serde_json::to_vec(&json!({"status":"ahead","ahead_by":1,"behind_by":0,
@@ -393,18 +376,23 @@ async fn verified_release_ancestry_prevents_downgrade_even_with_force() -> Resul
     server.github.ensure_forward(OTHER,OTHER).await?;
     // The correct future release reaches manifest integrity validation, not
     // an earlier release or an archive supplied by an unverified feed row.
-    let error = prepare_from(&server.github,&base,&base,target,false,false).await.unwrap_err();
-    assert!(format!("{error:#}").contains("missing SHA256SUMS"),"{error:#}");
+    let error = prepare_from(&server.github, &base, &base, target, false)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("missing SHA256SUMS"),
+        "{error:#}"
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn release_refs_and_asset_integrity() {
-    let t = Target::host().unwrap();
+    let t = Target("x86_64-unknown-linux-gnu");
     let tag = "v2.0.0-rc.1";
     let mut data = routes(
         tag,
-        Files::from([(t.core_name(), b"asset".to_vec())]),
+        Files::from([(t.package_name().unwrap().into(), b"asset".to_vec())]),
         false,
     );
     data.insert(
@@ -425,12 +413,21 @@ async fn release_refs_and_asset_integrity() {
     let (work, _) = install();
     server
         .github
-        .archive(&release, &sums, &t.core_name(), &work.path().join("asset"))
+        .archive(
+            &release,
+            &sums,
+            t.package_name().unwrap(),
+            &work.path().join("asset"),
+        )
         .await
         .unwrap();
 
     let path = format!("{API}/releases?per_page=30&page=1");
-    let data = routes(TAG, Files::from([(t.core_name(), b"asset".to_vec())]), true);
+    let data = routes(
+        TAG,
+        Files::from([(t.package_name().unwrap().into(), b"asset".to_vec())]),
+        true,
+    );
     let mut wrong_ref = data.clone();
     wrong_ref.insert(
         format!("{API}/git/ref/tags/{TAG}"),
@@ -454,7 +451,7 @@ async fn release_refs_and_asset_integrity() {
         let entries = list[2]["assets"].as_array_mut().unwrap();
         let entry = entries
             .iter_mut()
-            .find(|a| a["name"] == t.core_name())
+            .find(|a| a["name"] == t.package_name().unwrap())
             .unwrap();
         match which {
             "manifest" => {
@@ -465,7 +462,7 @@ async fn release_refs_and_asset_integrity() {
                 entry["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
             }
             "download bytes" => {
-                bad.get_mut(&format!("{DOWNLOAD}/{TAG}/{}", t.core_name()))
+                bad.get_mut(&format!("{DOWNLOAD}/{TAG}/{}", t.package_name().unwrap()))
                     .unwrap()[0] ^= 1;
             }
             "duplicate filename" => {
@@ -473,7 +470,7 @@ async fn release_refs_and_asset_integrity() {
                 entries.push(duplicate);
             }
             "missing archive" => {
-                entries.retain(|a| a["name"] != t.core_name());
+                entries.retain(|a| a["name"] != t.package_name().unwrap());
             }
             _ => unreachable!(),
         }
@@ -491,7 +488,7 @@ async fn release_refs_and_asset_integrity() {
                 .archive(
                     &release,
                     &result.unwrap(),
-                    &t.core_name(),
+                    t.package_name().unwrap(),
                     &work.path().join(which)
                 )
                 .await
@@ -503,7 +500,7 @@ async fn release_refs_and_asset_integrity() {
 
 #[tokio::test]
 async fn mismatched_release_or_preflight_never_publishes() {
-    let t = Target::host().unwrap();
+    let t = Target("x86_64-unknown-linux-gnu");
     let (_work, base) = install();
     for problem in [
         "commit",
@@ -512,9 +509,11 @@ async fn mismatched_release_or_preflight_never_publishes() {
         "missing file",
         "empty remote commit",
         "legacy commit",
+        "release with only the old app contents",
+        "release with only the old worker contents",
     ] {
         let mut core = files(t, false);
-        let mut extras = Files::new();
+        let mut legacy = files(t, true);
         match problem {
             "commit" => {
                 core.insert("RELEASE-INFO.json".into(), info(t, false, OTHER));
@@ -527,33 +526,36 @@ async fn mismatched_release_or_preflight_never_publishes() {
             }
             "binary" => {}
             "missing file" => {
-                core.remove("examples/ping/plugin.wasm");
+                core.remove("utils/install.sh");
             }
             "empty remote commit" => {
                 core.insert("RELEASE-INFO.json".into(), info(t, false, ""));
             }
+            "release with only the old app contents" => legacy.clear(),
+            "release with only the old worker contents" => core.clear(),
             "legacy commit" => {
-                let mut legacy = files(t, true);
                 legacy.insert("legacy/RELEASE-INFO.json".into(), info(t, true, OTHER));
-                extras.insert(t.legacy_name(), packed(&legacy));
             }
             _ => unreachable!(),
         }
-        extras.insert(t.core_name(), packed(&core));
+        core.extend(legacy);
+        let extras = Files::from([(t.package_name().unwrap().into(), packed(&core))]);
         let server = Server::new(routes(TAG, extras, true)).await;
-        assert!(
-            prepare_from(
-                &server.github,
-                &base,
-                &base,
-                t,
-                problem == "legacy commit",
-                false
-            )
+        let error = prepare_from(&server.github, &base, &base, t, false)
             .await
-            .is_err(),
-            "{problem}"
-        );
+            .unwrap_err();
+        let detail = format!("{error:#}");
+        if problem.starts_with("release with only") || problem == "missing file" {
+            assert!(
+                detail.contains("missing release file"),
+                "{problem}: {detail}"
+            );
+        } else if problem == "legacy commit" {
+            assert!(
+                detail.contains("worker metadata does not match"),
+                "{detail}"
+            );
+        }
         assert_eq!(
             stdfs::read_dir(base.join(".rustmaid-updates/versions"))
                 .unwrap()
@@ -596,6 +598,7 @@ fn extraction_rejects_nonrelease_paths_types_and_size() {
         "/absolute",
         "data/account.session",
         "plugins/demo",
+        "examples/ping/plugin.wasm",
         "C:/dir/file",
         "bin\\other",
         "utils/install.sh:stream",
@@ -606,7 +609,7 @@ fn extraction_rejects_nonrelease_paths_types_and_size() {
     let archive = work.path().join("fixture.tar.gz");
     for fixture in fixtures {
         stdfs::write(&archive, fixture).unwrap();
-        assert!(archive::extract(&archive, &base, false, t, &mut Inventory::default()).is_err());
+        assert!(archive::extract(&archive, &base, t, &mut Inventory::default()).is_err());
     }
     assert_eq!(stdfs::read_dir(base).unwrap().count(), 0);
 }
@@ -628,9 +631,10 @@ fn verifies_legacy_lock_wheel_hashes_and_abi() {
     );
     legacy.insert(long_name, data);
     let archive = work.path().join("legacy.tar.gz");
+    legacy.extend(files(t, false));
     stdfs::write(&archive, packed(&legacy)).unwrap();
     let mut inv = Inventory::default();
-    archive::extract(&archive, &new, true, t, &mut inv).unwrap();
+    archive::extract(&archive, &new, t, &mut inv).unwrap();
     fs::private_dir(&old.join("legacy")).unwrap();
     stdfs::write(
         old.join("legacy/requirements.txt"),
@@ -668,9 +672,10 @@ fn installed_metadata_preserves_verified_pep440_post_release_spelling() -> Resul
         wheel,
     );
     let archive = work.path().join("legacy.tar.gz");
+    legacy.extend(files(t, false));
     stdfs::write(&archive, packed(&legacy))?;
     let mut inventory = Inventory::default();
-    archive::extract(&archive, &base, true, t, &mut inventory)?;
+    archive::extract(&archive, &base, t, &mut inventory)?;
     let expected = probe::legacy(&base, &inventory, t)?;
     let site = base.join("site-packages");
     fs::private_dir(&site)?;
@@ -705,11 +710,17 @@ fn windows_linux_architecture_and_wheel_selection() {
         ("aarch64-pc-windows-msvc", "313", "win_arm64"),
     ] {
         let target = Target(triple);
-        assert_eq!(target.core_name(), format!("rustmaid-core-{triple}.tar.gz"));
-        assert_eq!(
-            target.legacy_name(),
-            format!("rustmaid-legacy-{triple}-py3.{}.tar.gz", &python[1..])
-        );
+        match triple {
+            "x86_64-unknown-linux-gnu" => assert_eq!(
+                target.package_name().unwrap(),
+                "rustmaid-linux-amd64.tar.gz"
+            ),
+            "aarch64-unknown-linux-gnu" => assert_eq!(
+                target.package_name().unwrap(),
+                "rustmaid-linux-arm64.tar.gz"
+            ),
+            _ => assert!(target.package_name().is_err()),
+        }
         assert!(target.supports_wheel(&format!("pkg-1-cp{python}-cp{python}-{platform}.whl")));
         assert!(target.supports_wheel("pkg-1-py2.py3-none-any.whl"));
         assert!(!target.supports_wheel(&format!("pkg-1-cp39-cp39-{platform}.whl")));
@@ -726,6 +737,33 @@ fn publish_cannot_replace_even_an_empty_directory() {
     fs::private_dir(&to).unwrap();
     assert!(publish(&from, &to).is_err());
     assert!(from.is_dir() && to.is_dir());
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn concurrent_publication_selects_one_whole_verified_tree() -> Result<()> {
+    let (_tmp, root) = install();
+    let slot = root.join(COMMIT);
+    let first = root.join("first");
+    let second = root.join("second");
+    for (path, marker) in [(&first, b'A'), (&second, b'B')] {
+        fs::private_dir(path)?;
+        stdfs::write(path.join("app"), [marker])?;
+        stdfs::write(path.join("worker"), [marker])?;
+    }
+    let barrier = std::sync::Barrier::new(2);
+    let race = |path: &Path| {
+        barrier.wait();
+        publish(path, &slot).is_ok()
+    };
+    let (a, b) = std::thread::scope(|threads| {
+        let a = threads.spawn(|| race(&first));
+        (race(&second), a.join().unwrap())
+    });
+    assert_ne!(a, b);
+    assert_eq!(stdfs::read(slot.join("app"))?, stdfs::read(slot.join("worker"))?);
+    assert_ne!(first.exists(), second.exists());
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -758,9 +796,13 @@ fn bad_staging_parent_and_external_worker_fail_closed() {
     let (work, base) = install();
     stdfs::write(base.join(".rustmaid-updates"), "occupied").unwrap();
     assert!(fs::store(&base, "versions").is_err());
-    assert!(
-        fs::check_worker_override(&base, true, Target::host().unwrap(), Some(work.path())).is_err()
-    );
+    let target = Target::host().unwrap();
+    assert!(fs::check_worker_override(&base, true, target, None).is_err());
+    fs::private_dir(&base.join("bin")).unwrap();
+    let paired = base.join(target.binary(true));
+    stdfs::write(&paired, b"paired worker fixture").unwrap();
+    assert!(fs::check_worker_override(&base, true, target, Some(&paired)).is_ok());
+    assert!(fs::check_worker_override(&base, true, target, Some(work.path())).is_err());
 }
 
 async fn packaged_server(
@@ -772,10 +814,9 @@ async fn packaged_server(
 ) -> Server {
     core.insert("RELEASE-INFO.json".into(), info(t, false, commit));
     legacy.insert("legacy/RELEASE-INFO.json".into(), info(t, true, commit));
-    let assets = Files::from([
-        (t.core_name(), packed(core)),
-        (t.legacy_name(), packed(legacy)),
-    ]);
+    let mut unified = core.clone();
+    unified.extend(legacy.clone());
+    let assets = Files::from([(t.package_name().unwrap().into(), packed(&unified))]);
     let mut responses = routes(tag, assets, true);
     responses.insert(
         format!("{API}/git/ref/tags/{tag}"),
@@ -858,6 +899,44 @@ print(next((root / 'pyrogram').rglob('*.pyc')))
     Ok(PathBuf::from(std::str::from_utf8(&output.stdout)?.trim()))
 }
 
+/// Exercise the production extractor on the *actual* release tarball, not
+/// just the fixtures that repack selected members for update failure injection.
+#[test]
+#[ignore = "requires the unified archive produced by utils/package.sh"]
+fn emitted_unified_release_is_accepted_by_updater() -> Result<()> {
+    let archive = PathBuf::from(
+        std::env::var_os("RUSTMAID_TEST_RELEASE_ARCHIVE")
+            .context("set RUSTMAID_TEST_RELEASE_ARCHIVE to the newly packaged archive")?,
+    );
+    let target = Target::host()?;
+    assert_eq!(
+        archive.file_name().and_then(|n| n.to_str()),
+        Some(target.package_name()?),
+    );
+    let (_work, root) = install();
+    let mut inventory = Inventory::default();
+    archive::extract(&archive, &root, target, &mut inventory)?;
+    inventory.verify(&root, true)?;
+    let app = Info::read(&root, target, false)?;
+    let worker = Info::read(&root, target, true)?;
+    ensure!(
+        app.commit == worker.commit && app.version == worker.version,
+        "different RustMaid and Python worker identities",
+    );
+    // CI verifies the same identity used by prepare_from(). Dirty source
+    // previews intentionally have no Git identity and cannot be published.
+    if let Some(expected) = std::env::var_os("RUSTMAID_TEST_EXPECTED_COMMIT") {
+        ensure!(
+            release::hex(&app.commit, 40) && expected.to_str() == Some(&app.commit),
+            "release does not match the expected commit",
+        );
+    } else if app.commit.is_empty() {
+        eprintln!("Checking local source preview; not an updatable published release.");
+    }
+    probe::legacy(&root, &inventory, target)?;
+    Ok(())
+}
+
 /// Offline integration with actual host binaries and the matching wheelhouse.
 /// These inputs exist only in the test executable, never in the update API.
 #[tokio::test]
@@ -909,7 +988,7 @@ async fn real_packaged_legacy_release() -> Result<()> {
     stdfs::write(base.join("legacy/PYTHON-ABI.txt"), target.abi()).unwrap();
     legacy.insert("legacy/requirements.txt".into(), lock.into_bytes());
     let server = packaged_server(target, TAG, COMMIT, &mut core, &mut legacy).await;
-    let result = prepare_from(&server.github, &base, &base, target, true, false)
+    let result = prepare_from(&server.github, &base, &base, target, false)
         .await
         .unwrap();
     let Prepared::Ready { directory, .. } = result else {
@@ -940,7 +1019,7 @@ async fn real_packaged_legacy_release() -> Result<()> {
     assert!(legacy_site_packages(&base.join(target.binary(true)), target.abi())?.is_none());
     let receipt_time = stdfs::metadata(layer.join("layer.json"))?.modified()?;
     assert_eq!(
-        prepare_from(&server.github, &base, &directory, target, true, true).await?,
+        prepare_from(&server.github, &base, &directory, target, true).await?,
         Prepared::Ready {
             tag: TAG.into(),
             commit: COMMIT.into(),
@@ -986,7 +1065,7 @@ async fn real_packaged_legacy_release() -> Result<()> {
     let next_server = packaged_server(target, "v2", OTHER, &mut core, &mut legacy).await;
     let Prepared::Ready {
         directory: next, ..
-    } = prepare_from(&next_server.github, &base, &directory, target, true, false).await?
+    } = prepare_from(&next_server.github, &base, &directory, target, false).await?
     else {
         anyhow::bail!("expected to prepare the next managed release");
     };
@@ -1004,7 +1083,7 @@ async fn real_packaged_legacy_release() -> Result<()> {
         let second_receipt = stdfs::read(&receipt_path)?;
         let second_time = stdfs::metadata(&receipt_path)?.modified()?;
         assert_eq!(
-            prepare_from(&next_server.github, &base, &next, target, true, true).await?,
+            prepare_from(&next_server.github, &base, &next, target, true).await?,
             Prepared::Ready {
                 tag: "v2".into(),
                 commit: OTHER.into(),
@@ -1058,7 +1137,7 @@ async fn real_packaged_legacy_release() -> Result<()> {
         &mut legacy,
     )
     .await;
-    let err = prepare_from(&bad_server.github, &base, &next, target, true, false)
+    let err = prepare_from(&bad_server.github, &base, &next, target, false)
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("offline install"), "{err:#}");

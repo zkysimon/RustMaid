@@ -36,7 +36,7 @@ impl Info {
                 && info.repository == REPOSITORY
                 && info.target == target.0
                 && info.flavor == if legacy { "legacy" } else { "core" },
-            "release metadata does not match repository, platform or flavor"
+            "release metadata does not match repository, platform or component"
         );
         ensure!(
             info.version.len() <= 128 && semver::Version::parse(&info.version).is_ok(),
@@ -71,10 +71,10 @@ fn requirements(path: &Path) -> Result<Pins> {
     for line in std::str::from_utf8(&bytes)?.lines() {
         let (package, hash) = line
             .split_once(" --hash=sha256:")
-            .context("expected a hash-locked legacy requirement")?;
+            .context("expected a hash-locked Python requirement")?;
         let (name, version) = package
             .split_once("==")
-            .context("expected a pinned legacy package")?;
+            .context("expected a pinned Python package")?;
         ensure!(
             !name.is_empty()
                 && name.as_bytes()[0].is_ascii_alphanumeric()
@@ -86,7 +86,7 @@ fn requirements(path: &Path) -> Result<Pins> {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b".+_!".contains(&b))
                 && hex(hash, 64),
-            "invalid legacy requirement"
+            "invalid Python requirement"
         );
         ensure!(
             pins.insert(
@@ -97,12 +97,12 @@ fn requirements(path: &Path) -> Result<Pins> {
                 }
             )
             .is_none(),
-            "duplicate legacy package pin"
+            "duplicate Python package pin"
         );
     }
     ensure!(
         pins.contains_key("pyrogram") && pins.contains_key("telethon"),
-        "missing legacy SDK package pins"
+        "missing Pyro or Modify SDK package pins"
     );
     Ok(pins)
 }
@@ -110,7 +110,7 @@ fn requirements(path: &Path) -> Result<Pins> {
 pub(crate) fn abi(dir: &Path, target: Target) -> Result<()> {
     let bytes = install::read_small(&dir.join("PYTHON-ABI.txt"), 256)?;
     let contents = std::str::from_utf8(&bytes)?.trim();
-    ensure!(contents == target.abi(), "legacy CPython ABI changed or does not match this platform; prepare the matching Python environment before switching");
+    ensure!(contents == target.abi(), "plugin CPython ABI changed or does not match this platform; prepare the matching Python environment before switching");
     Ok(())
 }
 
@@ -235,7 +235,7 @@ pub(crate) fn legacy(root: &Path, inventory: &Inventory, target: Target) -> Resu
     }
     ensure!(
         pins == wheels,
-        "legacy wheels do not match all pinned package names, versions and SHA-256 hashes"
+        "Python wheels do not match all pinned package names, versions and SHA-256 hashes"
     );
     Ok(metadata)
 }
@@ -308,7 +308,7 @@ fn worker_env(cmd: &mut Command, target: Target) -> Result<()> {
     for key in ["VIRTUAL_ENV", "PYTHONHOME"] {
         if let Some(dir) = std::env::var_os(key).filter(|s| !s.is_empty()) {
             install::check_trusted_path(Path::new(&dir))
-                .with_context(|| format!("untrusted {key} in legacy runtime"))?;
+                .with_context(|| format!("untrusted {key} in the Python plugin runtime"))?;
             cmd.env(key, dir);
         }
     }
@@ -329,7 +329,7 @@ fn worker_env(cmd: &mut Command, target: Target) -> Result<()> {
     } else if let Some(paths) = std::env::var_os("LD_LIBRARY_PATH").filter(|s| !s.is_empty()) {
         for dir in std::env::split_paths(&paths) {
             install::check_trusted_path(&dir)
-                .context("untrusted LD_LIBRARY_PATH in legacy runtime")?;
+                .context("untrusted LD_LIBRARY_PATH in the Python plugin runtime")?;
         }
         cmd.env("LD_LIBRARY_PATH", paths);
     }
@@ -397,7 +397,7 @@ async fn interpreter(scratch: &Path, target: Target) -> Result<std::path::PathBu
             .filter(|p| install::local_absolute(p))
             .map(|dir| dir.join(name))
             .find(|p| p.is_file())
-            .context("cannot find the matching legacy CPython interpreter")?
+            .context("cannot find the matching CPython interpreter")?
     };
     // A venv's bin/python is normally a symlink. Protect its parent and the
     // resolved executable; invoke the original name so CPython sees pyvenv.cfg.
@@ -405,12 +405,12 @@ async fn interpreter(scratch: &Path, target: Target) -> Result<std::path::PathBu
     install::check_trusted_path(
         &program
             .canonicalize()
-            .context("locate legacy interpreter")?,
+            .context("locate plugin interpreter")?,
     )?;
     let mut cmd = command(&program, scratch);
     worker_env(&mut cmd, target)?;
     cmd.args(["-I", "-B", "-X", "utf8", "-m", "sysconfig"]);
-    let bytes = run(cmd, "legacy interpreter ABI check", 30).await?;
+    let bytes = run(cmd, "plugin interpreter ABI check", 30).await?;
     let report = std::str::from_utf8(&bytes)?;
     let property = |key: &str| {
         report.lines().find_map(|line| {
@@ -537,7 +537,7 @@ pub(crate) async fn install(
     pip.stderr(Stdio::inherit());
     run(
         pip,
-        "offline install of the verified legacy wheel lock into a new private layer",
+        "offline install of the verified Python wheel lock into a new private layer",
         300,
     )
     .await?;
@@ -580,12 +580,8 @@ pub(crate) async fn preflight(
     scratch: &Path,
     target: Target,
     expected: &str,
-    legacy: bool,
 ) -> Result<()> {
     version(root, scratch, target, false, expected).await?;
-    if !legacy {
-        return Ok(());
-    }
     version(root, scratch, target, true, expected).await?;
     let probe = scratch.join("instance");
     fs::create_dir(&probe)?;
@@ -598,7 +594,7 @@ pub(crate) async fn preflight(
     cmd.arg("--root").arg(&probe).stdin(Stdio::piped());
     #[cfg(test)]
     cmd.stderr(Stdio::inherit());
-    let mut child = cmd.spawn().context("launch legacy worker preflight")?;
+    let mut child = cmd.spawn().context("launch Python worker preflight")?;
     let mut output = Vec::new();
     let stdout = child
         .stdout
@@ -612,10 +608,10 @@ pub(crate) async fn preflight(
             .read_until(b'\n', &mut output),
     )
     .await
-    .context("legacy worker SDK startup timed out")??;
+    .context("Python worker SDK startup timed out")??;
     ensure!(
         output.len() <= 65536 && output.last() == Some(&b'\n'),
-        "missing or oversized legacy preflight handshake"
+        "missing or oversized Python worker preflight handshake"
     );
     #[derive(Deserialize)]
     struct Ready {
@@ -626,18 +622,18 @@ pub(crate) async fn preflight(
         issues: Vec<serde_json::Value>,
     }
     let ready: Ready =
-        serde_json::from_slice(&output).context("invalid legacy preflight handshake")?;
+        serde_json::from_slice(&output).context("invalid Python worker preflight handshake")?;
     ensure!(
         ready.kind == "ready" && ready.issues.is_empty() && ready.registrations.is_empty(),
-        "legacy worker failed to start cleanly with its private SDK layer"
+        "Python worker failed to start cleanly with its private SDK layer"
     );
     drop(child.stdin.take());
     match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
         Ok(status) => ensure!(
             status?.success(),
-            "legacy preflight worker exited unsuccessfully"
+            "Python preflight worker exited unsuccessfully"
         ),
-        Err(_) => child.kill().await.context("reap legacy preflight worker")?,
+        Err(_) => child.kill().await.context("reap Python preflight worker")?,
     }
     Ok(())
 }

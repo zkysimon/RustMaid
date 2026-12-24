@@ -29,4 +29,3 @@ rustmaid*.tar.gz
 .ruff_cache/
 target/
 /.pagermaid-rust.lock
-/examples/ping/plugin.wasm

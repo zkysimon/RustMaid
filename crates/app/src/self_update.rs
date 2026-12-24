@@ -48,12 +48,12 @@ impl fmt::Display for Deployment {
 
 impl std::error::Error for Deployment {}
 
-const UNPACKAGED: &str = "Self-update requires RustMaid's unpacked core release. Update a source build with its build procedure.";
+const UNPACKAGED: &str = "Self-update requires the unpacked official RustMaid release. Update a source build with its build procedure.";
 const PERMISSION: &str = "RustMaid needs write access to its release installation. Check the service account and read-only mounts.";
 const UNTRUSTED: &str =
     "The RustMaid installation or update directory has unsafe ownership, permissions or links.";
-const EXTERNAL: &str = "Install the matching legacy package beside RustMaid and remove the external legacy-host override before updating.";
-const LEGACY_ENV: &str = "The selected release's legacy Python dependencies could not be verified.";
+const EXTERNAL: &str = "Install the complete RustMaid release with its paired Python worker; remove any external legacy-host override before updating.";
+const LEGACY_ENV: &str = "The selected release's Python plugin dependencies could not be verified.";
 #[cfg(target_os = "linux")]
 const CONTAINER: &str = "This image does not opt in to release updates. Use the official RustMaid image with the existing instance volume, or update your custom image on its host.";
 const BUSY: &str = "Another RustMaid update is in progress.";
@@ -287,7 +287,7 @@ impl Installation {
         let release = manifest(&directory, "core")?;
         ensure!(
             &release.commit == commit && release.target == base.target,
-            "version directory does not match the core release"
+            "version directory does not match the RustMaid release"
         );
         trusted(&directory.join("bin"), true)?;
         trusted(&directory.join("bin").join(program("rustmaid")), false)?;
@@ -306,7 +306,7 @@ impl Installation {
         })?;
         ensure!(
             self.has_legacy(slot)? || !self.has_legacy(&Slot::Bundled)?,
-            "selected release lacks the installed legacy worker"
+            "selected release lacks the paired Python worker"
         );
         Ok(bin.join(program("rustmaid")))
     }
@@ -324,7 +324,7 @@ impl Installation {
             worker.commit == core.commit
                 && worker.version == core.version
                 && worker.target == core.target,
-            "the installed legacy package does not match the core release"
+            "the installed Python worker does not match the RustMaid executable"
         );
         Ok(true)
     }
@@ -622,6 +622,12 @@ fn stage(
     }
     install.check_base()?;
     install.check_worker(worker)?;
+    if !rollback {
+        ensure!(
+            install.has_legacy(&Slot::Bundled)? && install.has_legacy(&install.running)?,
+            Deployment(EXTERNAL)
+        );
+    }
     require_writable(&prepare_state_root(&install.base)?)?;
     let update = stage_with(install, rollback, |base, current, legacy| {
         tokio::runtime::Builder::new_current_thread()
@@ -703,7 +709,7 @@ where
     let candidate_worker = install.has_legacy(&slot)?;
     ensure!(
         candidate_worker || !bundled_legacy,
-        "release lacks the installed legacy worker"
+        "release lacks the paired Python worker"
     );
     install.executable(&slot)?;
     if rollback && candidate_worker && slot != Slot::Bundled {
@@ -722,7 +728,7 @@ where
         .context(Deployment(LEGACY_ENV))?
         .context(Deployment(LEGACY_ENV))?;
     }
-    // The core preparer checks the public executable and optional worker. Also
+    // The release preparer checks both the main executable and its Python worker. Also
     // require the new binary to understand this launcher's handoff protocol.
     probe(
         &candidate,
@@ -1230,6 +1236,19 @@ pub(crate) mod tests {
             })?,
         )?;
         assert!(install.selection().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn core_only_installation_requires_one_time_migration_without_altering_state() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let install = fixture.install();
+        let error = stage(install.clone(), None, false, false)
+            .err()
+            .context("expected migration guard")?;
+        assert_eq!(public_error(&error), EXTERNAL);
+        assert_eq!(install.selection()?, Selection::default());
+        assert!(!install.base.join(STORE).exists());
         Ok(())
     }
 

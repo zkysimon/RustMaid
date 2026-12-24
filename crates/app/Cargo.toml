@@ -1,6 +1,6 @@
 [package]
 name = "rustmaid"
-description = "Telegram userbot with native and legacy plugin runtimes"
+description = "Telegram userbot with Pyro and Modify Python plugins"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -24,7 +24,6 @@ pagermaid-router = { path = "../router" }
 pagermaid-services = { path = "../services" }
 pagermaid-telegram = { path = "../telegram" }
 pagermaid-user-commands = { path = "../user-commands" }
-pagermaid-wasm = { path = "../wasm" }
 pagermaid-web = { path = "../web" }
 regex = "1"
 rustmaid-self-update = { path = "../self-update" }

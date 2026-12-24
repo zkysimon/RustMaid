@@ -50,12 +50,15 @@ impl Target {
     pub(crate) fn windows(self) -> bool {
         self.0.ends_with("-windows-msvc")
     }
-    pub(crate) fn core_name(self) -> String {
-        format!("rustmaid-core-{}.tar.gz", self.0)
-    }
-    pub(crate) fn legacy_name(self) -> String {
-        let python = if self.windows() { "3.13" } else { "3.10" };
-        format!("rustmaid-legacy-{}-py{python}.tar.gz", self.0)
+    /// The updater only consumes the complete, officially distributed Linux
+    /// package. Keep host detection separate: it is also used to inspect
+    /// existing managed slots and must not break rollback on other platforms.
+    pub(crate) fn package_name(self) -> Result<&'static str> {
+        match self.0 {
+            "x86_64-unknown-linux-gnu" => Ok("rustmaid-linux-amd64.tar.gz"),
+            "aarch64-unknown-linux-gnu" => Ok("rustmaid-linux-arm64.tar.gz"),
+            _ => bail!("no official unified RustMaid package for this platform"),
+        }
     }
     pub(crate) fn binary(self, legacy: bool) -> &'static str {
         match (self.windows(), legacy) {

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     path::Path,
     sync::{Arc, Barrier},
@@ -185,7 +185,6 @@ fn help_uses_the_selected_command_owner_before_checking_sudo_grants() -> Result<
             .clone())
     };
     assert!(help(",", "ping", &catalog)?.contains("modules.ping"));
-    catalog.push(plugin(Dialect::Pm, "ping", "Native ping"));
     let router = Router::new(services.router_config(None, &catalog)?, catalog.clone())?;
     let selected = router
         .route(&event(",flip", true, 42, -7))
@@ -200,23 +199,23 @@ fn help_uses_the_selected_command_owner_before_checking_sudo_grants() -> Result<
             .collect();
         assert_eq!(matches, [selected.clone()]);
         assert!(help(prefix, "flip", &catalog)?.contains(&selected.plugin));
-        assert!(help(prefix, "ping", &catalog)?.contains("Native ping"));
+        assert!(help(prefix, "ping", &catalog)?.contains("modules.ping"));
     }
     let list = help(",", "", &catalog)?;
     assert_eq!(
         list.lines().next().unwrap(),
         format!("{}:", language.text("help_list", "Commands"))
     );
-    assert_eq!(list.lines().nth(1), Some("flip, ping"));
+    assert_eq!(list.lines().nth(1), Some("flip"));
 
     services.set_sudo_member(42, true)?;
     services.set_sudo_enabled(true)?;
     for grant in [
         "modules.help",
-        "modules.ping",
+        "plugins.ping",
         "plugins.flip",
         "plugins.alternate_flip",
-        "-plugins.ping",
+        "-modules.ping",
     ] {
         services.set_permission("42", grant, true)?;
     }
@@ -237,9 +236,8 @@ fn help_uses_the_selected_command_owner_before_checking_sudo_grants() -> Result<
     );
     assert!(!help("/", "", &catalog)?
         .lines()
-        .nth(1)
-        .unwrap()
-        .contains("flip"));
+        .skip(1)
+        .any(|line| line.contains("flip")));
     Ok(())
 }
 
@@ -313,46 +311,38 @@ fn invalid_prefix_recovery_and_invalid_policy_import_are_nondestructive() -> Res
 }
 
 #[test]
-fn changing_plugin_sources_preserves_other_urls_and_both_kinds_of_a_mixed_feed() -> Result<()> {
+fn historical_source_overrides_preserve_other_rows_and_ignore_retired_entries() -> Result<()> {
     let dir = tempdir()?;
     let services = Services::open(dir.path())?;
-    let mixed = "https://mixed.example/";
     let old = "https://old.example/";
+    let mixed = "https://mixed.example/";
     let primary = json!({"pyro": old, "native": "https://primary.example/"});
     services.set_config("plugin_sources", &primary)?;
+    services.set_config("plugin_catalog_remotes", &json!([[mixed, "native"]]))?;
     assert!(services.change_plugin_source(old, Some("modify"))?);
-    assert!(services.change_plugin_source(mixed, Some("native"))?);
-    assert!(!services.change_plugin_source(mixed.trim_end_matches('/'), Some("native"))?);
-    assert!(services.add_mixed_plugin_source(mixed, "pyro")?);
-    assert!(!services.add_mixed_plugin_source(mixed, "modify")?);
     assert!(services
-        .add_mixed_plugin_source(mixed, "unrecognized")
+        .change_plugin_source(mixed, Some("native"))
         .is_err());
-    assert!(!services.change_plugin_source(mixed, Some("modify"))?);
+    assert!(services.change_plugin_source(mixed, Some("pyro"))?);
+    assert!(!services.change_plugin_source(mixed.trim_end_matches('/'), Some("modify"))?);
     assert!(services
         .change_plugin_source(mixed, Some("unknown"))
         .is_err());
-    let services = Services::open(dir.path())?;
+    let config = services.config()?;
     assert_eq!(
-        services.config()?["plugin_catalog_remotes"],
-        json!([[old, "modify"], [mixed, "native"], [mixed, "pyro"]])
+        config["plugin_catalog_remotes"],
+        json!([[mixed, "native"], [old, "modify"], [mixed, "pyro"]])
     );
-    assert!(services.change_plugin_source(mixed.trim_end_matches('/'), None)?);
+    assert!(services.change_plugin_source(mixed, None)?);
     assert!(!services.change_plugin_source(mixed, None)?);
     let config = services.config()?;
     assert_eq!(config["plugin_catalog_remotes"], json!([[old, "modify"]]));
     assert_eq!(config["plugin_sources"], primary);
-    assert!(services.add_mixed_plugin_source(mixed, "modify")?);
-    assert_eq!(
-        services.config()?["plugin_catalog_remotes"],
-        json!([[old, "modify"], [mixed, "modify"], [mixed, "native"]])
-    );
     Ok(())
 }
 
 #[test]
-fn independent_connections_commit_without_lost_updates_and_timers_are_consumed_once() -> Result<()>
-{
+fn independent_connections_commit_without_lost_updates() -> Result<()> {
     let dir = tempdir()?;
     let count = 8i64;
     let gate = Arc::new(Barrier::new(count as usize));
@@ -367,8 +357,7 @@ fn independent_connections_commit_without_lost_updates_and_timers_are_consumed_o
             s.set_sudo_member(i, true)?;
             s.set_alias(&format!("cmd{i}"), &format!("alias{i}"))?;
             s.set_config(&format!("k{i}"), &json!(i))?;
-            s.kv_put(&format!("plugin{i}"), "same", &i.to_string())?;
-            s.timer_set_at(&format!("plugin{i}"), "same", i)?;
+            s.set_plugin_setting(&format!("plugin{i}"), "same", Some(&i.to_string()))?;
             Ok(())
         }));
     }
@@ -385,26 +374,10 @@ fn independent_connections_commit_without_lost_updates_and_timers_are_consumed_o
     assert_eq!(json_aliases, s.aliases()?);
     for i in 1..=count {
         assert_eq!(
-            s.kv_get(&format!("plugin{i}"), "same")?,
+            s.plugin_setting(&format!("plugin{i}"), "same")?,
             Some(i.to_string())
         );
     }
-    s.timer_set_at("plugin1", "same", 1000)?;
-    assert!(s.timer_cancel("plugin2", "same")?);
-    let mut workers = Vec::new();
-    for _ in 0..count {
-        let s = Services::open(dir.path())?;
-        workers.push(thread::spawn(move || s.take_due(100, 2)));
-    }
-    let mut seen = BTreeSet::new();
-    for task in workers {
-        for timer in task.join().unwrap()? {
-            assert!(seen.insert(timer.plugin));
-        }
-    }
-    assert_eq!(seen.len(), count as usize - 2);
-    assert_eq!(s.take_due(1000, 1)?[0].plugin, "plugin1");
-    assert!(s.take_due(2000, 4)?.is_empty());
     Ok(())
 }
 
@@ -423,7 +396,6 @@ fn scoped_plugin_settings_and_legacy_dialects_persist() -> Result<()> {
     s.set_config("plugin_dialects", &json!({"clock":"modify"}))?;
     s.set_plugin_dialect("reader", Some("pyro"))?;
     s.set_plugin_setting("clock", "key", Some("clock-value"))?;
-    s.kv_put("clock", "key", "clock-state")?;
     s.set_plugin_setting("reader", "key", Some("reader-value"))?;
     drop(s);
     let s = Services::open(dir.path())?;
@@ -441,9 +413,10 @@ fn scoped_plugin_settings_and_legacy_dialects_persist() -> Result<()> {
         s.plugin_setting("clock", "key")?.as_deref(),
         Some("clock-value")
     );
-    assert_eq!(s.kv_get("clock", "key")?.as_deref(), Some("clock-state"));
-    assert_eq!(s.kv_get("reader", "key")?, None);
-    assert!(s.timer_set("clock", "never", u64::MAX).is_err());
+    assert_eq!(
+        s.plugin_setting("reader", "key")?.as_deref(),
+        Some("reader-value")
+    );
     Ok(())
 }
 
@@ -569,5 +542,35 @@ fn owner_commands_observe_in_place_config_and_alias_updates_with_identical_metad
     assert_eq!(live.aliases["ping"], "b");
     assert!(live.disabled.contains("ping"));
     assert!(s.handle(&update)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn retired_component_state_survives_upgrade_and_normal_writes() -> Result<()> {
+    let dir = tempdir()?;
+    drop(Services::open(dir.path())?);
+    let path = dir.path().join("data.sqlite");
+    let db = pagermaid_sqlite::open(&path)?;
+    db.execute("INSERT INTO pm_timers VALUES ('retired','due',0)", [])?;
+    db.execute("INSERT INTO pm_kv VALUES ('retired','key','private')", [])?;
+    drop(db);
+    let services = Services::open(dir.path())?;
+    services.set_plugin_setting("current", "key", Some("value"))?;
+    drop(services);
+    let db = pagermaid_sqlite::open(path)?;
+    assert_eq!(
+        db.query_row(
+            "SELECT due_ms FROM pm_timers WHERE plugin='retired'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT value FROM pm_kv WHERE plugin='retired'", [], |r| {
+            r.get::<_, String>(0)
+        })?,
+        "private"
+    );
     Ok(())
 }

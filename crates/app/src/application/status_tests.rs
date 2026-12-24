@@ -25,17 +25,19 @@ async fn status_ignores_extra_arguments_and_only_publishes_the_overview() -> Res
         "application_language: en\nstart_form: 'old-format-marker'\napi_hash: 'private-marker'\n",
     )?;
     let instance = Instance::open(root.path())?;
-    let broken = root.path().join("plugins/private-plugin-marker");
-    fs::create_dir(&broken)?;
-    fs::write(broken.join("plugin.toml"), "not a TOML manifest")?;
+    // Rejected before worker startup, so this exercises a real admin-only
+    // loader error without needing any particular Python installation.
+    let reserved = crate::contract::MANAGEMENT;
+    fs::write(root.path().join("plugins").join(format!("{reserved}.py")), "")?;
     let edits = Arc::new(Edits::default());
     let runtime = Runtime::open(instance, None, edits.clone())?;
     runtime.start_plugins().await?;
     let admin = runtime.health_details().await;
     assert!(admin["uptime_seconds"].is_u64());
-    assert!(admin["plugin_load_errors"]
-        .to_string()
-        .contains("private-plugin-marker"));
+    assert_eq!(
+        admin["plugin_load_errors"][0]["error"].as_str(),
+        Some(format!("reserved plugin identity {reserved:?}").as_str()),
+    );
     let services = runtime.builtins.services();
     services.set_alias("status", "st")?;
     let lang = services.language()?;
@@ -83,7 +85,8 @@ async fn status_ignores_extra_arguments_and_only_publishes_the_overview() -> Res
         )));
         for marker in [
             "old-format-marker",
-            "private-plugin-marker",
+            reserved,
+            "reserved plugin identity",
             "private-marker",
             "updates_received",
             "active_updates",

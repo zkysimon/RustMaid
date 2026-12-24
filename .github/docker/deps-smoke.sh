@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-image=$(docker image inspect --format '{{.Id}}' "${1:?expected a legacy image}")
+image=$(docker image inspect --format '{{.Id}}' "${1:?expected the RustMaid image}")
 root=/rustmaid/workdir
 volume=$(docker volume create)
 trap 'docker volume rm "$volume" >/dev/null' EXIT

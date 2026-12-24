@@ -11,7 +11,6 @@ mod instance;
 mod journal;
 mod live;
 mod local_apt;
-mod native_apt;
 mod package_exchange;
 mod packages;
 mod plugin_settings;

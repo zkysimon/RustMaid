@@ -83,7 +83,7 @@ impl Instance {
         let name = format!("pagermaid-legacy-host{}", std::env::consts::EXE_SUFFIX);
         let path = exe.with_file_name(name);
         anyhow::ensure!(path.is_file(),
-            "Python plugins found in {}. Install the optional legacy host beside rustmaid or set PAGERMAID_LEGACY_HOST.",
+            "Python plugins found in {}. Use the full RustMaid distribution (it includes the Python plugin worker), or set PAGERMAID_LEGACY_HOST to a matching worker.",
             self.root.join("plugins").display());
         Ok(path)
     }

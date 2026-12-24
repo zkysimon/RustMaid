@@ -1,6 +1,7 @@
 """Fast stdlib-only checks for release identity (runs before publishing either Linux target)."""
 import importlib.util
 import io
+import hashlib
 import json
 import os
 import subprocess
@@ -50,7 +51,13 @@ class Identity(unittest.TestCase):
         return path
 
     def title(self, version=VERSION, sha=SHA, typ="branch", ref="main", core=None, legacy=None):
-        return helper.verified_title(version, sha, TARGET, typ, ref, core or self.core, legacy or self.legacy)
+        bundle = self.dir / "unified.tar.gz"
+        with tarfile.open(bundle, "w:gz") as out:
+            for part in (core or self.core, legacy or self.legacy):
+                with tarfile.open(part) as src:
+                    for entry in src:
+                        out.addfile(entry, src.extractfile(entry) if entry.isfile() else None)
+        return helper.verified_title(version, sha, TARGET, typ, ref, bundle)
 
     def test_branch_title_is_the_verified_version(self):
         self.assertEqual(self.title(), "RustMaid v" + VERSION)
@@ -77,6 +84,62 @@ class Identity(unittest.TestCase):
             result = self.title(version=version, core=self.archive("core", version=version),
                                 legacy=self.archive("legacy", version=version))
             self.assertIn("v" + version, result)
+
+
+class ImageContext(unittest.TestCase):
+    def test_only_selected_arch_is_downloaded_and_old_overlay_is_not_selected(self):
+        # Keep both checksums in the real release order. The amd64 input must
+        # not be overwritten by the name on the last line of SHA256SUMS.
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            by_arch = {"amd64": TARGET, "arm64": "aarch64-unknown-linux-gnu"}
+            sums, bodies = {}, {}
+            for arch, triple in by_arch.items():
+                name = f"rustmaid-linux-{arch}.tar.gz"
+                tarpath = work / name
+                with tarfile.open(tarpath, "w:gz") as tar:
+                    for component, manifest in (("core", "./RELEASE-INFO.json"), ("legacy", "./legacy/RELEASE-INFO.json")):
+                        data = json.dumps(dict(schema=1, version=VERSION, commit=SHA, target=triple,
+                                               repository="zkysimon/RustMaid", flavor=component)).encode()
+                        member = tarfile.TarInfo(manifest)
+                        member.size = len(data)
+                        tar.addfile(member, io.BytesIO(data))
+                    for exe in ("rustmaid", "pagermaid-legacy-host"):
+                        member = tarfile.TarInfo("./bin/" + exe)
+                        member.mode = 0o755
+                        member.size = len(arch)
+                        tar.addfile(member, io.BytesIO(arch.encode()))
+                bodies[name] = tarpath.read_bytes()
+                sums[name] = hashlib.sha256(bodies[name]).hexdigest()
+            bodies["SHA256SUMS"] = "".join(f"{d}  {n}\n" for n, d in sums.items()).encode()
+            assets = [{"name": n, "state": "uploaded", "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
+                      for n, data in bodies.items()]
+
+            for arch, triple in by_arch.items():
+                name = f"rustmaid-linux-{arch}.tar.gz"
+                def download(argv, check):
+                    self.assertTrue(check)
+                    self.assertEqual([argv[i+1] for i, arg in enumerate(argv) if arg == "--pattern"], ["SHA256SUMS", name])
+                    dest = Path(argv[argv.index("--dir")+1])
+                    for asset in ("SHA256SUMS", name):
+                        (dest / asset).write_bytes(bodies[asset])
+                context = work / arch
+                with patch.dict(os.environ, GITHUB_REPOSITORY="zkysimon/RustMaid"), \
+                     patch.object(docker, "api", return_value={"assets": assets}), patch("subprocess.run", side_effect=download):
+                    docker.prepare("v" + VERSION, SHA, triple, context)
+                self.assertEqual((context/"scope").read_text(), f"{SHA}-legacy-{triple}\n")
+                self.assertEqual((context/"release/bin/rustmaid").read_text(), arch)
+                self.assertEqual((context/"release/bin/pagermaid-legacy-host").read_text(), arch)
+
+    def test_historical_split_release_is_not_rebuilt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            event = Path(temp)/"event"
+            event.write_text(json.dumps({"inputs": {"release_tag": "v" + VERSION}}))
+            old = {"tag_name": "v" + VERSION, "draft": False, "assets": [{"name": "SHA256SUMS"},
+                   {"name": "rustmaid-core-" + TARGET + ".tar.gz"}, {"name": "rustmaid-legacy-" + TARGET + ".tar.gz"}]}
+            with patch.dict(os.environ, GITHUB_EVENT_PATH=str(event)), patch.object(docker, "api", return_value=old), \
+                 self.assertRaisesRegex(SystemExit, "Historical/split release"):
+                docker.resolve()
 
 
 class MainReleases(unittest.TestCase):
@@ -153,7 +216,7 @@ class MainReleases(unittest.TestCase):
             Path("event.json").write_text(json.dumps(event))
             output = Path("output")
             output.write_text("")
-            responses = {f"releases/tags/{tag}": {"tag_name": tag, "draft": False, "html_url": tag},
+            responses = {f"releases/tags/{tag}": {"tag_name": tag, "draft": False, "html_url": tag, "assets": [{"name": n} for n in ("SHA256SUMS", "rustmaid-linux-amd64.tar.gz", "rustmaid-linux-arm64.tar.gz")]},
                          f"git/ref/tags/{tag}": {"object": {"type": "commit", "sha": commit}}}
             with patch.dict(os.environ, GITHUB_EVENT_PATH="event.json", GITHUB_OUTPUT=str(output),
                             GITHUB_REPOSITORY="owner/RustMaid"), patch.object(docker, "api", side_effect=responses.__getitem__):

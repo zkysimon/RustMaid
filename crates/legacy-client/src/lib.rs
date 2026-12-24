@@ -1,4 +1,4 @@
-//! App-side JSON-lines connection to one optional legacy worker process.
+//! App-side JSON-lines connection to the on-demand Python plugin worker process.
 //!
 //! Clones share one logical generation. Negotiated generations can share an
 //! interpreter process while retaining independent registries and RPC endpoints.

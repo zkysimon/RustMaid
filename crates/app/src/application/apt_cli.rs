@@ -15,9 +15,7 @@ use crate::{
     catalog_admin,
     cli::{AptCommand, SourceCommand},
     instance::Instance,
-    local_apt, native_apt,
-    package_exchange::{self, ArchiveOffer},
-    packages::{self, Family},
+    local_apt, package_exchange, packages,
     replay::Replay,
 };
 
@@ -123,7 +121,7 @@ fn is_local_path(target: &Path) -> bool {
     };
     if matches!(
         name.split_once(':'),
-        Some(("pm" | "pyro" | "modify" | "legacy", _))
+        Some(("pyro" | "modify" | "legacy", _))
     ) {
         return false;
     }
@@ -134,7 +132,6 @@ fn is_local_path(target: &Path) -> bool {
             && (name.ends_with(".py")
                 || name.ends_with(".py.disabled")
                 || name.ends_with(".tar.gz")))
-        || target.join("plugin.toml").is_file()
         || target.join("__init__.py").is_file()
 }
 
@@ -198,9 +195,6 @@ async fn install_local(root: &Path, catalog: &Catalog, source: &Path) -> Result<
         if archive {
             return package_exchange::explicit_archive(&path);
         }
-        if is_directory && path.join("plugin.toml").is_file() {
-            return Ok(ArchiveOffer::Native(native_apt::Offer::from_path(&path)?));
-        }
         if !is_directory && path.extension().is_some_and(|extension| extension == "py") {
             let name = path
                 .file_stem()
@@ -212,30 +206,20 @@ async fn install_local(root: &Path, catalog: &Catalog, source: &Path) -> Result<
                 let approved =
                     package_exchange::match_local_document(&local_root, &filename, &bytes)?
                         .context("the installed package source is unavailable")?;
-                return Ok(ArchiveOffer::Python(approved));
+                return Ok(approved);
             }
         }
-        Ok(ArchiveOffer::Python(local_apt::Offer::from_path(&path)?))
+        local_apt::Offer::from_path(&path)
     })
     .await??;
-    match offer {
-        ArchiveOffer::Native(offer) => {
-            let change = native_apt::stage(root, catalog, &offer, false).await?;
-            let changed = change.changed();
-            change.accept();
-            Ok((offer.name, changed))
-        }
-        ArchiveOffer::Python(offer) => {
-            let root = root.to_owned();
-            tokio::task::spawn_blocking(move || {
-                let change = local_apt::stage(&root, &offer, false)?;
-                let changed = change.changed();
-                change.accept();
-                Ok((offer.name, changed))
-            })
-            .await?
-        }
-    }
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let change = local_apt::stage(&root, &offer, false)?;
+        let changed = change.changed();
+        change.accept();
+        Ok((offer.name, changed))
+    })
+    .await?
 }
 
 fn read_document(path: &Path, filename: &str) -> Result<Vec<u8>> {
@@ -301,13 +285,11 @@ async fn change_local(
     let requested = selector.split_once(':');
     let lookup = match requested {
         Some(("pyro" | "modify", name)) => format!("legacy:{name}"),
-        Some(("native", name)) => format!("pm:{name}"),
         _ => selector.to_owned(),
     };
     let package = packages::find(&directory, &lookup)?;
-    let managed =
-        package.family == Family::Legacy && local_apt::managed_names(root)?.contains(&package.name);
-    let historical = package.family == Family::Legacy && package.path.is_file() && !managed;
+    let managed = local_apt::managed_names(root)?.contains(&package.name);
+    let historical = package.path.is_file() && !managed;
     ensure!(
         historical || !matches!(requested, Some(("pyro" | "modify", _))),
         "package {selector:?} does not belong to that source"

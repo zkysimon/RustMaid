@@ -36,7 +36,6 @@ fn repair_only_tolerates_unmodified_known_failures_in_the_right_family() -> Resu
     let new = json!({"family":"legacy","plugin":"music","error":"new failure"});
     let changed_qr = [(Family::Legacy, "qr".to_owned())].into();
     let changed_music = [(Family::Legacy, "music".to_owned())].into();
-    let changed_native = [(Family::Native, "qr".to_owned())].into();
 
     check_repair_issues(
         std::slice::from_ref(&qr),
@@ -49,7 +48,7 @@ fn repair_only_tolerates_unmodified_known_failures_in_the_right_family() -> Resu
         std::slice::from_ref(&qr)
     )
     .is_err());
-    assert!(check_repair_issues(std::slice::from_ref(&qr), &changed_native, &[new]).is_err());
+    assert!(check_repair_issues(std::slice::from_ref(&qr), &changed_qr, &[new]).is_err());
     assert!(check_repair_issues(
         std::slice::from_ref(&worker),
         &changed_qr,
@@ -62,11 +61,6 @@ fn repair_only_tolerates_unmodified_known_failures_in_the_right_family() -> Resu
         std::slice::from_ref(&qr)
     )
     .is_err());
-    check_repair_issues(
-        std::slice::from_ref(&worker),
-        &changed_native,
-        std::slice::from_ref(&worker),
-    )?;
     Ok(())
 }
 

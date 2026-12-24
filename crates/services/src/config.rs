@@ -344,18 +344,9 @@ impl Services {
     /// Edit the owner's additional feeds under the same SQLite writer lock and
     /// file comparison as config.set. The catalog caller supplies a normalized URL.
     pub fn change_plugin_source(&self, url: &str, add_dialect: Option<&str>) -> Result<bool> {
-        self.edit_plugin_source(url, add_dialect.as_slice())
-    }
-
-    /// Register both formats of a probed mixed index in one configuration edit.
-    pub fn add_mixed_plugin_source(&self, url: &str, historical: &str) -> Result<bool> {
-        if !matches!(historical, "pyro" | "modify") {
+        if add_dialect.is_some_and(|kind| !matches!(kind, "pyro" | "modify")) {
             return Err(invalid("Expected pyro or modify."));
         }
-        self.edit_plugin_source(url, &[historical, "native"])
-    }
-
-    fn edit_plugin_source(&self, url: &str, kinds: &[&str]) -> Result<bool> {
         const KEY: &str = "plugin_catalog_remotes";
         self.write(|_| {
             self.with_config(true, |config| {
@@ -367,21 +358,17 @@ impl Services {
                     .unwrap_or_default();
                 let same_url = |s: &str| s.trim_end_matches('/') == url.trim_end_matches('/');
                 let before = rows.len();
-                if kinds.is_empty() {
-                    rows.retain(|(s, _)| !same_url(s));
-                } else {
-                    for &kind in kinds {
-                        if !matches!(kind, "pyro" | "modify" | "native") {
-                            return Err(invalid("Expected pyro, modify or native."));
-                        }
-                        // Keep the first historical dialect chosen for this URL.
-                        let exists = rows
-                            .iter()
-                            .any(|(s, old)| same_url(s) && (old == "native") == (kind == "native"));
-                        if !exists {
-                            rows.push((url.to_owned(), kind.to_owned()));
-                        }
+                if let Some(kind) = add_dialect {
+                    // An old component-only row is inert; it must not prevent
+                    // adding the same URL later as a real Python feed.
+                    let exists = rows
+                        .iter()
+                        .any(|(s, old)| same_url(s) && matches!(old.as_str(), "pyro" | "modify"));
+                    if !exists {
+                        rows.push((url.to_owned(), kind.to_owned()));
                     }
+                } else {
+                    rows.retain(|(s, _)| !same_url(s));
                 }
                 if rows.len() == before {
                     return Ok(false);

@@ -19,7 +19,6 @@ mod ping;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Weak},
-    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -73,7 +72,6 @@ fn check_repair_issues(
         ensure!(
             !required.iter().any(|(family, name)| {
                 let family = match family {
-                    Family::Native => "native",
                     Family::Legacy => "legacy",
                 };
                 issue["family"] == family
@@ -143,7 +141,6 @@ pub struct Runtime {
     reload_lock: Mutex<()>,
     closing: watch::Sender<bool>,
     retirements: std::sync::Mutex<tokio::task::JoinSet<Result<()>>>,
-    timer_changed: Notify,
     pub health: Health,
 }
 
@@ -184,7 +181,6 @@ impl Runtime {
             reload_lock: Mutex::new(()),
             closing: watch::channel(false).0,
             retirements: std::sync::Mutex::new(tokio::task::JoinSet::new()),
-            timer_changed: Notify::new(),
             health: Health::new(),
         }))
     }
@@ -361,7 +357,6 @@ impl Runtime {
         } else {
             Extensions::load(self.root(), worker.as_deref(), endpoint, startup).await?
         };
-        extensions.use_instance_settings(self.builtins.services());
         let issues = extensions.issues();
         if let Loading::Repair { previous, required } = mode {
             check_repair_issues(&previous, &required, &issues)?;
@@ -414,41 +409,7 @@ impl Runtime {
             self.retire(previous);
         }
         self.health.reloaded();
-        self.timer_changed.notify_one();
         Ok(())
-    }
-
-    /// Timer state is consumed from one published generation before sending its actions.
-    pub async fn timers(&self) {
-        loop {
-            let result = self.timer_batch().await;
-            let delay = match result {
-                Ok(Some(next)) => {
-                    Duration::from_millis(next.saturating_sub(unix_ms()).clamp(1, 60000))
-                }
-                Ok(None) => Duration::from_secs(60),
-                Err(error) => {
-                    self.record(format!("Native plugin timer: {error:#}"));
-                    Duration::from_secs(1)
-                }
-            };
-            tokio::select! { _ = self.timer_changed.notified() => (), _ = tokio::time::sleep(delay) => () }
-        }
-    }
-
-    async fn timer_batch(&self) -> Result<Option<u64>> {
-        let (actions, next) = {
-            let _lock = self.reload_lock.lock().await;
-            self.generation()
-                .await?
-                .extensions
-                .poll_timers(unix_ms())
-                .await?
-        };
-        for action in actions {
-            self.transport.invoke(action).await?;
-        }
-        Ok(next)
     }
 
     pub async fn recover_worker(&self) -> Result<()> {
@@ -504,7 +465,7 @@ impl Runtime {
         };
         // Conversation waiters also need packets without a routed Python callback.
         // Run notification alongside routing so a stalled interpreter cannot delay
-        // an independent native reply.
+        // an independent built-in reply.
         let observation = async {
             if !rules.ignored {
                 generation
@@ -565,13 +526,9 @@ impl Runtime {
             let mut rows = Vec::with_capacity(packages.len());
             for p in packages {
                 let family = json!(p.family);
-                let dialect = match p.family {
-                    Family::Native => Some("pm"),
-                    Family::Legacy => registered
-                        .iter()
-                        .find(|r| r["plugin"] == p.name && r["dialect"] != "pm")
-                        .and_then(|r| r["dialect"].as_str()),
-                };
+                let dialect = registered.iter()
+                    .find(|r| r["plugin"] == p.name && r["dialect"] != "pm")
+                    .and_then(|r| r["dialect"].as_str());
                 let issue = issues.iter().find(|i| {
                     i["family"] == family && (i["plugin"].is_null() || i["plugin"] == p.name)
                 });
@@ -582,18 +539,11 @@ impl Runtime {
                 } else {
                     "enabled"
                 };
-                let mut row = json!({
+                let row = json!({
                     "name":p.name, "selector":p.name, "status":p.enabled, "enabled":p.enabled,
                     "state":state, "family":family, "dialect":dialect,
                     "error":issue.filter(|_| p.enabled).map(|i| &i["error"])
                 });
-                if p.family == Family::Native {
-                    let metadata = pagermaid_wasm::Metadata::load(&p.path)
-                        .ok()
-                        .filter(|m| m.id == p.name);
-                    row["version"] = json!(metadata.map(|m| m.version));
-                    row["installed"] = true.into();
-                }
                 rows.push(row);
             }
             Ok(rows)
@@ -603,13 +553,13 @@ impl Runtime {
 
     async fn plugin_index(&self) -> Result<Vec<Value>> {
         let mut rows = self.local_plugins().await?;
-        if !rows.iter().any(|row| row["family"] == "legacy") {
+        if rows.is_empty() {
             return Ok(rows);
         }
         let root = self.root().to_owned();
         tokio::task::spawn_blocking(move || {
             let versions = pagermaid_catalog::local_versions(&root)?;
-            for row in rows.iter_mut().filter(|row| row["family"] == "legacy") {
+            for row in &mut rows {
                 let name = row["name"]
                     .as_str()
                     .context("missing installed package name")?;
@@ -654,7 +604,7 @@ impl Runtime {
         if self.local_receipt_version(&package, name)?.is_some() {
             return self.toggle_locked(name, enabled).await;
         }
-        if package.family == Family::Legacy && package.path.is_file() {
+        if package.path.is_file() {
             let checked = name.strip_prefix("legacy:").unwrap_or(name);
             let change = crate::catalog_admin::open(self.root())
                 .await?
@@ -692,7 +642,7 @@ impl Runtime {
         if self.local_receipt_version(&package, name)?.is_some() {
             return self.remove_local_distribution(&package.name).await;
         }
-        if package.family == Family::Legacy && package.path.is_file() {
+        if package.path.is_file() {
             let checked = name.strip_prefix("legacy:").unwrap_or(name);
             let change = crate::catalog_admin::open(self.root())
                 .await?
@@ -974,15 +924,9 @@ impl Invoke for ActiveCallbacks<'_> {
             crate::contract::ACCOUNT_COMMANDS => {
                 crate::user_commands::invoke(registration, event, arguments, transport).await?
             }
-            _ => {
-                let result = self
-                    .generation
-                    .extensions
-                    .invoke_packet(registration, event, arguments, self.packet_id)
-                    .await?;
-                self.runtime.timer_changed.notify_one();
-                result
-            }
+            _ => self.generation.extensions
+                .invoke_packet(registration, event, arguments, self.packet_id)
+                .await?,
         };
         for mut action in result.actions.drain(..) {
             inherit_topic(&mut action, event);
@@ -993,15 +937,6 @@ impl Invoke for ActiveCallbacks<'_> {
         }
         Ok(result)
     }
-}
-
-fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
 }
 
 fn inherit_topic(action: &mut Action, event: &Event) {
@@ -1138,16 +1073,6 @@ mod tests {
     async fn retiring_generation_finishes_its_packets_and_is_drained_on_shutdown() -> Result<()> {
         let root = tempfile::tempdir()?;
         let instance = Instance::open(root.path())?;
-        let package = root.path().join("plugins/ping");
-        std::fs::create_dir(&package)?;
-        std::fs::write(
-            package.join("plugin.toml"),
-            include_bytes!("../../../examples/ping/plugin.toml"),
-        )?;
-        std::fs::write(
-            package.join("plugin.wasm"),
-            include_bytes!("../../wasm/tests/fixtures/ping.wasm"),
-        )?;
         let runtime = Runtime::open(instance, None, Arc::new(Replay::new(None)?))?;
         runtime.reload().await?;
         let old = runtime.generation().await?;
@@ -1156,26 +1081,10 @@ mod tests {
         let pinned = runtime
             .deliveries
             .pin(Arc::new(event.clone()), old.clone())?;
-        let reg = old
-            .registrations
-            .iter()
-            .find(|r| r["plugin"] == "ping" && r["kind"] == "message")
-            .unwrap();
         runtime.reload().await?;
-        assert_eq!(
-            old.extensions
-                .invoke_packet(reg, &event, "", pinned.id)
-                .await?
-                .actions
-                .len(),
-            1
-        );
-        tokio::time::timeout(Duration::from_secs(5), runtime.close_plugins()).await??;
-        assert!(old
-            .extensions
-            .invoke_packet(reg, &event, "", pinned.id)
-            .await
-            .is_err());
+        old.extensions.observe_packet(&event, pinned.id).await?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), runtime.close_plugins()).await??;
+        assert!(old.extensions.observe_packet(&event, pinned.id).await.is_err());
         assert!(runtime.reload().await.is_err());
         Ok(())
     }
@@ -1192,7 +1101,7 @@ mod tests {
             Some(Path::new(&worker)),
             Arc::new(Replay::new(None)?),
         )?;
-        // Adding the first worker to an existing native-only generation is a cold load.
+        // Adding the first worker to a generation with only builtins is a cold load.
         runtime.reload().await?;
         let plugins = root.path().join("plugins");
         fs::write(

@@ -1,6 +1,6 @@
 [package]
 name = "pagermaid-compat-audit"
-description = "Offline developer acceptance probe for the optional legacy plugin worker"
+description = "Offline developer acceptance probe for the Python plugin worker"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

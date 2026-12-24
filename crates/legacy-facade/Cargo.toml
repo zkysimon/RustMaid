@@ -1,6 +1,6 @@
 [package]
 name = "pagermaid-legacy-facade"
-description = "Plugin-scoped PagerMaid API for the optional embedded Python host"
+description = "Plugin-scoped PagerMaid API for the embedded Python plugin host"
 edition.workspace = true
 license.workspace = true
 version.workspace = true

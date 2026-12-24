@@ -126,14 +126,11 @@ async fn cycle(
                 runtime.record(format!("Delivering recovery result: {error:#}"));
             }
         }
-        let dispatch = async {
-            tokio::select! {
-                result = consume(runtime.clone(),events) => result,
-                () = runtime.timers() => anyhow::bail!("native plugin timer runner exited"),
-            }
-        };
-        tokio::try_join!(dispatch, runtime.complete_restarts(owner, pending),
-            runtime.complete_updates(owner, updates))?;
+        tokio::try_join!(
+            consume(runtime.clone(), events),
+            runtime.complete_restarts(owner, pending),
+            runtime.complete_updates(owner, updates),
+        )?;
         Ok(())
     };
     enum End {

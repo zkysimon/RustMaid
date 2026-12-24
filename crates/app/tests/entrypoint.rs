@@ -10,7 +10,7 @@ fn run(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rustmaid"))
         .arg("--root")
         .arg(root)
-        // Default/native-only flows must never start a Python interpreter.
+        // Flows without enabled Python plugins must never start a Python interpreter.
         .env("PAGERMAID_LEGACY_HOST", root.join("absent-worker"))
         .env("PGM_LANGUAGE", "en")
         .args(args)
@@ -104,128 +104,36 @@ fn offline_backup_does_not_initialize_configuration_through_a_link() {
     assert!(!archive.exists());
 }
 
-fn install_ping_fixture(root: &Path) {
-    let install = root.join("plugins/ping");
-    fs::create_dir(&install).unwrap();
-    fs::write(
-        install.join("plugin.wasm"),
-        include_bytes!("../../wasm/tests/fixtures/ping.wasm"),
-    )
-    .unwrap();
-    fs::write(
-        install.join("plugin.toml"),
-        include_bytes!("../../../examples/ping/plugin.toml"),
-    )
-    .unwrap();
-}
-
 #[test]
-fn installed_ping_and_builtin_ping_have_distinct_replay_actions() {
+fn retired_components_are_not_listed_routed_or_modified_and_python_failures_still_surface() {
     let root = tempfile::tempdir().unwrap();
     successful(run(root.path(), &["init"]));
-    install_ping_fixture(root.path());
-    let input = root.path().join("events.ndjson");
-    let mut updates = String::new();
-    for (i, text) in [
-        ",ping",
-        ",apt disable ping",
-        ",ping",
-        ",apt enable ping",
-        ",ping",
-    ]
-    .iter()
-    .enumerate()
-    {
-        updates.push_str(
-            &json!({"id":i+1, "chat_id":-7, "sender_id":42, "outgoing":true,
-            "text":text, "topic_id":19})
-            .to_string(),
-        );
-        updates.push('\n');
-    }
-    fs::write(&input, updates).unwrap();
-    let expected = [
-        (1, "reply", "pong"),
-        (2, "edit", "plugin ping disabled"),
-        (0, "raw", ""),
-        (3, "edit", "Pong!"),
-        (3, "edit", ""),
-        (4, "edit", "plugin ping enabled"),
-        (5, "reply", "pong"),
-    ];
-    let steps = expected
-        .iter()
-        .map(|(id, op, text)| {
-            if *op == "raw" {
-                json!({"expect":{"op":"raw","chat_id":-7,"extra":{"tl":"7He+egAAAAAAAAAA"}},
-                "value":{"tl":"xXN3NBAAAAAAAAAAAAAAAAAAAAA="}})
-            } else {
-                let mut a = json!({"op":op,"chat_id":-7,"message_id":id,"extra":{"topic_id":19}});
-                if !text.is_empty() {
-                    a["text"] = json!(text);
-                }
-                json!({"expect":a})
-            }
-        })
-        .map(|s| s.to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let script = root.path().join("ping-responses.ndjson");
-    fs::write(&script, steps).unwrap();
-    let stdout = successful(run(
-        root.path(),
-        &[
-            "replay",
-            input.to_str().unwrap(),
-            "--responses",
-            script.to_str().unwrap(),
-        ],
-    ));
-    let actions: Vec<Value> = stdout
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(actions.len(), expected.len());
-    let measured = actions[4]["action"]["text"].as_str().unwrap();
-    assert!(
-        measured.starts_with("Pong! | PING: ")
-            && measured.contains(" ms | MSG: ")
-            && measured.ends_with(" ms")
-    );
-}
-
-#[test]
-fn inventory_keeps_a_healthy_package_visible_and_reports_initial_errors() {
-    let root = tempfile::tempdir().unwrap();
-    successful(run(root.path(), &["init"]));
-    install_ping_fixture(root.path());
+    let retired = root.path().join("plugins/former");
+    fs::create_dir_all(&retired).unwrap();
+    fs::write(retired.join("plugin.toml"), "id = [").unwrap();
+    fs::write(retired.join("plugin.wasm"), b"previous component").unwrap();
     let good: Value =
         serde_json::from_str(&successful(run(root.path(), &["apt", "status", "--json"]))).unwrap();
+    assert!(good["plugins"].as_array().unwrap().is_empty());
     let count = good["registrations"].as_array().unwrap().len();
+    assert!(count > 0);
     assert!(!run(root.path(), &["apt", "reload"]).status.success());
     assert_eq!(
         successful(run(root.path(), &["reload"])).trim(),
         format!("Validated {count} registrations.")
     );
-    fs::create_dir(root.path().join("plugins/broken")).unwrap();
-    fs::write(
-        root.path().join("plugins/broken/plugin.toml"),
-        b"not a TOML manifest",
-    )
-    .unwrap();
     fs::write(
         root.path().join("plugins/unavailable.py"),
-        b"# optional worker is absent",
+        "# worker absent",
     )
     .unwrap();
     assert!(!run(root.path(), &["reload"]).status.success());
     let status = run(root.path(), &["apt", "status"]);
     assert!(!status.status.success());
-    let status = std::str::from_utf8(&status.stdout).unwrap();
-    assert!(status
+    assert!(std::str::from_utf8(&status.stdout)
+        .unwrap()
         .lines()
-        .any(|line| line.starts_with("broken\tfailed\t")));
-    assert!(status.lines().any(|line| line == "ping\tenabled"));
+        .any(|line| line.starts_with("unavailable\tfailed\t")));
     let out = run(root.path(), &["apt", "status", "--json"]);
     assert!(!out.status.success());
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -235,19 +143,12 @@ fn inventory_keeps_a_healthy_package_visible_and_reports_initial_errors() {
         serde_json::from_slice::<Value>(&compatible.stdout).unwrap(),
         report
     );
-    assert!(report["registrations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r["plugin"] == "ping"));
-    assert!(report["load_errors"].as_array().unwrap().len() >= 2);
-    let failed = report["plugins"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|p| p["state"] == "failed")
-        .count();
-    assert_eq!(failed, 2);
+    assert_eq!(report["plugins"].as_array().unwrap().len(), 1);
+    assert_eq!(report["load_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        fs::read(retired.join("plugin.wasm")).unwrap(),
+        b"previous component"
+    );
 }
 
 #[test]
@@ -296,8 +197,8 @@ fn apt_manages_packages_and_reload_is_standalone() {
     let help = successful(run(root.path(), &["apt", "--help"]));
     assert!(help.contains("apt"));
     for command in [
-        "install", "status", "list", "search", "show", "export", "upload", "update",
-        "enable", "disable", "remove", "setting", "source",
+        "install", "status", "list", "search", "show", "export", "upload", "update", "enable",
+        "disable", "remove", "setting", "source",
     ] {
         assert!(
             help.lines()

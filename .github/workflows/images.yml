@@ -40,7 +40,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/docker/release.py resolve
-      - name: Look up the two immutable image tags
+      - name: Look up compatible immutable tags
         id: pinned
         env:
           IMAGE: ${{ steps.release.outputs.image }}
@@ -100,20 +100,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for flavor in core legacy; do
-            image="$IMAGE:ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH-$flavor"
-            docker buildx build --load --pull --platform "linux/$ARCH" --target "$flavor" \
-              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-              --label "org.opencontainers.image.revision=$COMMIT" \
-              --label "org.opencontainers.image.title=RustMaid $flavor" \
-              --label "org.opencontainers.image.version=$TAG" \
-              --file .github/docker/Dockerfile --tag "$image" "$RUNNER_TEMP/rustmaid-image"
-            [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image") == "linux/$ARCH" ]]
-            bash .github/docker/smoke.sh "$image" "$flavor"
-          done
-          bash .github/docker/deps-smoke.sh "$IMAGE:ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH-legacy"
-          bash .github/docker/compose-smoke.sh "$IMAGE:ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH-core"
-      - name: Push the tested architecture images
+          image="$IMAGE:ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH"
+          docker buildx build --load --pull --platform "linux/$ARCH" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$COMMIT" \
+            --label "org.opencontainers.image.title=RustMaid" \
+            --label "org.opencontainers.image.version=$TAG" \
+            --file .github/docker/Dockerfile --tag "$image" "$RUNNER_TEMP/rustmaid-image"
+          [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image") == "linux/$ARCH" ]]
+          bash .github/docker/smoke.sh "$image"
+          bash .github/docker/deps-smoke.sh "$image"
+          bash .github/docker/compose-smoke.sh "$image"
+      - name: Push the tested image for this architecture
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -121,25 +119,23 @@ jobs:
           set -euo pipefail
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           mkdir digests
-          for flavor in core legacy; do
-            image="$IMAGE:ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH-$flavor"
-            if ! docker push "$image" 2>&1 | tee "$RUNNER_TEMP/image-push.log"; then
-              grep -Fiq 'unknown blob' "$RUNNER_TEMP/image-push.log" || exit 1
-              sleep 5
-              docker push "$image"
-            fi
-            ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
-            digest=${ref#*@}
-            [[ "$ref" == "$IMAGE@$digest" && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            manifest=$(docker buildx imagetools inspect --raw "$ref")
-            if jq -e 'has("manifests")' <<< "$manifest" >/dev/null; then
-              digest=$(jq -er --arg arch "$ARCH" '
-                [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)]
-                | if length == 1 then .[0].digest else error("expected one runnable image") end' <<< "$manifest")
-            fi
-            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            printf '%s\n' "$digest" > "digests/$ARCH-$flavor"
-          done
+          image="$IMAGE:ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH"
+          if ! docker push "$image" 2>&1 | tee "$RUNNER_TEMP/image-push.log"; then
+            grep -Fiq 'unknown blob' "$RUNNER_TEMP/image-push.log" || exit 1
+            sleep 5
+            docker push "$image"
+          fi
+          ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
+          digest=${ref#*@}
+          [[ "$ref" == "$IMAGE@$digest" && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          manifest=$(docker buildx imagetools inspect --raw "$ref")
+          if jq -e 'has("manifests")' <<< "$manifest" >/dev/null; then
+            digest=$(jq -er --arg arch "$ARCH" '
+              [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)]
+              | if length == 1 then .[0].digest else error("expected one runnable image") end' <<< "$manifest")
+          fi
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s\n' "$digest" > "digests/$ARCH"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: container-digests-${{ matrix.arch }}

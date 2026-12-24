@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use super::{apt::available, Runtime};
 use crate::{
     catalog_admin::{self, Changes},
-    packages::{self, Family},
+    packages,
 };
 
 impl Runtime {
@@ -79,26 +79,14 @@ impl Runtime {
                     row
                 }
                 distribution => {
-                    let (family, prefix) = if matches!(distribution, available::Offer::Native(_)) {
-                        ("native", "pm")
-                    } else {
-                        ("legacy", "legacy")
-                    };
                     // An untracked local file can be adopted only by an explicit install
                     // whose bytes match the distribution. An update requires a receipt.
                     let local =
-                        local.filter(|row| row["family"] == family && row["installed"] == true);
+                        local.filter(|row| row["family"] == "legacy" && row["installed"] == true);
                     let version = distribution.version();
                     let installed_version = local.and_then(|row| row["version"].as_str());
-                    let update = if matches!(distribution, available::Offer::Distribution(_)) {
-                        installed_version.map(|installed| installed != version)
-                    } else {
-                        installed_version
-                            .and_then(|v| semver::Version::parse(v).ok())
-                            .zip(semver::Version::parse(&version).ok())
-                            .map(|(installed, offered)| offered.cmp_precedence(&installed).is_gt())
-                    };
-                    json!({"qualified_name":format!("{prefix}:{name}"),"version":version,
+                    let update = installed_version.map(|installed| installed != version);
+                    json!({"qualified_name":format!("legacy:{name}"),"version":version,
                         "des":distribution.description(),"des_short":distribution.description(),
                         "remote_source":distribution.source(&catalog),
                         "installed":local.is_some(),"status":local.is_some_and(|row| row["status"] == true),
@@ -133,9 +121,6 @@ impl Runtime {
         package: &packages::Package,
         selector: &str,
     ) -> Result<Option<String>> {
-        if package.family != Family::Legacy {
-            return Ok(None);
-        }
         let version = crate::local_apt::installed_version(self.root(), &package.name)?;
         if version.is_some() {
             ensure!(
@@ -161,10 +146,6 @@ impl Runtime {
         let qualified = if self.local_receipt_version(&package, selector)?.is_some() {
             self.remove_local_distribution(&package.name).await?;
             format!("legacy:{}", package.name)
-        } else if package.family == Family::Native {
-            let qualified = format!("pm:{}", package.name);
-            self.remove_locked(&qualified).await?;
-            qualified
         } else {
             let catalog = catalog_admin::open(self.root()).await?;
             let (qualified, _) = historical_record(&catalog, selector).await?;
@@ -202,12 +183,9 @@ impl Runtime {
         )
         .await?;
         let package = self.catalog_package(selector)?;
-        let revision = match package.family {
-            Family::Native => Some(("pm", pagermaid_wasm::Metadata::load(&package.path)?.version)),
-            Family::Legacy => self
-                .local_receipt_version(&package, selector)?
-                .map(|v| ("legacy", v)),
-        };
+        let revision = self
+            .local_receipt_version(&package, selector)?
+            .map(|v| ("legacy", v));
         let (qualified, plugin) = if let Some((prefix, version)) = revision {
             (
                 format!("{prefix}:{}", package.name),

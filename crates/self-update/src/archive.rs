@@ -31,8 +31,6 @@ const OPTIONAL: &[&str] = &[
     "LICENSES/COPYRIGHT-library.html",
 ];
 const CORE: &[&str] = &[
-    "examples/ping/plugin.toml",
-    "examples/ping/plugin.wasm",
     "INSTALL.md",
     "utils/configure.sh",
     "utils/install.sh",
@@ -46,13 +44,11 @@ const LEGACY: &[&str] = &[
     "sources.txt",
 ];
 
-fn directory(name: &str, legacy: bool) -> bool {
-    matches!(name, "." | "bin")
-        || if legacy {
-            matches!(name, "legacy" | "legacy/LICENSES" | "legacy/wheels")
-        } else {
-            matches!(name, "examples" | "examples/ping" | "utils" | "LICENSES")
-        }
+fn directory(name: &str) -> bool {
+    matches!(
+        name,
+        "." | "bin" | "legacy" | "legacy/LICENSES" | "legacy/wheels" | "utils" | "LICENSES"
+    )
 }
 
 pub(crate) fn wheel(name: &str) -> Option<(&str, &str)> {
@@ -83,14 +79,11 @@ pub(crate) fn wheel(name: &str) -> Option<(&str, &str)> {
     Some((parts[0], parts[1]))
 }
 
-fn allowed(name: &str, legacy: bool, target: Target) -> bool {
-    if name == target.binary(legacy) {
+fn allowed(name: &str, target: Target) -> bool {
+    if name == target.binary(false) || name == target.binary(true) {
         return true;
     }
-    let doc = if legacy {
-        let Some(doc) = name.strip_prefix("legacy/") else {
-            return false;
-        };
+    let doc = if let Some(doc) = name.strip_prefix("legacy/") {
         if let Some(file) = doc.strip_prefix("wheels/") {
             return wheel(file).is_some();
         }
@@ -155,7 +148,6 @@ fn copy_hash(mut reader: impl Read, mut out: impl Write, length: u64) -> Result<
 pub(crate) fn extract(
     path: &Path,
     root: &Path,
-    legacy: bool,
     target: Target,
     inventory: &mut Inventory,
 ) -> Result<()> {
@@ -216,7 +208,7 @@ pub(crate) fn extract(
         );
         if kind.is_dir() {
             ensure!(
-                size == 0 && directory(name, legacy),
+                size == 0 && directory(name),
                 "unexpected release directory {name:?}"
             );
             if name != "." {
@@ -225,10 +217,7 @@ pub(crate) fn extract(
             }
             continue;
         }
-        ensure!(
-            allowed(name, legacy, target),
-            "unexpected release file {name:?}"
-        );
+        ensure!(allowed(name, target), "unexpected release file {name:?}");
         ensure!(
             (1..=MAX_FILE).contains(&size) && size <= MAX_TOTAL - total,
             "invalid expanded release size"
@@ -271,18 +260,23 @@ pub(crate) fn extract(
             && tail.iter().all(|b| *b == 0),
         "invalid end of release archive"
     );
-    let prefix = if legacy { "legacy/" } else { "" };
-    let specific = if legacy { LEGACY } else { CORE };
-    for required in DOCS.iter().chain(specific) {
+    // Both halves of the installation are mandatory and authenticated by the
+    // same asset digest. Do not accept a Core-only or worker-only release.
+    for (prefix, specific, binary) in [
+        ("", CORE, target.binary(false)),
+        ("legacy/", LEGACY, target.binary(true)),
+    ] {
+        for required in DOCS.iter().chain(specific) {
+            ensure!(
+                inventory.files.contains_key(&format!("{prefix}{required}")),
+                "missing release file {prefix}{required}"
+            );
+        }
         ensure!(
-            inventory.files.contains_key(&format!("{prefix}{required}")),
-            "missing release file {prefix}{required}"
+            inventory.files.contains_key(binary),
+            "missing packaged executable {binary}"
         );
     }
-    ensure!(
-        inventory.files.contains_key(target.binary(legacy)),
-        "missing packaged executable"
-    );
     Ok(())
 }
 

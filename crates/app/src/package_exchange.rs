@@ -11,12 +11,8 @@ use std::path::Path;
 use anyhow::{bail, ensure, Context, Result};
 use pagermaid_catalog::{Applied, Catalog};
 use pagermaid_user_commands::package_document_stem;
-use pagermaid_wasm::{COMPONENT_FILE, MANIFEST_FILE};
 
-use crate::{
-    local_apt, native_apt,
-    packages::{self, Family},
-};
+use crate::{local_apt, packages};
 use artifact::Members;
 pub(crate) use artifact::{read_python_source, PythonArtifact};
 pub(crate) use privacy::PrivatePackageFile;
@@ -32,14 +28,6 @@ impl Document {
     fn python_file(name: &str, bytes: Vec<u8>) -> Result<Self> {
         privacy::check_file(&format!("{name}.py"), &bytes)?;
         Self::new(name, ".py", bytes)
-    }
-
-    fn native(name: &str, manifest: Vec<u8>, wasm: Vec<u8>) -> Result<Self> {
-        let members = Members::from([
-            (MANIFEST_FILE.to_owned(), Some(manifest)),
-            (COMPONENT_FILE.to_owned(), Some(wasm)),
-        ]);
-        Self::archive(name, &members)
     }
 
     fn archive(name: &str, members: &Members) -> Result<Self> {
@@ -65,11 +53,6 @@ impl Document {
     }
 }
 
-pub(crate) enum ArchiveOffer {
-    Native(native_apt::Offer),
-    Python(local_apt::Offer),
-}
-
 pub async fn export(root: &Path, catalog: &Catalog, selector: &str) -> Result<Document> {
     let historical = selector
         .strip_prefix("pyro:")
@@ -77,34 +60,6 @@ pub async fn export(root: &Path, catalog: &Catalog, selector: &str) -> Result<Do
     let lookup = historical.map_or_else(|| selector.to_owned(), |name| format!("legacy:{name}"));
     let package = packages::find(&root.join("plugins"), &lookup)?;
     let name = &package.name;
-    if package.family == Family::Native {
-        let local_root = root.to_owned();
-        let local_name = name.clone();
-        let recorded = tokio::task::spawn_blocking(move || {
-            native_apt::installed_files(&local_root, &local_name)?
-                .map(|(manifest, wasm)| Document::native(&local_name, manifest, wasm))
-                .transpose()
-        })
-        .await??;
-        if let Some(document) = recorded {
-            return Ok(document);
-        }
-        // Historical manual installs without a receipt still need a configured
-        // source that supplies exactly the installed manifest and component.
-        let offer = approved_native(root, catalog, name).await?;
-        let (manifest, wasm) = offer.files(catalog).await?;
-        return tokio::task::spawn_blocking(move || {
-            let dir = packages::open_directory(&package.path)?;
-            ensure!(
-                packages::read_file(&dir, MANIFEST_FILE, manifest.len())? == manifest
-                    && packages::read_file(&dir, COMPONENT_FILE, wasm.len())? == wasm,
-                "installed native files differ from the approved distribution"
-            );
-            Document::native(&package.name, manifest, wasm)
-        })
-        .await?;
-    }
-
     // A locally installed .py may have its own distribution receipt. Always
     // consult it first, including when the caller supplied a historical prefix.
     let local_root = root.to_owned();
@@ -172,30 +127,9 @@ pub(crate) fn read_local_archive(path: &Path) -> Result<Members> {
     archive::unpack(&packages::read_file(&directory, filename, LIMIT)?)
 }
 
-fn native_files(members: &Members) -> Result<(&[u8], &[u8])> {
-    ensure!(
-        members.len() == 2,
-        "native package must contain only plugin.toml and plugin.wasm"
-    );
-    let manifest = members
-        .get(MANIFEST_FILE)
-        .and_then(Option::as_deref)
-        .context("missing plugin.toml")?;
-    let wasm = members
-        .get(COMPONENT_FILE)
-        .and_then(Option::as_deref)
-        .context("missing plugin.wasm")?;
-    Ok((manifest, wasm))
-}
-
 /// CLI-only approval of a distribution file. Chat can only match known offers.
-pub(crate) fn explicit_archive(path: &Path) -> Result<ArchiveOffer> {
+pub(crate) fn explicit_archive(path: &Path) -> Result<local_apt::Offer> {
     let members = read_local_archive(path)?;
-    if members.contains_key(MANIFEST_FILE) {
-        let (manifest, wasm) = native_files(&members)?;
-        let offer = native_apt::Offer::from_path(path)?;
-        return Ok(ArchiveOffer::Native(offer.pin_files(manifest, wasm)));
-    }
     let selected = PythonArtifact::Directory(members);
     selected.validate()?;
     let offer = local_apt::Offer::from_path(path)?;
@@ -203,40 +137,7 @@ pub(crate) fn explicit_archive(path: &Path) -> Result<ArchiveOffer> {
         offer.artifact()? == selected,
         "Python archive changed during selection"
     );
-    Ok(ArchiveOffer::Python(offer))
-}
-
-async fn approved_native(root: &Path, catalog: &Catalog, name: &str) -> Result<native_apt::Offer> {
-    native_apt::lookup(root, catalog, &format!("pm:{name}"))
-        .await?
-        .context("no approved native distribution for this package")
-}
-
-async fn match_native_members(
-    root: &Path,
-    catalog: &Catalog,
-    name: &str,
-    members: Members,
-) -> Result<native_apt::Offer> {
-    let (manifest, wasm) = native_files(&members)?;
-    let offer = approved_native(root, catalog, name).await?;
-    let (approved_manifest, approved_wasm) = offer.files(catalog).await?;
-    ensure!(
-        manifest == approved_manifest.as_slice() && wasm == approved_wasm.as_slice(),
-        "package document differs from the approved native distribution"
-    );
-    Ok(offer.pin_files(&approved_manifest, &approved_wasm))
-}
-
-#[cfg(test)]
-pub async fn match_native_document(
-    root: &Path,
-    catalog: &Catalog,
-    filename: &str,
-    bytes: &[u8],
-) -> Result<native_apt::Offer> {
-    let name = archive_name(filename)?;
-    match_native_members(root, catalog, name, read_archive(bytes).await?).await
+    Ok(offer)
 }
 
 fn match_local_artifact(
@@ -369,19 +270,13 @@ pub(crate) async fn install_catalog_document(
 /// Shared by chat and CLI. Only the offer returned by this comparison is staged.
 pub(crate) async fn match_archive_document(
     root: &Path,
-    catalog: &Catalog,
     filename: &str,
     bytes: &[u8],
-) -> Result<ArchiveOffer> {
+) -> Result<local_apt::Offer> {
     let name = archive_name(filename)?;
     let members = read_archive(bytes).await?;
-    if members.contains_key(MANIFEST_FILE) {
-        return match_native_members(root, catalog, name, members)
-            .await
-            .map(ArchiveOffer::Native);
-    }
     match match_local_artifact(root, name, PythonArtifact::Directory(members))? {
-        Some(offer) => Ok(ArchiveOffer::Python(offer)),
+        Some(offer) => Ok(offer),
         None => bail!("no approved Python distribution for this package"),
     }
 }
