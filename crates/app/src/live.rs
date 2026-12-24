@@ -116,6 +116,10 @@ async fn cycle(
             .start_plugins()
             .await
             .context("load plugin registrations")?;
+        print_startup_banner(
+            &account.identity_label().await?,
+            runtime.plugin_summary().await,
+        );
         let pending = runtime.pending_restarts(owner).await?;
         let updates = runtime.pending_updates(owner).await?;
         runtime.record("Account authorized; plugin dispatcher ready");
@@ -208,6 +212,30 @@ async fn cycle(
     } else {
         Exit::Stop
     })
+}
+
+fn print_startup_banner(identity: &str, (plugins, handlers, failures): (usize, usize, usize)) {
+    println!(
+        r#"
+    ____             __  __  ___      _     __
+   / __ \__  _______/ /_/  |/  /___ _(_)___/ /
+  / /_/ / / / / ___/ __/ /|_/ / __ `/ / __  /
+ / _, _/ /_/ (__  ) /_/ /  / / /_/ / / /_/ /
+/_/ |_|\__,_/____/\__/_/  /_/\__,_/_/\__,_/
+"#
+    );
+    println!("  RustMaid {}", pagermaid_model::VERSION);
+    println!("  欢迎回来，{}", identity);
+    println!(
+        "  插件加载  {} 个插件，{} 个处理器{}\n",
+        plugins,
+        handlers,
+        if failures == 0 {
+            String::new()
+        } else {
+            format!("，{} 个插件加载失败", failures)
+        }
+    );
 }
 
 async fn consume(runtime: Arc<Runtime>, mut updates: mpsc::Receiver<Event>) -> Result<()> {

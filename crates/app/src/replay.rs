@@ -115,9 +115,11 @@ impl Transport for Replay {
         out.flush()?;
         // Only skip a nonmatching optional head. A mandatory step still
         // anchors the exact sequence, and consumed/skipped steps never recur.
-        while queue.pending.front().is_some_and(|step| {
-            step.optional && !matches_value(&step.expect, &actual)
-        }) {
+        while queue
+            .pending
+            .front()
+            .is_some_and(|step| step.optional && !matches_value(&step.expect, &actual))
+        {
             queue.pending.pop_front();
         }
         let mismatch = if let Some(step) = queue.pending.pop_front() {
@@ -207,12 +209,18 @@ mod tests {
 
     fn replay_fixture(steps: Value) -> Replay {
         // Decode the same fixture shape used by Replay::new, including defaults.
-        let pending = steps.as_array().unwrap().iter().map(|entry| {
-            serde_json::from_value::<ExpectedRpc>(entry.clone()).unwrap()
-        }).collect();
+        let pending = steps
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| serde_json::from_value::<ExpectedRpc>(entry.clone()).unwrap())
+            .collect();
         Replay {
             scripted: true,
-            script: Mutex::new(Script { pending, mismatch: None }),
+            script: Mutex::new(Script {
+                pending,
+                mismatch: None,
+            }),
         }
     }
 

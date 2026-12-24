@@ -270,23 +270,19 @@ async fn missing_unified_asset_does_not_fall_back_to_split_release() -> Result<(
         )),
         "{error:#}"
     );
-    assert!(
-        !base
-            .path()
-            .join(".rustmaid-updates/versions")
-            .join(COMMIT)
-            .exists()
-    );
-    assert!(
-        !base
-            .path()
-            .join(".rustmaid-updates/selection.json")
-            .exists()
-    );
+    assert!(!base
+        .path()
+        .join(".rustmaid-updates/versions")
+        .join(COMMIT)
+        .exists());
+    assert!(!base
+        .path()
+        .join(".rustmaid-updates/selection.json")
+        .exists());
     Ok(())
 }
 
-fn release_row(tag:&str,stamp:&str,pre:bool)->Value {
+fn release_row(tag: &str, stamp: &str, pre: bool) -> Value {
     json!({"tag_name":tag,"draft":false,"prerelease":pre,
         "target_commitish":"main","published_at":stamp,"assets":[]})
 }
@@ -296,48 +292,91 @@ async fn publication_order_beats_api_order_and_reaches_next_page() -> Result<()>
     let first = format!("{API}/releases?per_page=30&page=1");
     let second = format!("{API}/releases?per_page=30&page=2");
     let mut page = vec![
-        release_row("build-cccccccccccc","2026-12-23T01:22:00Z",true),
-        release_row("build-c19f4f3fc377","2026-12-23T11:05:00Z",true),
-        release_row("build-b1181dd46daa","2026-12-23T02:05:00Z",true),
-        release_row("v9.0.0","2026-12-22T00:00:00Z",false),
+        release_row("build-cccccccccccc", "2026-12-23T01:22:00Z", true),
+        release_row("build-c19f4f3fc377", "2026-12-23T11:05:00Z", true),
+        release_row("build-b1181dd46daa", "2026-12-23T02:05:00Z", true),
+        release_row("v9.0.0", "2026-12-22T00:00:00Z", false),
     ];
     // A full page must not be mistaken for the end of the feed.
     for i in 0..26 {
-        page.push(release_row(&format!("unrelated-{i}"),"2026-12-31T00:00:00Z",false));
+        page.push(release_row(
+            &format!("unrelated-{i}"),
+            "2026-12-31T00:00:00Z",
+            false,
+        ));
     }
-    let newer = release_row("v2.0.0","2026-12-23T12:00:00Z",false);
-    let tie = release_row("build-eeeeeeeeeeee","2026-12-23T12:00:00Z",true);
-    for tail in [vec![tie.clone(),newer.clone()],vec![newer.clone(),tie.clone()]] {
-        let routes = Routes::from([(first.clone(),serde_json::to_vec(&page)?),
-            (second.clone(),serde_json::to_vec(&tail)?)]);
+    let newer = release_row("v2.0.0", "2026-12-23T12:00:00Z", false);
+    let tie = release_row("build-eeeeeeeeeeee", "2026-12-23T12:00:00Z", true);
+    for tail in [
+        vec![tie.clone(), newer.clone()],
+        vec![newer.clone(), tie.clone()],
+    ] {
+        let routes = Routes::from([
+            (first.clone(), serde_json::to_vec(&page)?),
+            (second.clone(), serde_json::to_vec(&tail)?),
+        ]);
         let server = Server::new(routes).await;
-        assert_eq!(server.github.latest().await?.tag,"v2.0.0");
+        assert_eq!(server.github.latest().await?.tag, "v2.0.0");
     }
     page.truncate(4);
-    let server = Server::new(Routes::from([(first,serde_json::to_vec(&page)?)] )).await;
-    assert_eq!(server.github.latest().await?.tag,"build-c19f4f3fc377");
+    let server = Server::new(Routes::from([(first, serde_json::to_vec(&page)?)])).await;
+    assert_eq!(server.github.latest().await?.tag, "build-c19f4f3fc377");
     Ok(())
 }
 
 #[tokio::test]
 async fn ambiguous_or_truncated_release_feed_refuses_to_guess() -> Result<()> {
     let first = format!("{API}/releases?per_page=30&page=1");
-    let good = release_row(TAG,"2026-12-23T11:05:00Z",true);
+    let good = release_row(TAG, "2026-12-23T11:05:00Z", true);
     for malformed in [Value::Null, json!("2026-02-30T11:05:00Z"), json!("invalid")] {
         let bad = json!({"tag_name":"v2.0.0","draft":false,"published_at":malformed,
             "target_commitish":"main","assets":[]});
-        let server = Server::new(Routes::from([(first.clone(),serde_json::to_vec(&[good.clone(),bad])?)])).await;
-        assert!(server.github.latest().await.err().unwrap().to_string().contains("publication"));
+        let server = Server::new(Routes::from([(
+            first.clone(),
+            serde_json::to_vec(&[good.clone(), bad])?,
+        )]))
+        .await;
+        assert!(server
+            .github
+            .latest()
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("publication"));
     }
-    let server = Server::new(Routes::from([(first.clone(),serde_json::to_vec(&[good.clone(),good.clone()])?)])).await;
-    assert!(server.github.latest().await.err().unwrap().to_string().contains("duplicate"));
+    let server = Server::new(Routes::from([(
+        first.clone(),
+        serde_json::to_vec(&[good.clone(), good.clone()])?,
+    )]))
+    .await;
+    assert!(server
+        .github
+        .latest()
+        .await
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("duplicate"));
     let mut routes = Routes::new();
     for page in 1..=20 {
-        let rows = (0..30).map(|n| release_row(&format!("v{page}.{n}"),"2026-12-23T11:05:00Z",false)).collect::<Vec<_>>();
-        routes.insert(format!("{API}/releases?per_page=30&page={page}"),serde_json::to_vec(&rows)?);
+        let rows = (0..30)
+            .map(|n| release_row(&format!("v{page}.{n}"), "2026-12-23T11:05:00Z", false))
+            .collect::<Vec<_>>();
+        routes.insert(
+            format!("{API}/releases?per_page=30&page={page}"),
+            serde_json::to_vec(&rows)?,
+        );
     }
     let server = Server::new(routes).await;
-    assert!(server.github.latest().await.err().unwrap().to_string().contains("bounded scan"));
+    assert!(server
+        .github
+        .latest()
+        .await
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("bounded scan"));
     Ok(())
 }
 
@@ -350,14 +389,27 @@ async fn verified_release_ancestry_prevents_downgrade_even_with_force() -> Resul
     let path = format!("{API}/releases?per_page=30&page=1");
     let tagref = format!("{API}/git/ref/tags/{TAG}");
     let mut responses = Routes::from([
-        (path,serde_json::to_vec(&[release_row(TAG,"2026-12-23T11:05:00Z",true)])?),
-        (tagref,serde_json::to_vec(&json!({"ref":format!("refs/tags/{TAG}"),"object":{"type":"commit","sha":COMMIT}}))?),
+        (
+            path,
+            serde_json::to_vec(&[release_row(TAG, "2026-12-23T11:05:00Z", true)])?,
+        ),
+        (
+            tagref,
+            serde_json::to_vec(
+                &json!({"ref":format!("refs/tags/{TAG}"),"object":{"type":"commit","sha":COMMIT}}),
+            )?,
+        ),
     ]);
-    for (status,ahead,behind,merge) in [
-        ("behind",0,1,COMMIT),("diverged",1,1,COMMIT),("ahead",1,0,COMMIT),
+    for (status, ahead, behind, merge) in [
+        ("behind", 0, 1, COMMIT),
+        ("diverged", 1, 1, COMMIT),
+        ("ahead", 1, 0, COMMIT),
     ] {
-        responses.insert(cmp.clone(),serde_json::to_vec(&json!({"status":status,"ahead_by":ahead,"behind_by":behind,
-            "base_commit":{"sha":OTHER},"merge_base_commit":{"sha":merge}}))?);
+        responses.insert(
+            cmp.clone(),
+            serde_json::to_vec(&json!({"status":status,"ahead_by":ahead,"behind_by":behind,
+            "base_commit":{"sha":OTHER},"merge_base_commit":{"sha":merge}}))?,
+        );
         let server = Server::new(responses.clone()).await;
         for force in [false, true] {
             let error = prepare_from(&server.github, &base, &base, target, force)
@@ -369,11 +421,14 @@ async fn verified_release_ancestry_prevents_downgrade_even_with_force() -> Resul
             );
         }
     }
-    responses.insert(cmp,serde_json::to_vec(&json!({"status":"ahead","ahead_by":1,"behind_by":0,
-        "base_commit":{"sha":OTHER},"merge_base_commit":{"sha":OTHER}}))?);
+    responses.insert(
+        cmp,
+        serde_json::to_vec(&json!({"status":"ahead","ahead_by":1,"behind_by":0,
+        "base_commit":{"sha":OTHER},"merge_base_commit":{"sha":OTHER}}))?,
+    );
     let server = Server::new(responses).await;
-    server.github.ensure_forward(OTHER,COMMIT).await?;
-    server.github.ensure_forward(OTHER,OTHER).await?;
+    server.github.ensure_forward(OTHER, COMMIT).await?;
+    server.github.ensure_forward(OTHER, OTHER).await?;
     // The correct future release reaches manifest integrity validation, not
     // an earlier release or an archive supplied by an unverified feed row.
     let error = prepare_from(&server.github, &base, &base, target, false)
@@ -761,7 +816,10 @@ fn concurrent_publication_selects_one_whole_verified_tree() -> Result<()> {
         (race(&second), a.join().unwrap())
     });
     assert_ne!(a, b);
-    assert_eq!(stdfs::read(slot.join("app"))?, stdfs::read(slot.join("worker"))?);
+    assert_eq!(
+        stdfs::read(slot.join("app"))?,
+        stdfs::read(slot.join("worker"))?
+    );
     assert_ne!(first.exists(), second.exists());
     Ok(())
 }
@@ -829,7 +887,8 @@ async fn packaged_server(
         responses.insert(
             format!("{API}/compare/{previous}...{commit}?per_page=1&page=1"),
             serde_json::to_vec(&json!({"status":"ahead","ahead_by":1,"behind_by":0,
-                "base_commit":{"sha":previous},"merge_base_commit":{"sha":previous}})).unwrap(),
+                "base_commit":{"sha":previous},"merge_base_commit":{"sha":previous}}))
+            .unwrap(),
         );
     }
     Server::new(responses).await

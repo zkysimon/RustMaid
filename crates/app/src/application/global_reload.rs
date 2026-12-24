@@ -477,9 +477,15 @@ done
         fs::write(retired.join("__init__.py"), b"raise AssertionError")?;
         assert_eq!(proof(root.path(), true).await, Some(before));
         fs::remove_file(retired.join("plugin.toml"))?;
-        assert!(proof(root.path(), true).await.is_none(), "Python package directories require full reload");
+        assert!(
+            proof(root.path(), true).await.is_none(),
+            "Python package directories require full reload"
+        );
         fs::remove_file(retired.join("__init__.py"))?;
-        assert!(proof(root.path(), true).await.is_none(), "unknown directories remain conservative");
+        assert!(
+            proof(root.path(), true).await.is_none(),
+            "unknown directories remain conservative"
+        );
         Ok(())
     }
 

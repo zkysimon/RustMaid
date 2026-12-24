@@ -289,7 +289,8 @@ impl Command<'_> {
         // original command may already have been deleted.
         let selection_work = self.select(&dialog, &selection);
         let selected = if range {
-            self.with_progress(crate::progress::Stage::Select, selection_work).await?
+            self.with_progress(crate::progress::Stage::Select, selection_work)
+                .await?
         } else {
             selection_work.await?
         };

@@ -6,6 +6,9 @@ use pagermaid_telegram::AccountHandle;
 #[async_trait]
 pub(super) trait Session: Send + Sync {
     async fn probe(&mut self) -> Result<Option<i64>>;
+    async fn identity_label(&mut self) -> Result<String> {
+        Ok("Telegram account".into())
+    }
     async fn start(&mut self, output: mpsc::Sender<Event>) -> Result<(i64, Pump)>;
     async fn login(&mut self, operation: &str, params: &Value) -> Result<LoginState>;
     async fn migrate_to_dc(&mut self, dc: i32) -> Result<std::net::SocketAddr>;
@@ -50,6 +53,13 @@ impl Session for LiveSession {
             self.handle = handle;
         }
         Ok(id)
+    }
+
+    async fn identity_label(&mut self) -> Result<String> {
+        self.connection()?
+            .identity_label()
+            .await
+            .map_err(Into::into)
     }
 
     async fn start(&mut self, output: mpsc::Sender<Event>) -> Result<(i64, Pump)> {

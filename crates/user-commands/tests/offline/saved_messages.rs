@@ -41,7 +41,9 @@ async fn self_peer_marker_may_differ_on_reread_but_cannot_hide_a_different_origi
     marked.media = Some(e::MessageMedia::Empty);
     let saved = packet(&marked);
     assert!(pagermaid_user_commands::original_saved_text(&saved, 42));
-    assert!(!pagermaid_user_commands::original_saved_diagnostic(&saved, 42));
+    assert!(!pagermaid_user_commands::original_saved_diagnostic(
+        &saved, 42
+    ));
     for (original, current) in [(&command, &marked), (&marked, &command)] {
         let api = host(vec![reply_read(213, current.clone(), vec![])]);
         confirm_update_command(&packet(original), &api).await?;
@@ -128,9 +130,11 @@ async fn recovery_checks_the_original_command_current_message_and_receipt() -> R
     // All of these envelopes still advertise outgoing=true and sender_id=42.
     let mut foreign = command.clone();
     foreign.from_id = Some(peer_user(77));
-    assert!(confirm_backup_command(&packet(&foreign), &host(vec![]), expected)
-        .await
-        .is_err());
+    assert!(
+        confirm_backup_command(&packet(&foreign), &host(vec![]), expected)
+            .await
+            .is_err()
+    );
     let mut wrong_update = event.clone();
     let channel = e::Update::from(t::UpdateNewChannelMessage {
         message: command.clone().into(),
@@ -138,9 +142,11 @@ async fn recovery_checks_the_original_command_current_message_and_receipt() -> R
         pts_count: 1,
     });
     wrong_update.raw.as_mut().unwrap()["tl"] = STANDARD.encode(channel.to_bytes()).into();
-    assert!(confirm_backup_command(&wrong_update, &host(vec![]), expected)
-        .await
-        .is_err());
+    assert!(
+        confirm_backup_command(&wrong_update, &host(vec![]), expected)
+            .await
+            .is_err()
+    );
 
     let mut delegated = command.clone();
     delegated.via_business_bot_id = Some(77);
@@ -148,7 +154,9 @@ async fn recovery_checks_the_original_command_current_message_and_receipt() -> R
     changed_reply.reply_to = None;
     for current in [delegated, changed_reply] {
         let api = host(vec![reply_read(213, current, vec![])]);
-        assert!(confirm_backup_command(&event, &api, expected).await.is_err());
+        assert!(confirm_backup_command(&event, &api, expected)
+            .await
+            .is_err());
         assert!(api.steps.lock().unwrap().is_empty());
     }
     receipt.fwd_from = Some(t::MessageFwdHeader::from_bytes(&[0; 8])?.into());
@@ -347,60 +355,115 @@ async fn selfprune_checks_raw_history_and_the_live_command_before_deleting() {
 #[tokio::test]
 async fn update_receipt_edit_is_bound_to_message_account_and_confirmed_commit() -> Result<()> {
     use pagermaid_services::update_receipt::UpdateReceipt;
-    use pagermaid_user_commands::{complete_update_receipt,verify_update_notice,UpdateDisposition};
+    use pagermaid_user_commands::{
+        complete_update_receipt, verify_update_notice, UpdateDisposition,
+    };
 
-    let row = UpdateReceipt { owner:42, chat_id:42, message_id:213, topic_id:None,
-        expected_commit:"a".repeat(40), notice:"Updating…".into(), success:"Updated!".into(),
-        failure:"Update failed.".into() };
-    let initial = saved_text(213,",update");
-    let updating = saved_text(213,&row.notice);
-    let api = host(vec![reply_read(213,updating.clone(),vec![])]);
-    verify_update_notice(42,&packet(&initial),&row.notice,&api).await?;
+    let row = UpdateReceipt {
+        owner: 42,
+        chat_id: 42,
+        message_id: 213,
+        topic_id: None,
+        expected_commit: "a".repeat(40),
+        notice: "Updating…".into(),
+        success: "Updated!".into(),
+        failure: "Update failed.".into(),
+    };
+    let initial = saved_text(213, ",update");
+    let updating = saved_text(213, &row.notice);
+    let api = host(vec![reply_read(213, updating.clone(), vec![])]);
+    verify_update_notice(42, &packet(&initial), &row.notice, &api).await?;
     assert!(api.steps.lock().unwrap().is_empty());
-    let api = host(vec![reply_read(213,initial.clone(),vec![])]);
-    assert!(verify_update_notice(42,&packet(&initial),&row.notice,&api).await.is_err());
+    let api = host(vec![reply_read(213, initial.clone(), vec![])]);
+    assert!(
+        verify_update_notice(42, &packet(&initial), &row.notice, &api)
+            .await
+            .is_err()
+    );
     assert!(api.steps.lock().unwrap().is_empty());
 
-    for (commit,text) in [(row.expected_commit.clone(),"Updated!"),("b".repeat(40),"Update failed.")] {
+    for (commit, text) in [
+        (row.expected_commit.clone(), "Updated!"),
+        ("b".repeat(40), "Update failed."),
+    ] {
         let api = host(vec![
-            reply_read(213,updating.clone(),vec![]),
+            reply_read(213, updating.clone(), vec![]),
             raw::<f::messages::EditMessage>(e::Updates::TooLong, move |edit| {
-                assert_eq!((edit.peer,edit.id),(e::InputPeer::PeerSelf,213));
-                assert_eq!(edit.message.as_deref(),Some(text));
-                assert_eq!(edit.entities,Some(vec![]));
+                assert_eq!((edit.peer, edit.id), (e::InputPeer::PeerSelf, 213));
+                assert_eq!(edit.message.as_deref(), Some(text));
+                assert_eq!(edit.entities, Some(vec![]));
             }),
         ]);
-        assert_eq!(complete_update_receipt(42,&row,&commit,&api,|_|false).await?,UpdateDisposition::Delivered);
+        assert_eq!(
+            complete_update_receipt(42, &row, &commit, &api, |_| false).await?,
+            UpdateDisposition::Delivered
+        );
         assert!(api.steps.lock().unwrap().is_empty());
-        let api = host(vec![reply_read(213,saved_text(213,text),vec![])]);
-        assert_eq!(complete_update_receipt(42,&row,&commit,&api,|_|false).await?,UpdateDisposition::Delivered);
+        let api = host(vec![reply_read(213, saved_text(213, text), vec![])]);
+        assert_eq!(
+            complete_update_receipt(42, &row, &commit, &api, |_| false).await?,
+            UpdateDisposition::Delivered
+        );
         assert!(api.steps.lock().unwrap().is_empty());
     }
-    let api = host(vec![reply_read(213,saved_text(213,"user changed text"),vec![])]);
-    assert_eq!(complete_update_receipt(42,&row,&row.expected_commit,&api,|_|false).await?,UpdateDisposition::Superseded);
+    let api = host(vec![reply_read(
+        213,
+        saved_text(213, "user changed text"),
+        vec![],
+    )]);
+    assert_eq!(
+        complete_update_receipt(42, &row, &row.expected_commit, &api, |_| false).await?,
+        UpdateDisposition::Superseded
+    );
     assert!(api.steps.lock().unwrap().is_empty());
-    assert!(complete_update_receipt(77,&row,&row.expected_commit,&host(vec![]),|_|false).await.is_err());
-    assert!(complete_update_receipt(42,&row,"unknown",&host(vec![]),|_|false).await.is_err());
+    assert!(
+        complete_update_receipt(77, &row, &row.expected_commit, &host(vec![]), |_| false)
+            .await
+            .is_err()
+    );
+    assert!(
+        complete_update_receipt(42, &row, "unknown", &host(vec![]), |_| false)
+            .await
+            .is_err()
+    );
     let mut foreign = updating.clone();
     foreign.from_id = Some(peer_user(77));
-    let api = host(vec![reply_read(213,foreign,vec![])]);
-    assert!(complete_update_receipt(42,&row,&row.expected_commit,&api,|_|false).await.is_err());
+    let api = host(vec![reply_read(213, foreign, vec![])]);
+    assert!(
+        complete_update_receipt(42, &row, &row.expected_commit, &api, |_| false)
+            .await
+            .is_err()
+    );
     assert!(api.steps.lock().unwrap().is_empty());
 
-    let topic = UpdateReceipt {chat_id:FORUM,topic_id:Some(17),..row.clone()};
-    let mut wrong_topic=msg(213,peer_forum(),42,Some(18));
+    let topic = UpdateReceipt {
+        chat_id: FORUM,
+        topic_id: Some(17),
+        ..row.clone()
+    };
+    let mut wrong_topic = msg(213, peer_forum(), 42, Some(18));
     wrong_topic.message.clone_from(&topic.notice);
-    let api=host(vec![resolve_forum(),forum_reply(213,wrong_topic)]);
-    assert!(complete_update_receipt(42,&topic,&topic.expected_commit,&api,|_|false).await.is_err());
+    let api = host(vec![resolve_forum(), forum_reply(213, wrong_topic)]);
+    assert!(
+        complete_update_receipt(42, &topic, &topic.expected_commit, &api, |_| false)
+            .await
+            .is_err()
+    );
     assert!(api.steps.lock().unwrap().is_empty());
-    let mut right_topic=msg(213,peer_forum(),42,Some(17));
+    let mut right_topic = msg(213, peer_forum(), 42, Some(17));
     right_topic.message.clone_from(&topic.notice);
-    let api=host(vec![resolve_forum(),forum_reply(213,right_topic),
-        raw::<f::messages::EditMessage>(e::Updates::TooLong,|edit| {
-            assert_eq!((edit.peer,edit.id),(input_forum(),213));
-            assert_eq!(edit.message.as_deref(),Some("Updated!"));
-        })]);
-    assert_eq!(complete_update_receipt(42,&topic,&topic.expected_commit,&api,|_|false).await?,UpdateDisposition::Delivered);
+    let api = host(vec![
+        resolve_forum(),
+        forum_reply(213, right_topic),
+        raw::<f::messages::EditMessage>(e::Updates::TooLong, |edit| {
+            assert_eq!((edit.peer, edit.id), (input_forum(), 213));
+            assert_eq!(edit.message.as_deref(), Some("Updated!"));
+        }),
+    ]);
+    assert_eq!(
+        complete_update_receipt(42, &topic, &topic.expected_commit, &api, |_| false).await?,
+        UpdateDisposition::Delivered
+    );
     assert!(api.steps.lock().unwrap().is_empty());
     Ok(())
 }

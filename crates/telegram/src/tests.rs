@@ -59,7 +59,10 @@ async fn receiver(updates: Vec<enums::Update>) -> (EventReceiver, Arc<MemorySess
         ))
         .await
         .unwrap();
-    (EventReceiver::new(source, pool.handle.session, 99, Arc::default()), session)
+    (
+        EventReceiver::new(source, pool.handle.session, 99, Arc::default()),
+        session,
+    )
 }
 
 #[tokio::test]

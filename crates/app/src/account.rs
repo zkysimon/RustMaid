@@ -255,6 +255,11 @@ impl Account {
         }
     }
 
+    pub(crate) async fn identity_label(&self) -> Result<String> {
+        let mut flow = self.flow.write().await;
+        flow.session.identity_label().await
+    }
+
     fn phase(&self) -> Phase {
         self.phase.borrow().clone()
     }

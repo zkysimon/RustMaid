@@ -120,11 +120,7 @@ impl Runtime {
             .iter()
             .filter(|p| p.name == name)
             .collect::<Vec<_>>();
-        if selected.len() > 1
-            || selected
-                .iter()
-                .any(|p| !p.path.is_file())
-        {
+        if selected.len() > 1 || selected.iter().any(|p| !p.path.is_file()) {
             return Ok(false);
         }
         let enabled = selected.first().is_some_and(|p| p.enabled);

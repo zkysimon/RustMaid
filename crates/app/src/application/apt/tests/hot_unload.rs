@@ -430,8 +430,12 @@ async fn standalone_reload_help_prefix_alias_and_unknown_name() -> Result<()> {
         );
         let old = runtime.generation().await?;
         runtime.dispatch(event("-apt reload")).await?;
-        assert!(Arc::ptr_eq(&old,&runtime.generation().await?));
-        assert!(!runtime.registered().await.iter().any(|r| r["parent"]=="apt" && r["command"]=="reload"));
+        assert!(Arc::ptr_eq(&old, &runtime.generation().await?));
+        assert!(!runtime
+            .registered()
+            .await
+            .iter()
+            .any(|r| r["parent"] == "apt" && r["command"] == "reload"));
         runtime.dispatch(event("-reload unknown_fixture")).await?;
         assert!(Arc::ptr_eq(&old, &runtime.generation().await?));
         runtime.dispatch(event("-reload")).await?;

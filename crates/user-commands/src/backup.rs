@@ -116,7 +116,10 @@ pub async fn confirm_backup_command(
         host,
         lang: Default::default(),
     };
-    ensure!(!cmd.has_subdialog()?, "backup command belongs to a subdialog");
+    ensure!(
+        !cmd.has_subdialog()?,
+        "backup command belongs to a subdialog"
+    );
     let (owner, dialog) = confirm_owner_command(&cmd).await?;
     if let Some((id, text)) = receipt {
         let Ok(Some(selected)) = cmd.reply_id() else {

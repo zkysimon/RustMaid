@@ -14,8 +14,8 @@ mod entities;
 mod note;
 mod restart;
 mod update_receipt;
-pub use update_receipt::{complete_update_receipt, verify_update_notice, UpdateDisposition};
 pub use restart::{complete_restart_receipt, complete_saved_restart, RestartBody, RestartDialog};
+pub use update_receipt::{complete_update_receipt, verify_update_notice, UpdateDisposition};
 
 impl Command<'_> {
     pub(super) fn check_forward(&self, reply: &Reply) -> Result<()> {

@@ -818,14 +818,21 @@ pub(crate) async fn needs_legacy_worker() -> Result<bool> {
 /// A chat success is valid only for the release the live child is actually
 /// running after its trial was confirmed. Disabled/unmanaged runs cannot attest.
 pub(crate) async fn confirmed_running_commit() -> Result<Option<String>> {
-    let Some(install) = LIVE.get() else { return Ok(None) };
-    if awaiting_confirmation() { return Ok(None); }
+    let Some(install) = LIVE.get() else {
+        return Ok(None);
+    };
+    if awaiting_confirmation() {
+        return Ok(None);
+    }
     tokio::task::spawn_blocking(move || {
         let selection = install.selection()?;
-        if selection.pending.is_some() || selection.stable != install.running { return Ok(None); }
+        if selection.pending.is_some() || selection.stable != install.running {
+            return Ok(None);
+        }
         let commit = install.release(&install.running)?.1.commit;
         Ok(valid_commit(&commit).then_some(commit))
-    }).await?
+    })
+    .await?
 }
 
 pub(crate) async fn ready() -> Result<()> {
@@ -1330,9 +1337,14 @@ pub(crate) mod tests {
                 include_str!("../../../rust-tests/self-update-fixture.rs"),
             )
             .unwrap();
-            let rustc = env::var_os("RUSTC").unwrap_or_else(||"rustc".into());
-            let status = Command::new(rustc).arg(&src).args(["--edition=2021","-C","debuginfo=0"])
-                .arg("-o").arg(&exe).status().unwrap();
+            let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let status = Command::new(rustc)
+                .arg(&src)
+                .args(["--edition=2021", "-C", "debuginfo=0"])
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .unwrap();
             assert!(status.success());
             fs::read(exe).unwrap()
         })

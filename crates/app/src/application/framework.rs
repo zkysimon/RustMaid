@@ -47,7 +47,7 @@ impl Deliveries {
     ) -> Result<Delivery<'_>> {
         let prev = self
             .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .map_err(|_| anyhow!("packet identifier space exhausted"))?;
         let id = prev + 1;
         let mut active = self
@@ -225,7 +225,10 @@ impl Transport for WorkerEndpoint {
                 .context("update requires a boolean force flag")?;
             ensure!(
                 params == &json!({"force":force})
-                    && action.extra.as_object().is_some_and(|fields| fields.len() == 3),
+                    && action
+                        .extra
+                        .as_object()
+                        .is_some_and(|fields| fields.len() == 3),
                 "unexpected update parameters"
             );
             runtime
@@ -288,7 +291,10 @@ impl Transport for WorkerEndpoint {
             // The historical SDK library helper used the apt permission gate.
             // Removing the public apt subcommand must not broaden that existing
             // internal capability; standalone reload has its own command rules.
-            ensure!(!rules.disabled.contains("apt"), "command is disabled for this update");
+            ensure!(
+                !rules.disabled.contains("apt"),
+                "command is disabled for this update"
+            );
             // The historical library coroutine returns None; the chat command owns its reply.
             ensure!(
                 original.outgoing,

@@ -19,7 +19,10 @@ impl Stage {
             Self::Read => ("account_progress_read", "Getting Telegram information…"),
             Self::Repeat => ("account_progress_repeat", "Repeating the selected message…"),
             Self::Log => ("account_progress_log", "Saving the selected message…"),
-            Self::Select => ("account_progress_select", "Checking the messages to delete…"),
+            Self::Select => (
+                "account_progress_select",
+                "Checking the messages to delete…",
+            ),
         }
     }
 }
@@ -60,7 +63,8 @@ impl Command<'_> {
                 self.cosmetic_edit(
                     "account_progress_unconfirmed",
                     "Could not confirm the result. Check before retrying.",
-                ).await;
+                )
+                .await;
             }
         }
         result

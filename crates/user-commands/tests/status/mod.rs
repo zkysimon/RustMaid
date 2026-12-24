@@ -503,11 +503,16 @@ async fn slow_owner_connection_adds_one_edit_only_after_a_second() {
             match action.op.as_str() {
                 "raw" => {
                     tokio::time::sleep(self.wait).await;
-                    if self.fail { anyhow::bail!("disconnected"); }
+                    if self.fail {
+                        anyhow::bail!("disconnected");
+                    }
                     Ok(boxed(nearest("US", 1, 2)))
                 }
                 "edit" => {
-                    self.edits.lock().unwrap().push((self.start.elapsed(),action));
+                    self.edits
+                        .lock()
+                        .unwrap()
+                        .push((self.start.elapsed(), action));
                     // Cosmetic edit failure leaves the command result alone.
                     anyhow::bail!("synthetic cosmetic write failure");
                 }
@@ -515,20 +520,39 @@ async fn slow_owner_connection_adds_one_edit_only_after_a_second() {
             }
         }
     }
-    let ev = event(-7,None,Some(9));
-    for (ms, expected, fail) in [(990,0,false),(1000,0,false),(1010,1,false),(1050,1,true)] {
-        let host=Wait{wait:Duration::from_millis(ms),start:tokio::time::Instant::now(),edits:Mutex::default(),fail};
-        let actions=invoke(&registration("connection"),&ev,"",&host).await.unwrap().unwrap();
-        let [final_edit]=actions.as_slice() else { panic!("expected single result") };
-        assert_eq!(final_edit.op,"edit");
-        assert_eq!(final_edit.message_id,Some(ev.id));
-        assert_eq!(final_edit.extra["topic_id"],9);
-        assert!(final_edit.text.contains(if fail { "Telegram connection failed" } else { "US" }));
-        let edits=host.edits.lock().unwrap();
-        assert_eq!(edits.len(),expected);
-        if let Some((elapsed, action))=edits.first() {
-            assert!(*elapsed>=Duration::from_secs(1));
-            assert_eq!(action,&ev.response("Getting Telegram information…"));
+    let ev = event(-7, None, Some(9));
+    for (ms, expected, fail) in [
+        (990, 0, false),
+        (1000, 0, false),
+        (1010, 1, false),
+        (1050, 1, true),
+    ] {
+        let host = Wait {
+            wait: Duration::from_millis(ms),
+            start: tokio::time::Instant::now(),
+            edits: Mutex::default(),
+            fail,
+        };
+        let actions = invoke(&registration("connection"), &ev, "", &host)
+            .await
+            .unwrap()
+            .unwrap();
+        let [final_edit] = actions.as_slice() else {
+            panic!("expected single result")
+        };
+        assert_eq!(final_edit.op, "edit");
+        assert_eq!(final_edit.message_id, Some(ev.id));
+        assert_eq!(final_edit.extra["topic_id"], 9);
+        assert!(final_edit.text.contains(if fail {
+            "Telegram connection failed"
+        } else {
+            "US"
+        }));
+        let edits = host.edits.lock().unwrap();
+        assert_eq!(edits.len(), expected);
+        if let Some((elapsed, action)) = edits.first() {
+            assert!(*elapsed >= Duration::from_secs(1));
+            assert_eq!(action, &ev.response("Getting Telegram information…"));
         }
     }
 }
@@ -560,15 +584,27 @@ async fn measure_owner_command_progress_on_the_wall_clock() {
             }
         }
     }
-    for (ms, count) in [(40,0), (1250,1)] {
-        let host=Measured {start:Instant::now(), latency:Duration::from_millis(ms),notices:Mutex::default()};
-        let ev=event(-7,None,Some(9));
-        let outcome=invoke(&registration("connection"),&ev,"",&host).await.unwrap().unwrap();
+    for (ms, count) in [(40, 0), (1250, 1)] {
+        let host = Measured {
+            start: Instant::now(),
+            latency: Duration::from_millis(ms),
+            notices: Mutex::default(),
+        };
+        let ev = event(-7, None, Some(9));
+        let outcome = invoke(&registration("connection"), &ev, "", &host)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(outcome[0].text.contains("US"));
-        let elapsed=host.start.elapsed();
-        let edits=host.notices.lock().unwrap();
-        assert_eq!(edits.len(),count);
-        if let Some(&notice)=edits.first() { assert!(notice>=Duration::from_secs(1) && notice<=elapsed); }
-        eprintln!("connection: simulated RPC {}ms; command {:?}; progress {:?}",ms,elapsed,*edits);
+        let elapsed = host.start.elapsed();
+        let edits = host.notices.lock().unwrap();
+        assert_eq!(edits.len(), count);
+        if let Some(&notice) = edits.first() {
+            assert!(notice >= Duration::from_secs(1) && notice <= elapsed);
+        }
+        eprintln!(
+            "connection: simulated RPC {}ms; command {:?}; progress {:?}",
+            ms, elapsed, *edits
+        );
     }
 }

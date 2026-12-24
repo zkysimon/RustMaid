@@ -346,7 +346,10 @@ fn selected_receipt_checks_do_not_authorize_a_different_or_corrupt_entry() -> Re
     let receipt = fs::read(root.join("plugins").join(Receipt::key("target")))?;
     let removal = stage_remove(root, "target")?.unwrap();
     removal.rollback()?;
-    assert_eq!(fs::read(root.join("plugins").join(Receipt::key("target")))?, receipt);
+    assert_eq!(
+        fs::read(root.join("plugins").join(Receipt::key("target")))?,
+        receipt
+    );
     assert_eq!(fs::read(corrupt)?, b"invalid JSON");
     Ok(())
 }
@@ -362,30 +365,42 @@ fn selected_remove_receipt_and_inventory_benchmark() -> Result<()> {
         let dir = root.join("packages").join(&name);
         fs::create_dir(&dir)?;
         fs::write(dir.join("__init__.py"), b"# fixture, not executed")?;
-        stage(root, &lookup(root,&name)?.unwrap(), false)?.accept();
+        stage(root, &lookup(root, &name)?.unwrap(), false)?.accept();
         packages::set_enabled(&root.join("plugins"), &name, false)?;
     }
     fs::write(root.join("packages/selected.py"), b"# selected owner")?;
-    stage(root, &lookup(root,"selected")?.unwrap(), false)?.accept();
-    let versions: serde_json::Map<String, serde_json::Value> =
-        (0..1_000).map(|i| (format!("old_{i}"), serde_json::json!(1))).collect();
-    fs::write(root.join("plugins/version.json"), serde_json::to_vec(&versions)?)?;
-    let iterations=31;
-    let mut baseline=Vec::new();
-    let mut optimized=Vec::new();
+    stage(root, &lookup(root, "selected")?.unwrap(), false)?.accept();
+    let versions: serde_json::Map<String, serde_json::Value> = (0..1_000)
+        .map(|i| (format!("old_{i}"), serde_json::json!(1)))
+        .collect();
+    fs::write(
+        root.join("plugins/version.json"),
+        serde_json::to_vec(&versions)?,
+    )?;
+    let iterations = 31;
+    let mut baseline = Vec::new();
+    let mut optimized = Vec::new();
     for i in 0..iterations {
-        for old in if i%2==0 { [true,false] } else { [false,true] } {
-            let start=Instant::now();
-            let _selected=packages::find(&root.join("plugins"),"selected")?;
+        for old in if i % 2 == 0 {
+            [true, false]
+        } else {
+            [false, true]
+        } {
+            let start = Instant::now();
+            let _selected = packages::find(&root.join("plugins"), "selected")?;
             if old {
                 assert!(managed_names(root)?.contains("selected"));
                 assert!(!pagermaid_catalog::local_versions(root)?.contains_key("selected"));
                 assert!(!pagermaid_catalog::local_versions(root)?.contains_key("selected"));
             }
-            let removal=stage_remove(root,"selected")?.unwrap();
+            let removal = stage_remove(root, "selected")?.unwrap();
             removal.rollback()?;
-            let elapsed=start.elapsed();
-            if old { baseline.push(elapsed); } else {optimized.push(elapsed);}
+            let elapsed = start.elapsed();
+            if old {
+                baseline.push(elapsed);
+            } else {
+                optimized.push(elapsed);
+            }
         }
     }
     baseline.sort();

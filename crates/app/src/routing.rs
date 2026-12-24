@@ -283,8 +283,10 @@ mod tests {
         ];
         let routes = Routes::new(rows).unwrap();
         let recorder = Recorder::default();
-        let err = routes.dispatch(&event(",ping", true), &Rules::default(), &recorder)
-            .await.unwrap_err();
+        let err = routes
+            .dispatch(&event(",ping", true), &Rules::default(), &recorder)
+            .await
+            .unwrap_err();
         assert_eq!(recorder.handlers(), ["builtin", "broken", "observe"]);
         assert!(format!("{err:#}").contains("lost the callback response"));
     }

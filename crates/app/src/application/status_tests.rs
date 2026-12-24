@@ -28,7 +28,10 @@ async fn status_ignores_extra_arguments_and_only_publishes_the_overview() -> Res
     // Rejected before worker startup, so this exercises a real admin-only
     // loader error without needing any particular Python installation.
     let reserved = crate::contract::MANAGEMENT;
-    fs::write(root.path().join("plugins").join(format!("{reserved}.py")), "")?;
+    fs::write(
+        root.path().join("plugins").join(format!("{reserved}.py")),
+        "",
+    )?;
     let edits = Arc::new(Edits::default());
     let runtime = Runtime::open(instance, None, edits.clone())?;
     runtime.start_plugins().await?;

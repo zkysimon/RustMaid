@@ -68,8 +68,15 @@ fn check_reference(name: &str) -> Result<()> {
         "eval" | "exec" | "__import__" | "__builtins__" | "import_module" | "exec_module" => {
             bail!("dynamic code execution")
         }
-        "system" | "popen" | "Popen" | "create_subprocess_exec" | "create_subprocess_shell"
-        | "execv" | "execve" | "spawnv" | "startfile" => bail!("external command execution"),
+        "system"
+        | "popen"
+        | "Popen"
+        | "create_subprocess_exec"
+        | "create_subprocess_shell"
+        | "execv"
+        | "execve"
+        | "spawnv"
+        | "startfile" => bail!("external command execution"),
         "export_session_string" | "StringSession" | "auth_key" => bail!("Telegram session access"),
         "rmtree" => bail!("recursive deletion"),
         _ => Ok(()),

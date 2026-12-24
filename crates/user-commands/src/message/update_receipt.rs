@@ -16,8 +16,11 @@ pub enum UpdateDisposition {
 
 async fn current(cmd: &Command<'_>, owner: i64) -> Result<(Dialog, t::Message)> {
     ensure!(
-        owner > 0 && cmd.self_id() == Some(owner) && cmd.event.chat_id != 0
-            && cmd.event.sender_id == owner && cmd.event.outgoing,
+        owner > 0
+            && cmd.self_id() == Some(owner)
+            && cmd.event.chat_id != 0
+            && cmd.event.sender_id == owner
+            && cmd.event.outgoing,
         "invalid update receipt owner or conversation"
     );
     let dialog = cmd.dialog(cmd.event.chat_id).await?;
@@ -26,7 +29,10 @@ async fn current(cmd: &Command<'_>, owner: i64) -> Result<(Dialog, t::Message)> 
     // text without assuming that it is still our notice.
     let message = cmd.reply(&dialog, cmd.command_id()?).await?.message;
     check_owner_text(&message, owner, &message.message)?;
-    ensure!(cmd.author(&message) == Some(owner), "update message sender changed");
+    ensure!(
+        cmd.author(&message) == Some(owner),
+        "update message sender changed"
+    );
     Ok((dialog, message))
 }
 
@@ -38,10 +44,16 @@ pub async fn verify_update_notice(
     notice: &str,
     host: &dyn Host,
 ) -> Result<()> {
-    let cmd = Command { event, host, lang: Default::default() };
+    let cmd = Command {
+        event,
+        host,
+        lang: Default::default(),
+    };
     let (_, message) = current(&cmd, owner).await?;
-    ensure!(!notice.trim().is_empty() && message.message == notice,
-        "update notice is no longer present");
+    ensure!(
+        !notice.trim().is_empty() && message.message == notice,
+        "update notice is no longer present"
+    );
     Ok(())
 }
 
@@ -55,16 +67,29 @@ pub async fn complete_update_receipt(
     is_not_modified: fn(&anyhow::Error) -> bool,
 ) -> Result<UpdateDisposition> {
     row.validate()?;
-    ensure!(row.owner == owner, "update receipt belongs to another account");
-    ensure!(running_commit.len() == 40 && running_commit.bytes().all(|b|b.is_ascii_hexdigit()),
-        "missing confirmed running commit");
+    ensure!(
+        row.owner == owner,
+        "update receipt belongs to another account"
+    );
+    ensure!(
+        running_commit.len() == 40 && running_commit.bytes().all(|b| b.is_ascii_hexdigit()),
+        "missing confirmed running commit"
+    );
     let event = Event {
-        id: row.message_id.into(), chat_id: row.chat_id, sender_id: owner,
-        text: String::new(), outgoing: true, kind: "message".into(),
+        id: row.message_id.into(),
+        chat_id: row.chat_id,
+        sender_id: owner,
+        text: String::new(),
+        outgoing: true,
+        kind: "message".into(),
         topic_id: row.topic_id.map(i64::from),
         raw: Some(serde_json::json!({"self_id":owner})),
     };
-    let cmd = Command { event: &event, host, lang: Default::default() };
+    let cmd = Command {
+        event: &event,
+        host,
+        lang: Default::default(),
+    };
     let (dialog, message) = current(&cmd, owner).await?;
     let final_text = row.final_text(running_commit);
     if message.message == final_text {

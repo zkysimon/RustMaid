@@ -416,6 +416,41 @@ impl Account {
         }
     }
 
+    /// Return a compact label for the currently authorized Telegram account.
+    pub async fn identity_label(&self) -> Result<String> {
+        let users = self
+            .client
+            .invoke(&tl::functions::users::GetUsers {
+                id: vec![tl::enums::InputUser::UserSelf],
+            })
+            .await?;
+        let [user] = users.as_slice() else {
+            return Err(TransportError::Invalid(
+                "Telegram did not return one account identity",
+            ));
+        };
+        self.accept_owner(user).await?;
+        let tl::enums::User::User(me) = user else {
+            return Err(TransportError::Invalid(
+                "Telegram did not return the current account identity",
+            ));
+        };
+        if let Some(username) = me.username.as_deref().filter(|name| !name.is_empty()) {
+            return Ok(format!("@{username}"));
+        }
+        let name = [me.first_name.as_deref(), me.last_name.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        Ok(if name.is_empty() {
+            format!("Telegram user {}", me.id)
+        } else {
+            name
+        })
+    }
+
     async fn verify_owner(&self) -> Result<AccountHandle> {
         let users = self
             .client

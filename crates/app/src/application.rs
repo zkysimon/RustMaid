@@ -3,10 +3,11 @@ mod apt;
 mod apt_cli;
 pub(crate) mod backup;
 mod framework;
+mod global_reload;
 mod progress;
 mod reconcile;
-mod global_reload;
 use reconcile::Activation;
+mod ping;
 #[cfg(test)]
 mod status_tests;
 mod sudo;
@@ -14,7 +15,6 @@ mod system;
 mod update;
 mod web_lifecycle;
 mod web_replies;
-mod ping;
 
 use std::{
     path::{Path, PathBuf},
@@ -401,7 +401,11 @@ impl Runtime {
         }
         let proof_after = global_reload::proof(self.root(), false).await;
         if proof_before.is_some() && proof_before == proof_after {
-            *next.extensions.global_proof.lock().unwrap_or_else(|e|e.into_inner()) = proof_after;
+            *next
+                .extensions
+                .global_proof
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = proof_after;
         }
         // Each packet retains one generation. In-flight callbacks finish with their original bindings.
         let previous = self.current.write().await.replace(next);
@@ -492,6 +496,24 @@ impl Runtime {
             .unwrap_or_default()
     }
 
+    pub async fn plugin_summary(&self) -> (usize, usize, usize) {
+        let generation = self.current.read().await;
+        let Some(generation) = generation.as_ref() else {
+            return (0, 0, 0);
+        };
+        let mut plugins = std::collections::BTreeSet::new();
+        let mut handlers = 0;
+        for row in &generation.registrations {
+            if row["dialect"] != "pm" {
+                if let Some(name) = row["plugin"].as_str() {
+                    plugins.insert(name.to_owned());
+                }
+                handlers += 1;
+            }
+        }
+        (plugins.len(), handlers, generation.issues.len())
+    }
+
     async fn issues(&self) -> Vec<Value> {
         self.current
             .read()
@@ -526,7 +548,8 @@ impl Runtime {
             let mut rows = Vec::with_capacity(packages.len());
             for p in packages {
                 let family = json!(p.family);
-                let dialect = registered.iter()
+                let dialect = registered
+                    .iter()
                     .find(|r| r["plugin"] == p.name && r["dialect"] != "pm")
                     .and_then(|r| r["dialect"].as_str());
                 let issue = issues.iter().find(|i| {
@@ -725,15 +748,23 @@ impl Runtime {
     async fn manage(&self, handler: &str, event: &Event) -> Result<CallbackResult> {
         ensure!(handler == "reload", "unknown management handler");
         apt::owner(event)?;
-        let (result, attempted) = progress::run(self,event,None,
-            Some(progress::Notice::delayed("progress_reload", "Reloading plugins…")),
-            self.reload()).await;
+        let (result, attempted) = progress::run(
+            self,
+            event,
+            None,
+            Some(progress::Notice::delayed(
+                "progress_reload",
+                "Reloading plugins…",
+            )),
+            self.reload(),
+        )
+        .await;
         if let Err(error) = result {
             if attempted {
                 self.record(format!("reload: {error:#}"));
                 // Replace the transient notice on failure; retain the original
                 // error result for health accounting and SDK callers.
-                progress::failed(self,event,None).await;
+                progress::failed(self, event, None).await;
             }
             return Err(error);
         }
@@ -819,11 +850,12 @@ impl Invoke for ActiveCallbacks<'_> {
         let detailed_id = plugin == BUILTINS
             && handler == "id"
             && system::owner(event).is_ok()
-            && event.raw.as_ref().is_some_and(|r| {
-                r["tl"].is_string() || r["reply_to_message_id"].is_i64()
-            });
-        let log_owner = (detailed_id || (plugin == crate::contract::ACCOUNT_COMMANDS
-            && matches!(handler, "log" | "uslog")))
+            && event
+                .raw
+                .as_ref()
+                .is_some_and(|r| r["tl"].is_string() || r["reply_to_message_id"].is_i64());
+        let log_owner = (detailed_id
+            || (plugin == crate::contract::ACCOUNT_COMMANDS && matches!(handler, "log" | "uslog")))
         .then(|| system::owner(event))
         .transpose()?;
         let management_transport = crate::user_commands::CommandTransport::new(
@@ -831,11 +863,12 @@ impl Invoke for ActiveCallbacks<'_> {
             self.runtime.builtins.services(),
             log_owner,
         );
-        let transport: &dyn Transport = if detailed_id || plugin == crate::contract::ACCOUNT_COMMANDS {
-            &management_transport
-        } else {
-            self.runtime.transport.as_ref()
-        };
+        let transport: &dyn Transport =
+            if detailed_id || plugin == crate::contract::ACCOUNT_COMMANDS {
+                &management_transport
+            } else {
+                self.runtime.transport.as_ref()
+            };
         // Pin the target's admission through callback execution AND deferred
         // Telegram actions. A stale packet can otherwise run old code after a
         // successful targeted unload or send a reply computed before cutover.
@@ -884,16 +917,22 @@ impl Invoke for ActiveCallbacks<'_> {
                     && self.runtime.builtins.admin("config.get", key).await? != before
                 {
                     let (result, attempted) = progress::run(
-                        self.runtime, event, None,
-                        Some(progress::Notice::delayed("progress_reload","Reloading plugins…")),
+                        self.runtime,
+                        event,
+                        None,
+                        Some(progress::Notice::delayed(
+                            "progress_reload",
+                            "Reloading plugins…",
+                        )),
                         async {
                             let _guard = self.runtime.reload_lock.lock().await;
                             self.runtime.reload_available_locked().await
-                        }
-                    ).await;
+                        },
+                    )
+                    .await;
                     if let Err(error) = result {
                         if attempted {
-                            progress::failed(self.runtime,event,None).await;
+                            progress::failed(self.runtime, event, None).await;
                         }
                         return Err(error.context("load the selected plugin language"));
                     }
@@ -906,7 +945,9 @@ impl Invoke for ActiveCallbacks<'_> {
                 crate::user_commands::invoke(&account, event, arguments, transport).await?
             }
             BUILTINS if handler == "ping" => {
-                let mut approved = self.runtime.builtins
+                let mut approved = self
+                    .runtime
+                    .builtins
                     .invoke(registration, event, arguments, &self.generation.commands)
                     .await?;
                 if let Some(progress) = approved.actions.pop() {
@@ -924,9 +965,12 @@ impl Invoke for ActiveCallbacks<'_> {
             crate::contract::ACCOUNT_COMMANDS => {
                 crate::user_commands::invoke(registration, event, arguments, transport).await?
             }
-            _ => self.generation.extensions
-                .invoke_packet(registration, event, arguments, self.packet_id)
-                .await?,
+            _ => {
+                self.generation
+                    .extensions
+                    .invoke_packet(registration, event, arguments, self.packet_id)
+                    .await?
+            }
         };
         for mut action in result.actions.drain(..) {
             inherit_topic(&mut action, event);
@@ -1020,23 +1064,50 @@ mod tests {
     #[test]
     fn locale_generation_uses_one_fresh_consistent_snapshot() -> Result<()> {
         use pagermaid_services::i18n::Catalog;
-        let root=tempfile::tempdir()?;
-        let dir=root.path().join("languages/built-in");
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("languages/built-in");
         std::fs::create_dir_all(&dir)?;
-        let file=dir.join("custom.yml");
-        std::fs::write(&file,"help_des: 'old help'\nbio_des: 'old bio'\nrestart_des: 'old restart'\n")?;
-        let old=Catalog::load(root.path(),Some("custom"));
-        std::fs::write(&file,"help_des: 'new help'\nbio_des: 'new bio'\nrestart_des: 'new restart'\n")?;
-        let lookup=|rows:Vec<Value>,command:&str| {
-            rows.into_iter().find(|r| r["command"]==command).unwrap()["description"].as_str().unwrap().to_owned()
+        let file = dir.join("custom.yml");
+        std::fs::write(
+            &file,
+            "help_des: 'old help'\nbio_des: 'old bio'\nrestart_des: 'old restart'\n",
+        )?;
+        let old = Catalog::load(root.path(), Some("custom"));
+        std::fs::write(
+            &file,
+            "help_des: 'new help'\nbio_des: 'new bio'\nrestart_des: 'new restart'\n",
+        )?;
+        let lookup = |rows: Vec<Value>, command: &str| {
+            rows.into_iter().find(|r| r["command"] == command).unwrap()["description"]
+                .as_str()
+                .unwrap()
+                .to_owned()
         };
-        assert_eq!(lookup(Builtins::registrations_for(&old),"help"),"old help");
-        assert_eq!(lookup(crate::user_commands::registrations_for(&old),"bio"),"old bio");
-        assert_eq!(lookup(system::registrations(&old).to_vec(),"restart"),"old restart");
-        let next=Catalog::load(root.path(),Some("custom"));
-        assert_eq!(lookup(Builtins::registrations_for(&next),"help"),"new help");
-        assert_eq!(lookup(crate::user_commands::registrations_for(&next),"bio"),"new bio");
-        assert_eq!(lookup(system::registrations(&next).to_vec(),"restart"),"new restart");
+        assert_eq!(
+            lookup(Builtins::registrations_for(&old), "help"),
+            "old help"
+        );
+        assert_eq!(
+            lookup(crate::user_commands::registrations_for(&old), "bio"),
+            "old bio"
+        );
+        assert_eq!(
+            lookup(system::registrations(&old).to_vec(), "restart"),
+            "old restart"
+        );
+        let next = Catalog::load(root.path(), Some("custom"));
+        assert_eq!(
+            lookup(Builtins::registrations_for(&next), "help"),
+            "new help"
+        );
+        assert_eq!(
+            lookup(crate::user_commands::registrations_for(&next), "bio"),
+            "new bio"
+        );
+        assert_eq!(
+            lookup(system::registrations(&next).to_vec(), "restart"),
+            "new restart"
+        );
         Ok(())
     }
 
@@ -1045,26 +1116,50 @@ mod tests {
     fn locale_generation_snapshot_benchmark() -> Result<()> {
         use pagermaid_services::i18n::Catalog;
         use std::time::Instant;
-        let root=tempfile::tempdir()?;
-        let dir=root.path().join("languages/built-in");
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("languages/built-in");
         std::fs::create_dir_all(&dir)?;
-        let mut content=String::from("help_des: 'fixture help'\nbio_des: 'fixture bio'\nrestart_des: 'fixture restart'\n");
-        for i in 0..1000 {content.push_str(&format!("extra_{i}: 'sample translation for local benchmark'\n"));}
-        std::fs::write(dir.join("custom.yml"),content)?;
-        let load=|| Catalog::load(root.path(),Some("custom"));
-        let mut old=Vec::new(); let mut new=Vec::new();
+        let mut content = String::from(
+            "help_des: 'fixture help'\nbio_des: 'fixture bio'\nrestart_des: 'fixture restart'\n",
+        );
+        for i in 0..1000 {
+            content.push_str(&format!(
+                "extra_{i}: 'sample translation for local benchmark'\n"
+            ));
+        }
+        std::fs::write(dir.join("custom.yml"), content)?;
+        let load = || Catalog::load(root.path(), Some("custom"));
+        let mut old = Vec::new();
+        let mut new = Vec::new();
         for n in 0..31 {
-            for baseline in if n%2==0 {[true,false]} else {[false,true]} {
-                let start=Instant::now();
-                let lang=load();
-                let builtins=Builtins::registrations_for(&lang);
-                let users=if baseline {crate::user_commands::registrations_for(&load())} else {crate::user_commands::registrations_for(&lang)};
-                let sys=if baseline {system::registrations(&load())} else {system::registrations(&lang)};
-                assert!(!builtins.is_empty()&&!users.is_empty()&&!sys.is_empty());
-                if baseline {old.push(start.elapsed());} else {new.push(start.elapsed());}
+            for baseline in if n % 2 == 0 {
+                [true, false]
+            } else {
+                [false, true]
+            } {
+                let start = Instant::now();
+                let lang = load();
+                let builtins = Builtins::registrations_for(&lang);
+                let users = if baseline {
+                    crate::user_commands::registrations_for(&load())
+                } else {
+                    crate::user_commands::registrations_for(&lang)
+                };
+                let sys = if baseline {
+                    system::registrations(&load())
+                } else {
+                    system::registrations(&lang)
+                };
+                assert!(!builtins.is_empty() && !users.is_empty() && !sys.is_empty());
+                if baseline {
+                    old.push(start.elapsed());
+                } else {
+                    new.push(start.elapsed());
+                }
             }
         }
-        old.sort(); new.sort();
+        old.sort();
+        new.sort();
         println!("same custom locale 1003 rows n=31: three independent loads {:?}, one generation snapshot {:?}; custom YAML file loads/parses 3->1",old[15],new[15]);
         Ok(())
     }
@@ -1084,7 +1179,11 @@ mod tests {
         runtime.reload().await?;
         old.extensions.observe_packet(&event, pinned.id).await?;
         tokio::time::timeout(std::time::Duration::from_secs(5), runtime.close_plugins()).await??;
-        assert!(old.extensions.observe_packet(&event, pinned.id).await.is_err());
+        assert!(old
+            .extensions
+            .observe_packet(&event, pinned.id)
+            .await
+            .is_err());
         assert!(runtime.reload().await.is_err());
         Ok(())
     }

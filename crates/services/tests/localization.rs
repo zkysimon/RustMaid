@@ -245,7 +245,8 @@ fn localized_commands_use_yaml_environment_and_english_fallback() -> Result<()> 
     ] {
         assert!(detail.contains(t(key)), "{key}: {detail}");
     }
-    let mut plugin = Registration::command(Dialect::Modify, "sample", "pluginprefix", "pluginprefix");
+    let mut plugin =
+        Registration::command(Dialect::Modify, "sample", "pluginprefix", "pluginprefix");
     plugin
         .metadata
         .insert("description".into(), "Plugin-owned description!".into());

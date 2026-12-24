@@ -60,7 +60,9 @@ impl Transport for Telegram {
             .pop_front()
             .expect("unexpected lookup");
         assert_eq!(action.extra["tl"], query);
-        let delay = self.lookup_delay_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let delay = self
+            .lookup_delay_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
         if delay != 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }
@@ -358,20 +360,39 @@ async fn slow_sudo_list_edits_progress_then_numeric_fallback() -> Result<()> {
     db.set_sudo_member(88, true)?;
     let query = f::messages::GetPeerDialogs {
         peers: vec![t::InputDialogPeer {
-            peer: t::InputPeerUser { user_id: 88, access_hash: 0 }.into(),
-        }.into()],
+            peer: t::InputPeerUser {
+                user_id: 88,
+                access_hash: 0,
+            }
+            .into(),
+        }
+        .into()],
     };
-    tg.reads.lock().unwrap().push_back((STANDARD.encode(query.to_bytes()), Value::Null));
-    tg.lookup_delay_ms.store(1150, std::sync::atomic::Ordering::Relaxed);
-    let expected = db.language()?.text("account_progress_read", "Getting Telegram information…").to_owned();
+    tg.reads
+        .lock()
+        .unwrap()
+        .push_back((STANDARD.encode(query.to_bytes()), Value::Null));
+    tg.lookup_delay_ms
+        .store(1150, std::sync::atomic::Ordering::Relaxed);
+    let expected = db
+        .language()?
+        .text("account_progress_read", "Getting Telegram information…")
+        .to_owned();
     app.dispatch(group(52, 42, ",sudo list", None).0).await?;
     {
         let answers = tg.answers.lock().unwrap();
         assert_eq!(answers.len(), 2, "{answers:?}");
         assert_eq!(answers[0].text, expected);
-        assert!(answers[1].text.contains("• 88 - default"), "{}", answers[1].text);
+        assert!(
+            answers[1].text.contains("• 88 - default"),
+            "{}",
+            answers[1].text
+        );
         for action in answers.iter() {
-            assert_eq!((action.op.as_str(), action.chat_id, action.message_id), ("edit", -7, Some(52)));
+            assert_eq!(
+                (action.op.as_str(), action.chat_id, action.message_id),
+                ("edit", -7, Some(52))
+            );
         }
     }
     assert_eq!(db.sudo_members()?, [88]);

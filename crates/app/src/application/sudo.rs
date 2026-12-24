@@ -127,7 +127,8 @@ impl Runtime {
                     )),
                     async {
                         let db = self.builtins.services().clone();
-                        let members = tokio::task::spawn_blocking(move || db.sudo_members()).await??;
+                        let members =
+                            tokio::task::spawn_blocking(move || db.sudo_members()).await??;
                         let mut labels = BTreeMap::new();
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
                         for id in members.into_iter().take(32) {
@@ -162,7 +163,9 @@ impl Runtime {
                         let db = self.builtins.services().clone();
                         let message = tokio::task::spawn_blocking(move || {
                             db.language().ok().map(|language| {
-                                language.text("progress_failed", "Could not complete this command.").to_owned()
+                                language
+                                    .text("progress_failed", "Could not complete this command.")
+                                    .to_owned()
                             })
                         })
                         .await

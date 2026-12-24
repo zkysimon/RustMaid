@@ -32,8 +32,11 @@ impl DocumentHost {
     }
 
     async fn delay_download(&self, action: &Action) {
-        if self.slow_download && action.op == "raw" &&
-            action.extra["tl"].as_str().and_then(|s| STANDARD.decode(s).ok())
+        if self.slow_download
+            && action.op == "raw"
+            && action.extra["tl"]
+                .as_str()
+                .and_then(|s| STANDARD.decode(s).ok())
                 .is_some_and(|bytes| f::upload::GetFile::from_boxed_bytes(&bytes).is_ok())
         {
             tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
@@ -188,18 +191,29 @@ fn final_edit<'a>(actions: &'a [Action], event: &Event, progress: &str) -> Resul
         [notice, final_action] if notice.text == progress => final_action,
         _ => bail!("expected one final edit and at most one matching progress edit: {actions:?}"),
     };
-    ensure!(!final_action.text.is_empty() && final_action.text != progress,
-        "progress without a final result: {actions:?}");
+    ensure!(
+        !final_action.text.is_empty() && final_action.text != progress,
+        "progress without a final result: {actions:?}"
+    );
     for action in actions {
         ensure!(
-            action.op == "edit" && action.chat_id == event.chat_id
+            action.op == "edit"
+                && action.chat_id == event.chat_id
                 && action.message_id == Some(event.id)
                 && action.extra["topic_id"].as_i64() == event.topic_id,
             "edit escaped the original command scope: {action:?}"
         );
-        for forbidden in ["private_payload", "missing-worker", "fixture private import failure",
-                          "SHA-256", "packages/"] {
-            ensure!(!action.text.contains(forbidden), "private text in response: {action:?}");
+        for forbidden in [
+            "private_payload",
+            "missing-worker",
+            "fixture private import failure",
+            "SHA-256",
+            "packages/",
+        ] {
+            ensure!(
+                !action.text.contains(forbidden),
+                "private text in response: {action:?}"
+            );
         }
     }
     Ok(&final_action.text)
@@ -212,7 +226,10 @@ fn edit_fixture_requires_one_scoped_final_and_only_matching_optional_notice() ->
     let notice = e.response(progress);
     let result = e.response("Installed: catalog_modify");
     assert_eq!(final_edit(&[result.clone()], &e, progress)?, result.text);
-    assert_eq!(final_edit(&[notice.clone(), result.clone()], &e, progress)?, result.text);
+    assert_eq!(
+        final_edit(&[notice.clone(), result.clone()], &e, progress)?,
+        result.text
+    );
     for incorrect in [
         vec![],
         vec![notice.clone()],
@@ -222,7 +239,10 @@ fn edit_fixture_requires_one_scoped_final_and_only_matching_optional_notice() ->
         vec![e.response("Updating plugins…"), result.clone()],
         vec![e.response("private_payload"), result.clone()],
     ] {
-        assert!(final_edit(&incorrect, &e, progress).is_err(), "{incorrect:?}");
+        assert!(
+            final_edit(&incorrect, &e, progress).is_err(),
+            "{incorrect:?}"
+        );
     }
     for change in ["peer", "topic", "message", "kind"] {
         let mut wrong = notice.clone();
@@ -320,7 +340,8 @@ async fn owner_reply_installs_the_checked_file_without_a_local_source() -> Resul
         assert_eq!(plugin.dialect, Some(expected));
         assert!(plugin.status && plugin.origin.unwrap().url.is_none());
         assert!(pagermaid_catalog::local_versions(dir.path())?.is_empty());
-        apt.install_snapshot("private.py", b"pass\n".to_vec()).await?;
+        apt.install_snapshot("private.py", b"pass\n".to_vec())
+            .await?;
         assert_eq!(fs::read(dir.path().join("plugins/private.py"))?, b"pass\n");
         apt.change_local("private", "apt.remove").await?;
         assert!(!dir.path().join("plugins/private.py").exists());
@@ -383,8 +404,11 @@ async fn failed_reply_replacement_restores_the_local_file_and_receipt() -> Resul
     let language = runtime.builtins.services().language()?;
     runtime.dispatch(event.clone()).await?;
     assert_eq!(
-        final_edit(&rpc.actions.lock().unwrap(), &event,
-            language.text("progress_apt_check", "Checking plugin…"))?,
+        final_edit(
+            &rpc.actions.lock().unwrap(),
+            &event,
+            language.text("progress_apt_check", "Checking plugin…")
+        )?,
         failure_notice("apt.install")
     );
     assert_eq!(fs::read(root.join("plugins/private.py"))?, MODIFY);
@@ -423,8 +447,11 @@ async fn attachment_dispatch_rejects_risky_code_and_rolls_back_failed_activation
         runtime.dispatch(event.clone()).await?;
         {
             let actions = rpc.actions.lock().unwrap();
-            let reply = final_edit(&actions, &event,
-                language.text("progress_apt_check", "Checking plugin…"))?;
+            let reply = final_edit(
+                &actions,
+                &event,
+                language.text("progress_apt_check", "Checking plugin…"),
+            )?;
             if rejected {
                 assert_eq!(reply, language.text("apt_attachment_rejected",
                     "Not installed. The Python file contains high-risk operations or could not be checked. Review the source first."));
@@ -457,8 +484,11 @@ async fn telegram_rejects_an_install_with_a_backend_prefix_before_changing_the_b
         request.id = id;
         runtime.dispatch(request.clone()).await?;
         let actions = std::mem::take(&mut *rpc.0.lock().unwrap());
-        let reply = final_edit(&actions, &request,
-            language.text("progress_apt_install", "Installing plugins…"))?;
+        let reply = final_edit(
+            &actions,
+            &request,
+            language.text("progress_apt_install", "Installing plugins…"),
+        )?;
         assert!(reply.contains("-apt install <name>"));
         assert!(!reply.contains("modify:") && !reply.contains("pyro:"));
     }
@@ -480,7 +510,13 @@ async fn reply_install_preserves_document_identity_both_legacy_sdks_and_activati
         (MODIFY, None, "private_modify", Some("modify"), false),
         (PYRO, None, "private_pyro", Some("pyro"), true),
         (BROKEN, None, "broken", None, false),
-        (MODIFY, Some(MODIFY), "private_modify", Some("modify"), false),
+        (
+            MODIFY,
+            Some(MODIFY),
+            "private_modify",
+            Some("modify"),
+            false,
+        ),
         (PYRO, Some(PYRO), "private_pyro", Some("pyro"), false),
         (MODIFY, Some(PYRO), "private_modify", Some("modify"), false),
         (BROKEN, Some(BROKEN), "broken", None, false),
@@ -499,8 +535,11 @@ async fn reply_install_preserves_document_identity_both_legacy_sdks_and_activati
         let language = runtime.builtins.services().language()?;
         runtime.dispatch(event.clone()).await?;
         let actions = rpc.actions.lock().unwrap().clone();
-        let reply = final_edit(&actions, &event,
-            language.text("progress_apt_check", "Checking plugin…"))?;
+        let reply = final_edit(
+            &actions,
+            &event,
+            language.text("progress_apt_check", "Checking plugin…"),
+        )?;
         let extension = dir.path().join("plugins").join(&filename);
         if let Some(dialect) = expected_sdk {
             assert_eq!(fs::read(&extension)?, bytes);
@@ -508,8 +547,13 @@ async fn reply_install_preserves_document_identity_both_legacy_sdks_and_activati
             assert!(registered
                 .iter()
                 .any(|r| r["plugin"] == name && r["dialect"] == dialect));
-            assert!(reply.contains(&format!("{name} {}", language.text("apt_installed", "installed"))),
-                "{reply}");
+            assert!(
+                reply.contains(&format!(
+                    "{name} {}",
+                    language.text("apt_installed", "installed")
+                )),
+                "{reply}"
+            );
         } else {
             assert!(!extension.exists());
             assert!(!local_apt::managed_names(dir.path())?.contains(name));
@@ -581,8 +625,13 @@ async fn catalog_backend_follows_verified_python_not_source_label_in_every_insta
         runtime.dispatch(command.clone()).await?;
         let actions = std::mem::take(&mut *rpc.actions.lock().unwrap());
         let reply = final_edit(&actions, &command, install_progress)?;
-        assert!(reply.contains(&format!("{}: {name}", language.text("apt_install_success", "Installed"))),
-            "{reply}");
+        assert!(
+            reply.contains(&format!(
+                "{}: {name}",
+                language.text("apt_install_success", "Installed")
+            )),
+            "{reply}"
+        );
     }
     issue_free().await;
     assert!(!root.join("packages").exists());
@@ -607,8 +656,13 @@ async fn catalog_backend_follows_verified_python_not_source_label_in_every_insta
     {
         let actions = std::mem::take(&mut *rpc.actions.lock().unwrap());
         let reply = final_edit(&actions, &update, update_progress)?;
-        assert!(reply.contains(&format!("{}: catalog_modify", language.text("apt_updated", "Updated"))),
-            "{reply}");
+        assert!(
+            reply.contains(&format!(
+                "{}: catalog_modify",
+                language.text("apt_updated", "Updated")
+            )),
+            "{reply}"
+        );
     }
     let (installed, original_bytes) = catalog.installed_file("catalog_modify").await?;
     assert_eq!(
@@ -626,7 +680,10 @@ async fn catalog_backend_follows_verified_python_not_source_label_in_every_insta
     {
         let actions = std::mem::take(&mut *rpc.actions.lock().unwrap());
         let reply = final_edit(&actions, &update, update_progress)?;
-        assert_eq!(reply, "Plugin update rolled back after a load error. Previous plugin files were restored.");
+        assert_eq!(
+            reply,
+            "Plugin update rolled back after a load error. Previous plugin files were restored."
+        );
     }
     let (rolled_back, rolled_back_bytes) = catalog.installed_file("catalog_modify").await?;
     assert_eq!(rolled_back, installed);
@@ -643,19 +700,29 @@ async fn catalog_backend_follows_verified_python_not_source_label_in_every_insta
     runtime.dispatch(attachment.clone()).await?;
     {
         let actions = std::mem::take(&mut *rpc.actions.lock().unwrap());
-        let reply = final_edit(&actions, &attachment,
-            language.text("progress_apt_check", "Checking plugin…"))?;
-        assert!(reply.contains(&format!("catalog_modify {}", language.text("apt_installed", "installed"))),
-            "{reply}");
+        let reply = final_edit(
+            &actions,
+            &attachment,
+            language.text("progress_apt_check", "Checking plugin…"),
+        )?;
+        assert!(
+            reply.contains(&format!(
+                "catalog_modify {}",
+                language.text("apt_installed", "installed")
+            )),
+            "{reply}"
+        );
     }
     issue_free().await;
     let (replacement, contents) = catalog.installed_file("catalog_modify").await?;
     assert_eq!(contents, UNKNOWN);
     assert!(!replacement.installed && replacement.origin.unwrap().url.is_none());
     assert_eq!(replacement.dialect, Some(Dialect::Pyro));
-    assert!(runtime.registered().await.iter().any(|r| {
-        r["plugin"] == "catalog_modify" && r["dialect"] == "pyro"
-    }));
+    assert!(runtime
+        .registered()
+        .await
+        .iter()
+        .any(|r| { r["plugin"] == "catalog_modify" && r["dialect"] == "pyro" }));
     assert!(catalog.installed_file("catalog_pyro").await?.0.installed);
     runtime.close_plugins().await?;
     server.abort();
@@ -670,7 +737,10 @@ async fn routed_checked_reply_installs_in_the_existing_legacy_worker() -> Result
     );
     let (dir, _base, server) = setup().await?;
     let instance = Instance::open(dir.path())?;
-    fs::write(dir.path().join("data/plugin_dialects.json"), r#"{"keep":"pyro"}"#)?;
+    fs::write(
+        dir.path().join("data/plugin_dialects.json"),
+        r#"{"keep":"pyro"}"#,
+    )?;
     fs::write(dir.path().join("plugins/keep.py"),
         "from pagermaid.listener import listener\n@listener(command='keep')\nasync def command(message): pass\n")?;
     let rpc = Arc::new(DocumentHost::new("private_unknown.py", UNKNOWN, false));
@@ -681,14 +751,29 @@ async fn routed_checked_reply_installs_in_the_existing_legacy_worker() -> Result
     let event = command_event(13, false);
     runtime.dispatch(event.clone()).await?;
     let after = runtime.generation().await?;
-    assert!(Arc::ptr_eq(&before.extensions,&after.extensions));
-    assert!(after.registrations.iter().any(|r|r["plugin"]=="private_unknown"&&r["dialect"]=="pyro"));
-    assert_eq!(fs::read(dir.path().join("plugins/private_unknown.py"))?,UNKNOWN);
+    assert!(Arc::ptr_eq(&before.extensions, &after.extensions));
+    assert!(after
+        .registrations
+        .iter()
+        .any(|r| r["plugin"] == "private_unknown" && r["dialect"] == "pyro"));
+    assert_eq!(
+        fs::read(dir.path().join("plugins/private_unknown.py"))?,
+        UNKNOWN
+    );
     let language = runtime.builtins.services().language()?;
     let actions = rpc.actions.lock().unwrap().clone();
-    let reply = final_edit(&actions, &event, language.text("progress_apt_check", "Checking plugin…"))?;
-    assert!(reply.contains(&format!("private_unknown {}", language.text("apt_installed", "installed"))),
-        "{reply}");
+    let reply = final_edit(
+        &actions,
+        &event,
+        language.text("progress_apt_check", "Checking plugin…"),
+    )?;
+    assert!(
+        reply.contains(&format!(
+            "private_unknown {}",
+            language.text("apt_installed", "installed")
+        )),
+        "{reply}"
+    );
     runtime.close_plugins().await?;
     server.abort();
     Ok(())
@@ -697,19 +782,27 @@ async fn routed_checked_reply_installs_in_the_existing_legacy_worker() -> Result
 #[tokio::test]
 async fn routed_slow_saved_reply_shows_checking_once_then_the_safe_result() -> Result<()> {
     let (dir, _base, server) = setup().await?;
-    let mut host = DocumentHost::new("private.py",b"exec(private_payload)\n",false);
+    let mut host = DocumentHost::new("private.py", b"exec(private_payload)\n", false);
     host.slow_download = true;
     let rpc = Arc::new(host);
-    let runtime = Runtime::open(Instance::open(dir.path())?,None,rpc.clone())?;
+    let runtime = Runtime::open(Instance::open(dir.path())?, None, rpc.clone())?;
     runtime.start_plugins().await?;
     let language = runtime.builtins.services().language()?;
-    runtime.dispatch(command_event(13,false)).await?;
+    runtime.dispatch(command_event(13, false)).await?;
     let actions = rpc.actions.lock().unwrap().clone();
-    let [checking, rejected] = actions.as_slice() else { bail!("expected one progress edit and one final edit") };
-    assert_eq!(checking.text,language.text("progress_apt_check","Checking plugin…"));
+    let [checking, rejected] = actions.as_slice() else {
+        bail!("expected one progress edit and one final edit")
+    };
+    assert_eq!(
+        checking.text,
+        language.text("progress_apt_check", "Checking plugin…")
+    );
     assert!(rejected.text.contains("high-risk"));
     for action in actions {
-        assert_eq!((action.op.as_str(),action.chat_id,action.message_id),("edit",42,Some(13)));
+        assert_eq!(
+            (action.op.as_str(), action.chat_id, action.message_id),
+            ("edit", 42, Some(13))
+        );
         assert!(!action.text.contains("private_payload"));
     }
     assert!(!dir.path().join("plugins/private.py").exists());
