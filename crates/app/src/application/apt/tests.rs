@@ -665,13 +665,13 @@ mod hot_unload;
 async fn routed_update_only_edits_progress_after_one_second_and_ignores_cosmetic_failure(
 ) -> Result<()> {
     use std::time::Duration;
-    struct ProgressRpc(Mutex<Vec<Action>>);
+    struct ProgressRpc(Mutex<Vec<Action>>, std::sync::atomic::AtomicBool);
     #[async_trait]
     impl Transport for ProgressRpc {
         async fn invoke(&self, action: Action) -> Result<Value> {
-            let progress = action.text == "Updating plugins…";
+            let fail_first = self.1.swap(false, std::sync::atomic::Ordering::SeqCst);
             self.0.lock().unwrap().push(action);
-            if progress {
+            if fail_first {
                 bail!("cosmetic edit failed");
             }
             Ok(Value::Null)
@@ -682,8 +682,9 @@ async fn routed_update_only_edits_progress_after_one_second_and_ignores_cosmetic
     let (base, server) = serve(|_| Some(br#"{"list":[]}"#.to_vec())).await?;
     fs::write(root.path().join("data/config.yml"), format!(
         "application_language: en\ngit_source: '{base}/modify/'\nplugin_sources:\n  pyro: '{base}/pyro/'\n  modify: '{base}/modify/'\n"))?;
-    let rpc = Arc::new(ProgressRpc(Mutex::new(Vec::new())));
+    let rpc = Arc::new(ProgressRpc(Mutex::new(Vec::new()), true.into()));
     let runtime = Runtime::open(instance, None, rpc.clone())?;
+    let lang = runtime.builtins.services().language()?;
     runtime.start_plugins().await?;
 
     // Keep the package operation queued on its existing lock: the notice must
@@ -703,12 +704,15 @@ async fn routed_update_only_edits_progress_after_one_second_and_ignores_cosmetic
     })
     .await?;
     assert_eq!(rpc.0.lock().unwrap().len(), 1);
-    assert_eq!(rpc.0.lock().unwrap()[0].text, "Updating plugins…");
+    assert!(!rpc.0.lock().unwrap()[0].text.trim().is_empty());
     drop(guard);
     pending.await??;
     let edits = rpc.0.lock().unwrap().clone();
     assert_eq!(edits.len(), 2);
     assert_ne!(edits[1].text, edits[0].text);
+    let no_plugins = lang.text("apt_why_not_install_a_plugin", "");
+    assert!(!no_plugins.trim().is_empty());
+    assert_eq!(edits[1].text, no_plugins);
     for action in edits {
         assert_eq!(
             (action.op.as_str(), action.chat_id, action.message_id),

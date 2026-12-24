@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure packaged RustMaid chat help and selected read-only edits offline (Python 3.10+)."""
+"""Measure packaged RustMaid chat help and selected read-only edits offline (Python 3.10+ and PyYAML)."""
 
 import argparse
 import hashlib
@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+
+import yaml
 
 
 # Literal @listener(command=...) names from pagermaid/modules at these revisions.
@@ -23,23 +25,53 @@ MODIFY = PYRO | {"bio", "connection", "name", "pfp", "rmpfp", "username"}
 MOVED = {"apt_source": "source"}
 ROOTS = (MODIFY - MOVED.keys()) | {"prefix"}
 
-NO_ARGUMENTS = """
-    status ping id sysinfo stats connection pingdc backup recovery restart send_log pfp del prune
-""".split()
-ARGUMENTS = dict.fromkeys(NO_ARGUMENTS, "") | {
-    "reload": "[插件名]", "update": "[true|debug]", "time": "[地区或时区]", "re": "[次数]",
-    "selfprune": "[数量]", "yourprune": "<数量>",
-    "profile": "[用户名或 ID]", "block": "[用户名或 ID]", "unblock": "[用户名或 ID]",
-    "log": "[文字]", "uslog": "[文字]",
-}
-SAMPLES = (",status", ",status health", ",time", ",id", ",sysinfo", ",apt", ",apt status",
-           ",lang", ",prefix", ",ping")
+NO_ARGUMENTS = "status ping id sysinfo stats connection pingdc backup recovery restart send_log pfp del prune".split()
+
+# Translator-owned labels come from the checked-in catalogue. Argument *kinds*
+# and literal machine tokens are independently checked here and by real commands.
+ARG_KEYS = {name: f"{name}_parameters" for name in
+            ("reload", "time", "re", "selfprune", "yourprune", "log", "username", "bio",
+             "name", "lang", "help", "sh", "eval", "prefix", "alias")}
+ARG_KEYS.update(help_raw="help_parameters", uslog="log_parameters",
+                **dict.fromkeys(("profile", "block", "unblock"), "user_target_parameters"))
+OPTIONAL = "reload time re selfprune log uslog username bio lang help help_raw profile block unblock".split()
+LABEL_KEYS = """use_method need_permission status_hint status_uptime status_uptime_under_day
+    time_time arg_error id_chat id_sender id_message id_topic status_platform apt_name apt_plugin_list
+    apt_no_running_plugins apt_no_disabled_plugins apt_no_load_failed_plugins lang_current_lang
+    lang_all_lang pfp_des del_des prune_des""".split()
+LOCALES = ("en", "ja", "zh-cn", "zh-tw")
+CLOCK = {",time": "+0800", ",time -7": "-0700", ",time +8": "+0800",
+         ",time Asia/Kathmandu": "+0545", ",time CN": "+0800"}
+SAMPLES = (",status", ",status health", *CLOCK, ",time Not/A/Zone", ",id", ",sysinfo",
+           ",apt", ",apt status", ",lang", ",prefix", ",ping")
 CHAT, SENDER, TOPIC = -1000000000901, 101, 17
 
 
 def check(condition, message):
     if not condition:
         raise SystemExit(message)
+
+
+def validate_catalog(code, data):
+    check(isinstance(data, dict), f"{code}: expected a catalogue mapping")
+    for key in sorted({*ARG_KEYS.values(), *LABEL_KEYS}):
+        value = data.get(key)
+        check(isinstance(value, str) and value.strip(), f"{code}: missing/empty {key}")
+    for name in (*OPTIONAL, "yourprune"):
+        value = data[ARG_KEYS[name]]
+        pattern = r"<[^<>\n]+>" if name == "yourprune" else r"\[[^\[\]\n]+\]"
+        check(re.fullmatch(pattern, value) and value[1:-1].strip(),
+              f"{code}: {name} argument must be {'required' if name == 'yourprune' else 'optional'}")
+
+
+def catalogs():
+    root = Path(__file__).resolve().parents[1] / "languages/built-in"
+    result = {}
+    for code in LOCALES:
+        data = yaml.safe_load((root / f"{code}.yml").read_text(encoding="utf-8"))
+        validate_catalog(code, data)
+        result[code] = data
+    return result
 
 
 def registrations(report):
@@ -63,13 +95,15 @@ def replay(run, commands):
         for i, cmd in enumerate(commands, 11)
     ]
     steps = []
+    intermediate = set()
     for event in events:
         edit = {"op": "edit", "chat_id": CHAT, "message_id": event["id"]}
         if event["text"] == ",ping":
+            intermediate.add(len(steps) + 1)
             steps.extend([
                 {"expect": {"op": "raw", "chat_id": CHAT, "extra": {"tl": "7He+egAAAAAAAAAA"}},
                  "value": {"tl": "xXN3NBAAAAAAAAAAAAAAAAAAAAA="}},
-                {"expect": {**edit, "text": "Pong!"}},
+                {"expect": {**edit, "extra": {"topic_id": TOPIC}}},
             ])
         steps.append({"expect": edit})
     with tempfile.TemporaryDirectory() as tmp:
@@ -80,8 +114,11 @@ def replay(run, commands):
     records = output.splitlines()
     check(len(records) == len(steps), "Incorrect number of outbound actions")
     # The checked transcript already verifies the typed ping and first edit.
-    lines = [line for step, line in zip(steps, records, strict=True)
-             if step["expect"]["op"] == "edit" and "text" not in step["expect"]]
+    for i in intermediate:
+        action = json.loads(records[i])["action"]
+        check(action["text"].strip() and action["extra"]["topic_id"] == TOPIC, ",ping: missing progress edit")
+    lines = [line for i, (step, line) in enumerate(zip(steps, records, strict=True))
+             if step["expect"]["op"] == "edit" and i not in intermediate]
     edits = {}
     for event, line in zip(events, lines, strict=True):
         cmd = event["text"]
@@ -111,28 +148,31 @@ def spans(cmd, action, fragments, *, exact=True):
     check(matches, f"{cmd}: incorrect UTF-16 entity ranges or styles")
 
 
-def measure_help(name, row, action):
+def measure_help(name, row, action, tr):
     cmd = f",help {name}"
     lines = action["text"].split("\n", 2)
-    label, separator, usage = lines[0].partition(" ")
+    label, required = tr["use_method"] + ":", tr["need_permission"] + ":"
+    usage = lines[0].removeprefix(label + " ")
     permission = row.get("permission") or ("system." if row.get("need_admin") else "modules.") + name
-    check(separator and label == "使用方法:" and len(lines) >= 2 and lines[1] == f"所需权限: {permission}",
+    check(usage != lines[0] and len(lines) >= 2 and lines[1] == f"{required} {permission}",
           f"{cmd}: missing visible usage or incorrect permission")
     spelling, _, args = usage.partition(" ")
     check(spelling == f",{name}" and usage == usage.strip(), f"{cmd}: wrong command in {usage!r}")
-    if name in ARGUMENTS:
-        check(args == ARGUMENTS[name], f"{cmd}: expected arguments {ARGUMENTS[name]!r}, got {args!r}")
+    if name in NO_ARGUMENTS:
+        check(not args, f"{cmd}: unexpected arguments {args!r}")
+    elif name in ARG_KEYS:
+        check(args == tr[ARG_KEYS[name]], f"{cmd}: usage differs from {ARG_KEYS[name]}")
+    elif name == "update":
+        check(args == "[true|debug]", f"{cmd}: missing supported update options")
     if name in ("pfp", "del", "prune"):
-        check(len(lines) == 3 and "回复" in lines[2], f"{cmd}: missing reply instruction in description")
+        check(len(lines) == 3 and lines[2] == tr[f"{name}_des"], f"{cmd}: missing reply instruction in description")
     if name == "apt":
         options = re.fullmatch(r"\[([a-z]+(?:\|[a-z]+)*)\]", args)
-        check(options and set(MOVED.values()) <= set(options[1].split("|")) and "reload" not in options[1].split("|"),
+        check(options and {"install", "update", "remove", "source", "status"} <= set(options[1].split("|")) and "reload" not in options[1].split("|"),
               f"{cmd}: expected optional subcommands without a global required name, got {usage!r}")
-    if name == "status":
-        check("health" not in action["text"].casefold(), f"{cmd}: obsolete health argument")
     extra = action["extra"]
     check(extra.get("no_webpage") is True, f"{cmd}: link preview enabled")
-    spans(cmd, action, [("bold", label), ("code", usage), ("bold", "所需权限:"), ("code", permission)])
+    spans(cmd, action, [("bold", label), ("code", usage), ("bold", required), ("code", permission)])
     return {
         "usage": usage, "permission": permission, "entities": extra["entities"],
         "no_webpage": extra["no_webpage"], "op": action["op"], "chat_id": action["chat_id"],
@@ -140,32 +180,38 @@ def measure_help(name, row, action):
     }
 
 
-def check_samples(edits, help_pages):
+def check_samples(edits, help_pages, tr):
     overviews = []
     for cmd in (",status", ",status health"):
         status = edits[cmd]
-        check("运行时间: 不足1天" in status["text"].splitlines(), f"{cmd}: incorrect first-day uptime")
-        spans(cmd, status, [("bold", "RustMaid 运行状态"), ("code", "不足1天")], exact=False)
+        check(f"{tr['status_uptime']}: {tr['status_uptime_under_day']}" in status["text"].splitlines(), f"{cmd}: incorrect first-day uptime")
+        spans(cmd, status, [("bold", tr["status_hint"]), ("code", tr["status_uptime_under_day"])], exact=False)
         # CPU, RAM and swap samples can change between the two messages.
         overviews.append(re.sub(r"\d+(?:\.\d+)?%|—", "<sample>", status["text"]))
     check(overviews[0] == overviews[1], ",status health: differs from the regular status overview")
 
-    heading, _, stamp = edits[",time"]["text"].partition("\n")
-    check(heading.endswith("时间：") and re.match(r"📅 \d{4}-\d{2}-\d{2} ", stamp), ",time: missing timestamp")
-    ids = [("Chat", CHAT), ("Sender", SENDER), ("Message", edits[",id"]["message_id"]), ("Topic", TOPIC)]
+    for cmd, offset in CLOCK.items():
+        heading, _, stamp = edits[cmd]["text"].partition("\n")
+        check(tr["time_time"] in heading and re.fullmatch(
+            r"📅 \d{4}-\d{2}-\d{2} \d{2}:\d{2} " + re.escape(offset), stamp),
+            f"{cmd}: wrong time format or UTC offset: {stamp!r}")
+        spans(cmd, edits[cmd], [("bold", heading), ("code", stamp)])
+    check(edits[",time Not/A/Zone"]["text"] == tr["arg_error"], "invalid zone was not rejected")
+    ids = [("id_chat", CHAT), ("id_sender", SENDER), ("id_message", edits[",id"]["message_id"]), ("id_topic", TOPIC)]
     info = edits[",sysinfo"]["text"]
-    check("主机平台: " in info and "运行时间: " in info, ",sysinfo: missing platform or uptime")
+    for key in ("status_platform", "status_uptime"):
+        check(any(line.startswith(tr[key] + ": ") and line[len(tr[key]) + 2:].strip()
+                  for line in info.splitlines()), f",sysinfo: missing {key}")
     check(",prefix set" in edits[",prefix"]["text"], ",prefix: missing prefix usage")
-    check(re.fullmatch(r"Pong! [|] PING: [0-9.]+ ms [|] MSG: [0-9.]+ ms", edits[",ping"]["text"]),
+    check(re.search(r"\bPING: \d+(?:\.\d+)? ms \| MSG: \d+(?:\.\d+)? ms$", edits[",ping"]["text"]),
           ",ping: expected measured RPC and message latency")
     by_command = {
-        ",time": [("bold", heading), ("code", stamp)],
-        ",id": [part for label, value in ids for part in [("bold", label), ("code", str(value))]],
+        ",id": [part for label, value in ids for part in [("bold", tr[label]), ("code", str(value))]],
         ",sysinfo": [("code", info)],
-        ",apt": [("bold", "RustMaid 插件管理器"), ("code", help_pages["apt"]["usage"])],
-        ",apt status": [("bold", "插件列表"), ("code", "没有运行中的插件"), ("code", "没有关闭的插件"),
-                        ("code", "没有加载失败的插件")],
-        ",lang": [("bold", "当前语言是"), ("code", "zh-cn"), ("bold", "所有可用的语言有："),
+        ",apt": [("bold", tr["apt_name"]), ("code", help_pages["apt"]["usage"])],
+        ",apt status": [("bold", tr["apt_plugin_list"]), ("code", tr["apt_no_running_plugins"]), ("code", tr["apt_no_disabled_plugins"]),
+                        ("code", tr["apt_no_load_failed_plugins"])],
+        ",lang": [("bold", tr["lang_current_lang"]), ("code", "zh-cn"), ("bold", tr["lang_all_lang"]),
                   *(("code", lang) for lang in ("en", "ja", "zh-cn", "zh-tw"))],
         ",prefix": [], ",ping": [],
     }
@@ -173,13 +219,13 @@ def check_samples(edits, help_pages):
         spans(cmd, edits[cmd], fragments)
 
 
-def measure(program):
+def measure(program, tr):
     # Exercise a supplementary character in an actual UTF-16 span from the clock.
     account_env = {"API_ID", "API_HASH", "BOT_TOKEN", "PHONE_NUMBER", "STRING_SESSION",
                    "WEB_LOGIN", "QRCODE_LOGIN", "WEB_SECRET_KEY"}
     env = {k: v for k, v in os.environ.items()
            if k not in account_env and not k.startswith(("PGM_", "PAGERMAID_", "RUSTMAID_", "TELEGRAM_"))}
-    env.update(PGM_LANGUAGE="zh-cn", PGM_DATE_FORM="📅 %Y-%m-%d", WEB_ENABLE="false")
+    env.update(PGM_LANGUAGE="zh-cn", PGM_DATE_FORM="📅 %Y-%m-%d", PGM_TIME_FORM="%H:%M %z", PGM_REGION="CN", WEB_ENABLE="false")
     with tempfile.TemporaryDirectory(prefix="rustmaid-chat-") as root:
         def run(*args, stdin=""):
             return subprocess.run([program, "--root", root, *args], cwd=root, env=env, input=stdin,
@@ -189,8 +235,8 @@ def measure(program):
         roots = registrations(json.loads(run("apt", "status", "--json")))
         names = sorted(roots)
         edits = replay(run, [*(f",help {name}" for name in names), *SAMPLES])
-        help_pages = {name: measure_help(name, roots[name], edits[f",help {name}"]) for name in names}
-        check_samples(edits, help_pages)
+        help_pages = {name: measure_help(name, roots[name], edits[f",help {name}"], tr) for name in names}
+        check_samples(edits, help_pages, tr)
 
     # Only help metadata and the names of successful probes leave the temporary instance.
     return {
@@ -214,7 +260,7 @@ def main():
     program = args.program.resolve(strict=True)
     if args.report:
         check(args.report.resolve() != program, "The report path points to the executable")
-    report = measure(program)
+    report = measure(program, catalogs()["zh-cn"])
     if args.report:
         digest = hashlib.sha256()
         with program.open("rb") as executable:

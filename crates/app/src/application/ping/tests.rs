@@ -21,7 +21,11 @@ impl Transport for Script {
     }
     async fn invoke_as_owner(&self, owner: i64, a: Action) -> Result<Value> {
         ensure!(owner == 42, "wrong account");
-        self.seen.lock().unwrap().push(a.clone());
+        let call_number = {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(a.clone());
+            seen.len()
+        };
         if a.op == "raw" {
             assert_eq!(
                 a.extra["tl"],
@@ -39,7 +43,8 @@ impl Transport for Script {
             });
             return Ok(json!({"tl":STANDARD.encode(pong.to_bytes())}));
         }
-        if a.text == "Pong!" {
+        // The first message acknowledgement follows the raw MTProto probe.
+        if call_number == 2 && !self.fail_rpc {
             if self.fail_msg {
                 bail!("private failure details");
             }
@@ -76,11 +81,12 @@ async fn command_measures_two_full_telegram_round_trips() -> Result<()> {
         rows.iter().map(|r| r.op.as_str()).collect::<Vec<_>>(),
         ["raw", "edit", "edit"]
     );
-    assert_eq!(rows[1].text, "Pong!");
+    assert!(!rows[1].text.trim().is_empty());
     let txt = rows[2]
         .text
-        .strip_prefix("Pong! | PING: ")
+        .split_once("PING: ")
         .unwrap()
+        .1
         .strip_suffix(" ms")
         .unwrap();
     let (ping, msg) = txt.split_once(" ms | MSG: ").unwrap();
@@ -132,7 +138,7 @@ async fn failed_measurements_do_not_invent_numbers_or_reveal_errors() -> Result<
             fail_msg: !fail_rpc,
             ..Default::default()
         };
-        measure(&e, e.response("Pong!"), &tg, &Catalog::default()).await?;
+        measure(&e, e.response("Checking…"), &tg, &Catalog::default()).await?;
         let seen = tg.seen.lock().unwrap();
         let final_text = &seen.last().unwrap().text;
         assert!(!final_text.contains("private"));

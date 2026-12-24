@@ -101,12 +101,12 @@ cp -- utils/{configure,install,install-common}.sh utils/docker.md "$stage/utils/
 "$stage/bin/$program$suffix" --root "$work/check" init </dev/null
 cat >"$work/ping-rpc.ndjson" <<'EOF'
 {"expect":{"op":"raw","chat_id":23,"extra":{"tl":"7He+egAAAAAAAAAA"}},"value":{"tl":"xXN3NBAAAAAAAAAAAAAAAAAAAAA="}}
-{"expect":{"op":"edit","chat_id":23,"message_id":7,"text":"Pong!"}}
+{"expect":{"op":"edit","chat_id":23,"message_id":7}}
 {"expect":{"op":"edit","chat_id":23,"message_id":7}}
 EOF
 printf '%s\n' '{"id":7,"chat_id":23,"sender_id":1,"outgoing":true,"text":",ping"}' |
     "$stage/bin/$program$suffix" --root "$work/check" replay - --responses "$work/ping-rpc.ndjson" >"$work/actions"
-jq -es 'length == 3 and (.[2].action.text | test("^Pong! [|] PING: [0-9.]+ ms [|] MSG: [0-9.]+ ms$"))' "$work/actions" >/dev/null
+jq -es 'length == 3 and (.[1].action.text | length > 0) and (.[2].action.text | test("PING: [0-9]+([.][0-9]+)? ms [|] MSG: [0-9]+([.][0-9]+)? ms$"))' "$work/actions" >/dev/null
 
 # The worker is part of the same archive, built once for this interpreter ABI.
 python_path=${PYO3_PYTHON:-python3}

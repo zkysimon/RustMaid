@@ -31,6 +31,13 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Validate chat help contracts before the build matrix
+        run: |
+          if ! /usr/bin/python3 -I -c 'import yaml'; then
+            sudo apt-get update -qq
+            sudo apt-get install -y python3-yaml
+          fi
+          /usr/bin/python3 -I -B rust-tests/test-release-chat.py
       - name: Number this commit
         id: plan
         run: |
@@ -143,7 +150,7 @@ jobs:
           cargo test --locked --release -p pagermaid-services --lib --test native_commands --test localization --test services
           cargo test --locked --release -p pagermaid-user-commands --test offline
           cargo test --locked --release -p rustmaid --bin rustmaid -- \
-            application::apt::tests application::backup::tests application::status_tests \
+            application::apt::tests application::backup::tests application::ping::tests application::status_tests \
             application::sudo::tests application::system::tests application::update::tests \
             builtins::tests user_commands::tests
 
@@ -191,12 +198,12 @@ jobs:
           tar -xzf "dist/$ARCHIVE" -C "$payload"
 
           app="$payload/bin/rustmaid"
-          "$python" -I -B rust-tests/check-release-chat.py "$app" | tee -a "$GITHUB_STEP_SUMMARY"
 
           "$python" -I -m venv "$scratch/venv"
           pip_python="$scratch/venv/bin/python"
           "$pip_python" -I -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
             --require-hashes --find-links "$payload/legacy/wheels" -r "$payload/legacy/requirements.txt"
+          "$pip_python" -I -B rust-tests/check-release-chat.py "$app" | tee -a "$GITHUB_STEP_SUMMARY"
           export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
           VIRTUAL_ENV=$("$pip_python" -I -c 'import sys; print(sys.prefix)' | tr -d '\r')
           PYTHONHOME=$("$python" -I -c 'import sys; print(sys.base_prefix)' | tr -d '\r')
