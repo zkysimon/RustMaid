@@ -180,7 +180,7 @@ class MemorySampler:
                     status_samples_kib=self.status_samples)
 
 
-def replay(app, host, corpus, count, expected_handlers, sample_memory=False):
+def replay(app, host, corpus, count, sample_memory=False):
     with tempfile.TemporaryDirectory(prefix="managed-sdk-bench-") as tmp:
         root = Path(tmp)
         for directory in ("plugins", "data", "home"):
@@ -273,7 +273,7 @@ def replay(app, host, corpus, count, expected_handlers, sample_memory=False):
         assert raw_count == count, ("startup-hook raw RPC count", raw_count, count)
         assert set(edits) == set(range(1, count * 2 + 2)), ("missing final receipts", sorted(edits))
         times = []
-        final = f"Reloaded {expected_handlers} handlers."
+        final = "Reloaded all plugins."
         for i in range(1, count * 2 + 1, 2):
             assert len(edits[i]) == 1, ("ambiguous status", edits[i])
             assert_health(edits[i][0][1], set(corpus))
@@ -298,20 +298,21 @@ def main():
     p.add_argument("worker", type=Path, help="managed version worker executable")
     p.add_argument("--app", type=Path, help="compatible external app; default managed sibling rustmaid")
     p.add_argument("--samples", type=int, default=8, help="reloads; first omitted from median")
-    p.add_argument("--expected-handlers", type=int, default=150,
-                   help="expected exact confirmed handler count for the specified app snapshot")
+    # Keep old invocations accepted; validate actual plugin health rather than
+    # expecting a handler count in the visible success confirmation.
+    p.add_argument("--expected-handlers", type=int, help=argparse.SUPPRESS)
     p.add_argument("--sample-memory", action="store_true",
                    help="optional approx. Linux PSS/RSS; may perturb latency measurements")
     a = p.parse_args()
     assert os.environ.get("RUSTMAID_OFFLINE_SANDBOX") == "1", (
         "run inside an independently network-disabled filesystem sandbox")
-    assert 2 <= a.samples <= 30 and a.expected_handlers > 0
+    assert 2 <= a.samples <= 30
     worker = managed_worker(a.worker)
     app = (a.app or worker.with_name("rustmaid")).resolve(strict=True)
     assert app.is_file() and os.access(app, os.X_OK), app
     sources = verified_corpus(a.corpus.resolve(strict=True))
     identity = (sha(app), sha(worker))
-    result = replay(app, worker, sources, a.samples, a.expected_handlers, a.sample_memory)
+    result = replay(app, worker, sources, a.samples, a.sample_memory)
     assert identity == (sha(app), sha(worker)), "benchmark executables changed during replay"
     print(json.dumps(dict(app_sha256=identity[0], worker_sha256=identity[1],
                           corpus_sha256=CORPUS_SHA256, managed_commit=worker.parent.parent.name,

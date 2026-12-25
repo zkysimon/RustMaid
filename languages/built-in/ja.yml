@@ -360,7 +360,7 @@ apt_update_rollback: "プラグインの読み込みに失敗したため更新�
 # Reload and progress
 reload_des: "すべてのプラグイン、または指定したプラグインを再読み込みします。"
 reload_parameters: "[プラグイン名]"
-reload_all_success: "すべてのプラグインを再読み込みしました（{count} ハンドラー）。"
+reload_all_success: "すべてのプラグインを再読み込みしました。"
 reload_one_success: "再読み込みしたプラグイン："
 reload_full_fallback: "個別再読み込みに対応していないため、すべて再読み込みしました："
 reload_failed: "プラグインを再読み込みできませんでした。"

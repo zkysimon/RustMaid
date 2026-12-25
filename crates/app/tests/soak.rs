@@ -96,7 +96,7 @@ fn thirty_thousand_updates_across_python_plugin_generations() -> Result<()> {
             }
             match id % 2500 {
                 500 => ensure!(
-                    text.starts_with("Reloaded "),
+                    text == "Reloaded all plugins.",
                     "reload did not finish: {text}"
                 ),
                 1000 => ensure!(

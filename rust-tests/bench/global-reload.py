@@ -92,8 +92,7 @@ async def loaded():
                 raise RuntimeError("unexpected actual callback order")
             mid = i * (n + 3) + 2
             reply = next((a["text"] for a in responses if a.get("message_id") == mid and
-                          a.get("text", "").startswith("Reloaded ") and
-                          a["text"].endswith(" handlers.")), None)
+                          a.get("text") == "Reloaded all plugins."), None)
             if reply is None:
                 raise RuntimeError("missing confirmed global reload, not timing a failure or progress edit")
             elapsed.append((int(block[1][1]) - int(block[0][1])) / 1_000_000)

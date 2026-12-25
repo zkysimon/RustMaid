@@ -360,7 +360,7 @@ apt_update_rollback: "插件載入失敗，已復原更新並還原原本的插�
 # Reload and progress
 reload_des: "重新載入所有插件，或指定一個已安裝的插件。"
 reload_parameters: "[插件名]"
-reload_all_success: "已重新載入所有插件（{count} 個處理器）。"
+reload_all_success: "已重新載入所有插件。"
 reload_one_success: "已重新載入插件："
 reload_full_fallback: "該插件不支援單獨重新載入，已重新載入所有插件："
 reload_failed: "無法重新載入所選插件。"

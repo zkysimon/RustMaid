@@ -765,8 +765,14 @@ impl Runtime {
             }
             return Err(error);
         }
-        let reply = format!("Reloaded {} handlers.", self.registered().await.len());
-        Ok(CallbackResult::handled(vec![event.response(reply)]))
+        let services = self.builtins.services().clone();
+        let language = tokio::task::spawn_blocking(move || services.language().unwrap_or_default())
+            .await
+            .unwrap_or_default();
+        let reply = language.text("reload_all_success", "Reloaded all plugins.");
+        Ok(CallbackResult::handled(vec![
+            event.response(reply.to_owned())
+        ]))
     }
 }
 

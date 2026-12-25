@@ -360,7 +360,7 @@ apt_update_rollback: "Plugin update rolled back after a load error. Previous plu
 # Reload and progress
 reload_des: "Reload all plugins, or reload one installed plugin."
 reload_parameters: "[name]"
-reload_all_success: "Reloaded {count} handlers."
+reload_all_success: "Reloaded all plugins."
 reload_one_success: "Reloaded plugin:"
 reload_full_fallback: "Reloaded all plugins because targeted reload is unavailable for:"
 reload_failed: "Could not reload the selected plugin."

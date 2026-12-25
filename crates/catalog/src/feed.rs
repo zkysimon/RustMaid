@@ -4,7 +4,9 @@ use anyhow::{anyhow, ensure, Context, Result};
 use reqwest::{Client, Response, StatusCode, Url};
 use serde::{Deserialize, Deserializer};
 
-use crate::{numeric, store::Inventory, valid_name, Dialect, LocalPlugin, Origin, RemotePlugin};
+use crate::{
+    numeric, store::Inventory, valid_name, Dialect, LocalPlugin, Origin, RemotePlugin, UpdateTarget,
+};
 
 pub const PYRO_SOURCE: &str = "https://v2.xtaolabs.com/";
 pub const MODIFY_SOURCE: &str = "https://v1.xtaolabs.com/";
@@ -321,21 +323,109 @@ pub(crate) struct Index {
     pub unavailable: Vec<CatalogSource>,
 }
 
+type Feeds = BTreeMap<usize, (CatalogSource, Result<Vec<Entry>>)>;
+
 impl Index {
-    pub async fn fetch(client: &Client, sources: &[CatalogSource]) -> Result<Self> {
-        let mut downloads = tokio::task::JoinSet::new();
-        for (position, source) in sources.iter().cloned().enumerate() {
+    fn start_feeds(
+        jobs: &mut tokio::task::JoinSet<(usize, CatalogSource, Result<Vec<Entry>>)>,
+        client: &Client,
+        sources: &[CatalogSource],
+        positions: impl IntoIterator<Item = usize>,
+    ) {
+        for position in positions {
+            let source = sources[position].clone();
             let client = client.clone();
-            downloads.spawn(async move {
+            jobs.spawn(async move {
                 let result = source.entries(&client).await;
                 (position, source, result)
             });
         }
-        let mut feeds = BTreeMap::new();
-        while let Some(result) = downloads.join_next().await {
+    }
+
+    async fn finish_feeds(
+        mut jobs: tokio::task::JoinSet<(usize, CatalogSource, Result<Vec<Entry>>)>,
+        mut feeds: Feeds,
+    ) -> Result<Self> {
+        while let Some(result) = jobs.join_next().await {
             let (position, source, entries) = result?;
             feeds.insert(position, (source, entries));
         }
+        Self::assemble(feeds)
+    }
+
+    pub async fn fetch(client: &Client, sources: &[CatalogSource]) -> Result<Self> {
+        let mut jobs = tokio::task::JoinSet::new();
+        Self::start_feeds(&mut jobs, client, sources, 0..sources.len());
+        Self::finish_feeds(jobs, Feeds::new()).await
+    }
+
+    pub async fn fetch_updates(
+        client: &Client,
+        sources: &[CatalogSource],
+        targets: &BTreeMap<String, UpdateTarget>,
+    ) -> Result<Self> {
+        let planned: BTreeSet<_> = sources
+            .iter()
+            .enumerate()
+            .filter_map(|(i, source)| {
+                targets
+                    .values()
+                    .any(|target| &target.source == source)
+                    .then_some(i)
+            })
+            .collect();
+        let remaining: Vec<_> = (0..sources.len())
+            .filter(|i| !planned.contains(i))
+            .collect();
+        let mut jobs = tokio::task::JoinSet::new();
+        Self::start_feeds(&mut jobs, client, sources, planned.iter().copied());
+        if remaining.is_empty() || targets.values().all(|t| t.exact) {
+            return Self::finish_feeds(jobs, Feeds::new()).await;
+        }
+        // Version-only installs can usually be resolved by their first feed.
+        // Start the other requests after a short grace interval if that feed is
+        // slow, so fallback cannot stack two full HTTP timeouts. Once all
+        // planned sources establish the necessary rows, drop the other jobs;
+        // unlike missing-row fallback, their results cannot change selection.
+        let grace = tokio::time::sleep(std::time::Duration::from_millis(250));
+        tokio::pin!(grace);
+        let mut pending = planned.len();
+        let mut fallback_started = false;
+        let mut need_full = false;
+        let mut feeds = Feeds::new();
+        while pending != 0 {
+            tokio::select! {
+                result = jobs.join_next() => {
+                    let (position, source, entries) = result.context("missing update feed job")??;
+                    if planned.contains(&position) {
+                        pending -= 1;
+                        need_full |= targets.iter().any(|(name, target)| {
+                            !target.exact && target.source == source
+                                && !entries.as_ref().is_ok_and(|entries|
+                                    entries.iter().any(|entry| &entry.row.name == name))
+                        });
+                    }
+                    feeds.insert(position, (source, entries));
+                }
+                _ = &mut grace, if !fallback_started => {
+                    Self::start_feeds(&mut jobs, client, sources, remaining.iter().copied());
+                    fallback_started = true;
+                }
+            }
+            if need_full {
+                if !fallback_started {
+                    Self::start_feeds(&mut jobs, client, sources, remaining.iter().copied());
+                }
+                return Self::finish_feeds(jobs, feeds).await;
+            }
+        }
+        feeds.retain(|i, _| planned.contains(i));
+        drop(jobs);
+        Self::assemble(feeds)
+    }
+
+    fn assemble(feeds: Feeds) -> Result<Self> {
+        let source_count = feeds.len();
         let mut index = Self {
             groups: BTreeMap::new(),
             order: Vec::new(),
@@ -361,7 +451,7 @@ impl Index {
                 }
             }
         }
-        if index.unavailable.len() == sources.len() {
+        if index.unavailable.len() == source_count {
             return Err(first_error.unwrap_or_else(|| anyhow!("no catalog feeds are configured")));
         }
         Ok(index)

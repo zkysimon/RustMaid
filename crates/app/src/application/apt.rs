@@ -690,11 +690,7 @@ impl Apt<'_> {
         let result = match (handler, args) {
             ("reload", []) => {
                 self.runtime.reload_all_command_locked().await?;
-                self.text("reload_all_success", "Reloaded {count} handlers.")
-                    .replace(
-                        "{count}",
-                        &self.runtime.registered().await.len().to_string(),
-                    )
+                self.text("reload_all_success", "Reloaded all plugins.")
                     .into()
             }
             ("reload", [name]) => match self.runtime.reload_named_locked(name).await {
@@ -1185,17 +1181,20 @@ impl Apt<'_> {
                 failed.join(", ")
             ));
         }
-        if !current.is_empty() {
-            if update && installed.is_empty() && failed.is_empty() {
+        if update {
+            // A successful update reports only the changes that were actually
+            // activated. An entirely current batch has one short receipt.
+            if installed.is_empty() && !current.is_empty() {
                 text.push("\n");
                 self.push_no_updates(&mut text);
-            } else {
-                text.push(&format!(
-                    "\n{} {}",
-                    self.text("apt_no_update", "Already current:"),
-                    current.join(", ")
-                ));
             }
+        } else if !current.is_empty() {
+            // Keep the existing install receipt for already installed packages.
+            text.push(&format!(
+                "\n{} {}",
+                self.text("apt_no_update", "Already current:"),
+                current.join(", ")
+            ));
         }
         Ok(text)
     }

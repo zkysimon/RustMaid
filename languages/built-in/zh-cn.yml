@@ -360,7 +360,7 @@ apt_update_rollback: "插件加载失败，已撤销更新并恢复原插件文�
 # Reload and progress
 reload_des: "重载所有插件，或指定一个已安装的插件。"
 reload_parameters: "[插件名]"
-reload_all_success: "已重载全部插件（{count} 个处理器）。"
+reload_all_success: "已重载全部插件。"
 reload_one_success: "已重载插件："
 reload_full_fallback: "该插件不支持单独重载，已重载所有插件："
 reload_failed: "无法重载所选插件。"

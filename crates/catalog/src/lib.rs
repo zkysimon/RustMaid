@@ -31,7 +31,7 @@ pub use attachment::CheckedAttachment;
 pub use feed::{CatalogSource, MODIFY_SOURCE, PYRO_SOURCE};
 use feed::{Entry, Index, Selection};
 pub use store::local_versions;
-use store::{Files, RestorePoint, Store};
+use store::{Files, RestorePoint, Snapshot, Store};
 
 /// User-facing install selects a package by name. Qualified selectors remain
 /// internal (for provenance) and work for existing package-management lookups.
@@ -116,12 +116,14 @@ pub struct Catalog {
     update_scope: Option<Arc<UpdateScope>>,
 }
 
-// An apt update has already picked its installed targets. When every target
-// has an explicit installed origin, unselected feeds cannot change resolution.
+// An apt update has already picked its installed targets. A recorded origin
+// is exact; a historical version-only install can use its highest-priority
+// matching feed if that feed actually contains the package.
 #[derive(Clone)]
 pub(crate) struct UpdateTarget {
     source: CatalogSource,
     version: Option<f64>,
+    exact: bool,
 }
 
 type Downloaded = std::result::Result<Vec<u8>, String>;
@@ -134,13 +136,25 @@ struct UpdateScope {
 }
 
 impl UpdateScope {
-    fn verify(&self, name: &str, origin: Option<&Origin>) -> Result<()> {
-        let source = origin.and_then(|o| CatalogSource::new(o.dialect, o.url.as_deref()?).ok());
+    fn verify(&self, snapshot: &Snapshot) -> Result<()> {
+        let origin = snapshot.origin()?;
+        let target = self.targets.get(&snapshot.name);
+        let source = origin
+            .as_ref()
+            .and_then(|o| CatalogSource::new(o.dialect, o.url.as_deref()?).ok());
         ensure!(
-            source.as_ref().is_some_and(|s| self
-                .targets
-                .get(name)
-                .is_some_and(|target| &target.source == s)),
+            target.is_some_and(|target| {
+                if target.exact {
+                    source.as_ref() == Some(&target.source)
+                } else {
+                    origin.as_ref().is_none_or(|o| o.url.is_none())
+                        && snapshot.local.as_ref().is_some_and(|local| {
+                            local.installed
+                                && local.dialect.or(snapshot.preference)
+                                    == Some(target.source.dialect)
+                        })
+                }
+            }),
             "installed catalog origin changed during update"
         );
         Ok(())
@@ -316,8 +330,9 @@ impl Catalog {
     }
 
     /// Use a command-local source index for an update whose targets all have
-    /// recorded, still-configured URL + dialect identities. Old version-only
-    /// installs retain full-index resolution (including unavailable-feed rules).
+    /// recorded, still-configured URL + dialect identities or have a known
+    /// legacy loader dialect. Missing legacy rows expand to full-index resolution
+    /// (including unavailable-feed rules) without fetching any source twice.
     /// Never persist a partial index as the normal browse/install index.
     pub async fn scope_updates(&self, selectors: &[&str]) -> Self {
         let Some(names) = selectors
@@ -332,7 +347,7 @@ impl Catalog {
         }
         let sources = self.inner.sources.clone();
         let Ok(Some(targets)) = self
-            .disk(move |files| files.exact_update_targets(&names, &sources))
+            .disk(move |files| files.planned_update_targets(&names, &sources))
             .await
         else {
             return self.clone();
@@ -389,6 +404,11 @@ impl Catalog {
             .targets
             .iter()
             .filter_map(|(name, target)| {
+                // Historical installations without a recorded URL can still use
+                // the normal stage path. Only exact origins are prefetched.
+                if !target.exact {
+                    return None;
+                }
                 let entry = index.entry_from(name, &target.source)?;
                 entry
                     .is_newer_version(target.version)
@@ -409,12 +429,7 @@ impl Catalog {
                         let Ok(snapshot) = files.snapshot(&entry.row.name) else {
                             return false;
                         };
-                        let Ok(origin) = snapshot.origin() else {
-                            return false;
-                        };
-                        validation_scope
-                            .verify(&snapshot.name, origin.as_ref())
-                            .is_ok()
+                        validation_scope.verify(&snapshot).is_ok()
                             && snapshot.check_contents().is_ok()
                             && snapshot
                                 .local
@@ -483,7 +498,10 @@ impl Catalog {
                     // a dead source must not trigger 28 identical 30s retries.
                     let fetch = async {
                         let client = self.remote_client().await?;
-                        anyhow::Ok(Arc::new(Index::fetch(&client, &scope.sources).await?))
+                        anyhow::Ok(Arc::new(
+                            Index::fetch_updates(&client, &self.inner.sources, &scope.targets)
+                                .await?,
+                        ))
                     };
                     fetch.await.map_err(|error| format!("{error:#}"))
                 })
@@ -541,7 +559,7 @@ impl Catalog {
             let snapshot = files.snapshot(&name)?;
             let origin = snapshot.origin()?;
             if let Some(scope) = scope {
-                scope.verify(&name, origin.as_ref())?;
+                scope.verify(&snapshot)?;
             }
             let local = snapshot.local.as_ref();
             let selection = Selection::new(
@@ -688,7 +706,7 @@ impl Catalog {
                 update,
                 "update-scoped catalog cannot install another source"
             );
-            scope.verify(&snapshot.name, origin.as_ref())?;
+            scope.verify(&snapshot)?;
         }
         let selection = Selection::new(
             snapshot.local.as_ref(),

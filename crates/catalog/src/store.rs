@@ -453,10 +453,10 @@ impl Files<'_> {
         self.inspect(name, &Manifests::read(self)?)
     }
 
-    /// Read installed source identities once without fetching code or reading
-    /// plugin bodies. If any selection is ambiguous, let ordinary resolution
-    /// make the decision rather than infer an origin from the current mirrors.
-    pub fn exact_update_targets(
+    /// Read installed source identities once; only infer the first dialect
+    /// candidate for a version-only install. Its source is not changed until
+    /// the usual resolution and publication transaction succeeds.
+    pub fn planned_update_targets(
         &self,
         names: &[String],
         configured: &[CatalogSource],
@@ -465,24 +465,41 @@ impl Files<'_> {
         let mut origins = BTreeMap::new();
         for name in names {
             let records = maps.records(name);
-            let Some(origin) = records.origin().ok().flatten() else {
-                return Ok(None);
-            };
-            let Some(source) = origin
-                .url
-                .as_deref()
-                .and_then(|url| CatalogSource::new(origin.dialect, url).ok())
-            else {
-                return Ok(None);
-            };
-            if records.version.is_none() || !configured.contains(&source) {
+            if records.version.is_none() {
                 return Ok(None);
             }
+            let origin = records.origin()?;
+            let (source, exact) = if let Some(origin) = origin.filter(|o| o.url.is_some()) {
+                let Some(source) = origin
+                    .url
+                    .as_deref()
+                    .and_then(|url| CatalogSource::new(origin.dialect, url).ok())
+                    .filter(|source| configured.contains(source))
+                else {
+                    return Ok(None);
+                };
+                (source, true)
+            } else {
+                let snapshot = self.inspect(name, &maps)?;
+                let Some(dialect) = snapshot
+                    .local
+                    .as_ref()
+                    .filter(|local| local.installed)
+                    .and_then(|local| local.dialect.or(snapshot.preference))
+                else {
+                    return Ok(None);
+                };
+                let Some(source) = configured.iter().find(|s| s.dialect == dialect) else {
+                    return Ok(None);
+                };
+                (source.clone(), false)
+            };
             origins.insert(
                 name.clone(),
                 UpdateTarget {
                     source,
                     version: records.version.as_ref().and_then(numeric),
+                    exact,
                 },
             );
         }

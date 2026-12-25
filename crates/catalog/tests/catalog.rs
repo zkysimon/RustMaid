@@ -844,7 +844,7 @@ async fn update_scope_reads_each_recorded_source_once_and_never_queries_unneeded
 }
 
 #[tokio::test]
-async fn update_scope_is_conservative_for_old_originless_installs() {
+async fn update_scope_uses_first_matching_feed_for_old_originless_installs() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let server = Fixture::new().await;
@@ -863,9 +863,111 @@ async fn update_scope_is_conservative_for_old_originless_installs() {
 
     let updates = server.manager(root).scope_updates(&["a", "older"]).await;
     assert!(updates.update("older").await.unwrap().is_some());
-    assert_eq!(server.count("/pyro/list.json"), 2);
+    assert_eq!(server.count("/pyro/list.json"), 1);
     assert_eq!(server.count("/modify/list.json"), 2);
     assert_eq!(server.count("/modify/older/main.py"), 1);
+}
+
+#[tokio::test]
+async fn originless_current_keeps_metadata_and_ignores_unrelated_slow_feed() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let server = Fixture::new().await;
+    let manager = server.manager(root);
+    fs::write(root.join("plugins/old.py"), b"from telethon import events").unwrap();
+    fs::write(root.join("plugins/version.json"), br#"{"old":1}"#).unwrap();
+    let before = tree(root);
+    server.feed("modify", vec![row("old", 1)]);
+    server.feed("pyro", vec![row("old", 99)]);
+    // Both primary and unrelated feeds blocked at first. The grace interval
+    // starts the missing candidates, but a valid preferred row means the
+    // unrelated feed cannot delay completion, even with its response pending.
+    let gate = Arc::new(Gate::default());
+    let other = Arc::new(Gate::default());
+    {
+        let mut routes = server.routes.lock().unwrap();
+        routes.get_mut("/modify/list.json").unwrap().gate = Some(gate.clone());
+        routes.get_mut("/pyro/list.json").unwrap().gate = Some(other.clone());
+    }
+    let updates = manager.scope_updates(&["old"]).await;
+    let update = tokio::spawn(async move { updates.update("old").await });
+    tokio::time::timeout(Duration::from_secs(3), gate.entered.notified())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), other.entered.notified())
+        .await
+        .unwrap();
+    gate.resume.notify_one();
+    assert!(tokio::time::timeout(Duration::from_secs(3), update)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .is_none());
+    assert_eq!(tree(root), before);
+    assert_eq!(server.count("/modify/list.json"), 1);
+    assert_eq!(server.count("/pyro/list.json"), 1);
+    assert_eq!(server.count("/modify/old/main.py"), 0);
+    assert_eq!(server.count("/pyro/old/main.py"), 0);
+    other.resume.notify_one();
+}
+
+#[tokio::test]
+async fn originless_missing_preferred_row_completes_index_without_refetching() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let server = Fixture::new().await;
+    server.feed("first", vec![row("unrelated", 3)]);
+    server.feed("mirror", vec![row("old", 2)]);
+    server.feed("pyro", vec![row("old", 99)]);
+    server.put("/mirror/old/main.py", 200, b"# updated");
+    let manager = Catalog::with_sources(
+        root,
+        [
+            CatalogSource::new(Dialect::Modify, &format!("{}/first", server.base)).unwrap(),
+            CatalogSource::new(Dialect::Pyro, &format!("{}/pyro", server.base)).unwrap(),
+            CatalogSource::new(Dialect::Modify, &format!("{}/mirror", server.base)).unwrap(),
+        ]
+        .to_vec(),
+    )
+    .unwrap();
+    fs::write(root.join("plugins/old.py"), b"from telethon import events").unwrap();
+    fs::write(root.join("plugins/version.json"), br#"{"old":1}"#).unwrap();
+    let updates = manager.scope_updates(&["old"]).await;
+    let offer = updates.lookup("old").await.unwrap().unwrap();
+    assert_eq!(offer.remote_source, format!("{}/mirror/", server.base));
+    assert!(updates.update("old").await.unwrap().is_some());
+    assert_eq!(server.count("/first/list.json"), 1);
+    assert_eq!(server.count("/mirror/list.json"), 1);
+    assert_eq!(server.count("/pyro/list.json"), 1);
+    assert_eq!(server.count("/mirror/old/main.py"), 1);
+    assert_eq!(server.count("/pyro/old/main.py"), 0);
+}
+
+#[tokio::test]
+async fn originless_scope_keeps_unavailable_feed_and_dialect_change_safety() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let server = Fixture::new().await;
+    let manager = server.manager(root);
+    fs::write(root.join("plugins/old.py"), b"from telethon import events").unwrap();
+    fs::write(root.join("plugins/version.json"), br#"{"old":1}"#).unwrap();
+    server.feed("pyro", vec![row("old", 99)]);
+    server.put("/modify/list.json", 503, b"unavailable");
+    let before = tree(root);
+    let scope = manager.scope_updates(&["old"]).await;
+    assert!(scope.lookup("old").await.unwrap().is_none());
+    assert!(scope.update("old").await.is_err());
+    assert_eq!(tree(root), before);
+    assert_eq!(server.count("/pyro/list.json"), 1);
+    assert_eq!(server.count("/modify/list.json"), 1);
+    server.feed("modify", vec![row("old", 2)]);
+    let changed = manager.scope_updates(&["old"]).await;
+    fs::write(root.join("plugins/old.py"), b"from pyrogram import Client").unwrap();
+    assert!(changed.lookup("old").await.is_err());
+    assert!(changed.update("old").await.is_err());
+    assert_eq!(server.count("/modify/old/main.py"), 0);
+    assert_eq!(server.count("/pyro/old/main.py"), 0);
 }
 
 #[tokio::test]

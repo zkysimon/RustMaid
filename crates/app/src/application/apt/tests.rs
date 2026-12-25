@@ -804,17 +804,32 @@ async fn routed_bulk_update_with_one_change_uses_only_the_installed_source() -> 
             }
         );
     }
-    assert!(rpc
-        .0
-        .lock()
-        .unwrap()
-        .last()
-        .unwrap()
-        .text
-        .contains("probe0"));
+    let language = runtime.builtins.services().language()?;
+    let receipt = rpc.0.lock().unwrap().last().unwrap().text.clone();
+    assert_eq!(
+        receipt.lines().last().unwrap(),
+        format!("{}: probe0", language.text("apt_updated", "Updated"))
+    );
+    assert!(!receipt.contains("probe1")); // 27 current packages are not listed.
+    assert_eq!(receipt.lines().count(), 2);
     requests.lock().unwrap().clear();
     runtime.dispatch(event(",apt update probe0")).await?;
     assert_eq!(*requests.lock().unwrap(), ["/modify/list.json"]);
+    let receipt = rpc.0.lock().unwrap().last().unwrap().text.clone();
+    let no_updates = language
+        .text(
+            "apt_loading_from_online_but_nothing_need_to_update",
+            "**All plugins are current.**",
+        )
+        .replace("**", "");
+    assert_eq!(receipt.lines().last().unwrap(), no_updates);
+    assert!(!receipt.contains("probe0"));
+    requests.lock().unwrap().clear();
+    runtime.dispatch(event(",apt update")).await?;
+    assert_eq!(*requests.lock().unwrap(), ["/modify/list.json"]);
+    let receipt = rpc.0.lock().unwrap().last().unwrap().text.clone();
+    assert_eq!(receipt.lines().last().unwrap(), no_updates);
+    assert!(!names.iter().any(|name| receipt.contains(name)));
     runtime.close_plugins().await?;
     server.abort();
     Ok(())
@@ -880,14 +895,16 @@ async fn routed_prefetched_batch_failure_rolls_back_every_file_and_retries_next_
             "/modify/probe_b/main.py"
         ]
     );
-    assert!(rpc
-        .0
-        .lock()
-        .unwrap()
+    let language = runtime.builtins.services().language()?;
+    let receipt = rpc.0.lock().unwrap().last().unwrap().text.clone();
+    assert!(receipt
+        .lines()
         .last()
         .unwrap()
-        .text
-        .contains("probe_b"));
+        .starts_with(language.text("apt_update_failed", "Update failed")));
+    assert!(receipt.contains("probe_b"));
+    assert!(!receipt.contains("probe_a")); // Successful staging was rolled back, not installed.
+    assert_eq!(receipt.lines().count(), 2);
 
     fail_b.store(false, Ordering::SeqCst);
     requests.lock().unwrap().clear();
@@ -896,6 +913,15 @@ async fn routed_prefetched_batch_failure_rolls_back_every_file_and_retries_next_
     assert_eq!(fs::read(&b)?, b"# next b\n");
     let versions: Value = serde_json::from_slice(&fs::read(&versions)?)?;
     assert_eq!(versions, json!({"probe_a":2.0,"probe_b":2.0}));
+    let receipt = rpc.0.lock().unwrap().last().unwrap().text.clone();
+    assert_eq!(
+        receipt.lines().last().unwrap(),
+        format!(
+            "{}: probe_a, probe_b",
+            language.text("apt_updated", "Updated")
+        )
+    );
+    assert_eq!(receipt.lines().count(), 2);
     let mut fetched = requests.lock().unwrap().clone();
     fetched.sort();
     assert_eq!(
@@ -908,5 +934,48 @@ async fn routed_prefetched_batch_failure_rolls_back_every_file_and_retries_next_
     );
     runtime.close_plugins().await?;
     server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn global_reload_receipt_keeps_the_localized_completion_without_handler_count() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let rpc = Arc::new(Mock::default());
+    let runtime = Runtime::open(Instance::open(root.path())?, None, rpc.clone())?;
+    runtime.start_plugins().await?;
+    let ev = event(",reload");
+    for (code, expected) in [
+        ("en", "Reloaded all plugins."),
+        ("zh-cn", "已重载全部插件。"),
+        ("zh-tw", "已重新載入所有插件。"),
+        ("ja", "すべてのプラグインを再読み込みしました。"),
+    ] {
+        let apt = Apt {
+            runtime: &runtime,
+            catalog: Catalog::new(root.path())?,
+            lang: Language::load(root.path(), Some(code)),
+            event: &ev,
+            prefix: ",",
+            spelling: "reload",
+        };
+        let receipt = apt
+            .command("reload", &[], false)
+            .await?
+            .expect("reload response");
+        assert_eq!(receipt.as_str(), expected, "{code}");
+    }
+    runtime.dispatch(ev).await?;
+    let language = runtime.builtins.services().language()?;
+    let actions = rpc.0.lock().unwrap();
+    let final_edit = actions.last().expect("final routed reload edit");
+    assert_eq!(
+        final_edit.text,
+        language.text("reload_all_success", "Reloaded all plugins.")
+    );
+    assert_eq!((final_edit.chat_id, final_edit.message_id), (-7, Some(13)));
+    assert_eq!(final_edit.extra["topic_id"], 2);
+    drop(actions);
+    runtime.close_plugins().await?;
     Ok(())
 }
