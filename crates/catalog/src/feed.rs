@@ -231,7 +231,11 @@ pub(crate) struct Entry {
 
 impl Entry {
     pub fn is_newer(&self, local: &LocalPlugin) -> bool {
-        matches!((local.version, self.row.version), (Some(old), Some(new)) if old != 0.0 && new != 0.0 && old < new)
+        self.is_newer_version(local.version)
+    }
+
+    pub fn is_newer_version(&self, version: Option<f64>) -> bool {
+        matches!((version, self.row.version), (Some(old), Some(new)) if old != 0.0 && new != 0.0 && old < new)
     }
 
     pub async fn download(&self, client: &Client) -> Result<Vec<u8>> {
@@ -365,6 +369,13 @@ impl Index {
 
     pub fn group(&self, name: &str) -> Option<&Group> {
         self.groups.get(name)
+    }
+
+    pub fn entry_from(&self, name: &str, source: &CatalogSource) -> Option<&Entry> {
+        self.group(name)?
+            .0
+            .iter()
+            .find(|entry| &entry.source == source)
     }
 
     pub fn describe(

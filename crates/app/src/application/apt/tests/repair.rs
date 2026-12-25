@@ -24,8 +24,21 @@ async fn chat_update(runtime: &Runtime, rpc: &Mock, id: i64, command: &str) -> R
     request.id = id.try_into()?;
     runtime.dispatch(request).await?;
     let mut actions = rpc.0.lock().unwrap();
-    assert_eq!(actions.len(), 1, "one reply per chat command");
-    Ok(actions.pop().unwrap().text)
+    // Slow generation replacement may send one delayed progress edit.
+    // The final edit must still replace the same command in the same topic.
+    assert!(matches!(actions.len(), 1 | 2));
+    for action in actions.iter() {
+        assert_eq!(
+            (action.op.as_str(), action.chat_id, action.message_id),
+            ("edit", -7, Some(id))
+        );
+        assert_eq!(action.extra["topic_id"], 2);
+        assert!(!action.text.trim().is_empty());
+    }
+    if actions.len() == 2 {
+        assert_ne!(actions[0].text, actions[1].text);
+    }
+    Ok(actions.drain(..).last().unwrap().text)
 }
 
 #[test]

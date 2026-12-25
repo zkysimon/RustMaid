@@ -29,7 +29,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 pub use attachment::CheckedAttachment;
 pub use feed::{CatalogSource, MODIFY_SOURCE, PYRO_SOURCE};
-use feed::{Index, Selection};
+use feed::{Entry, Index, Selection};
 pub use store::local_versions;
 use store::{Files, RestorePoint, Store};
 
@@ -113,6 +113,38 @@ pub struct RemotePlugin {
 #[derive(Clone)]
 pub struct Catalog {
     inner: Arc<Inner>,
+    update_scope: Option<Arc<UpdateScope>>,
+}
+
+// An apt update has already picked its installed targets. When every target
+// has an explicit installed origin, unselected feeds cannot change resolution.
+#[derive(Clone)]
+pub(crate) struct UpdateTarget {
+    source: CatalogSource,
+    version: Option<f64>,
+}
+
+type Downloaded = std::result::Result<Vec<u8>, String>;
+
+struct UpdateScope {
+    targets: BTreeMap<String, UpdateTarget>,
+    sources: Vec<CatalogSource>,
+    index: tokio::sync::OnceCell<std::result::Result<Arc<Index>, String>>,
+    downloads: Mutex<BTreeMap<String, Downloaded>>,
+}
+
+impl UpdateScope {
+    fn verify(&self, name: &str, origin: Option<&Origin>) -> Result<()> {
+        let source = origin.and_then(|o| CatalogSource::new(o.dialect, o.url.as_deref()?).ok());
+        ensure!(
+            source.as_ref().is_some_and(|s| self
+                .targets
+                .get(name)
+                .is_some_and(|target| &target.source == s)),
+            "installed catalog origin changed during update"
+        );
+        Ok(())
+    }
 }
 
 /// A catalog mutation and an instance-bound rollback token. For removal, `plugin`
@@ -258,6 +290,7 @@ impl Catalog {
                 files_lock,
                 index: AsyncMutex::new(None),
             }),
+            update_scope: None,
         })
     }
 
@@ -282,7 +315,184 @@ impl Catalog {
             .context("catalog HTTP client initialization failed")?
     }
 
+    /// Use a command-local source index for an update whose targets all have
+    /// recorded, still-configured URL + dialect identities. Old version-only
+    /// installs retain full-index resolution (including unavailable-feed rules).
+    /// Never persist a partial index as the normal browse/install index.
+    pub async fn scope_updates(&self, selectors: &[&str]) -> Self {
+        let Some(names) = selectors
+            .iter()
+            .map(|s| split_selector(s).ok().map(|(_, name)| name.to_owned()))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return self.clone();
+        };
+        if names.is_empty() {
+            return self.clone();
+        }
+        let sources = self.inner.sources.clone();
+        let Ok(Some(targets)) = self
+            .disk(move |files| files.exact_update_targets(&names, &sources))
+            .await
+        else {
+            return self.clone();
+        };
+        if selectors.iter().any(|selector| {
+            split_selector(selector)
+                .ok()
+                .is_some_and(|(dialect, name)| {
+                    dialect.is_some_and(|dialect| {
+                        targets
+                            .get(name)
+                            .is_none_or(|target| target.source.dialect != dialect)
+                    })
+                })
+        }) {
+            return self.clone();
+        }
+        let sources = self
+            .inner
+            .sources
+            .iter()
+            .filter(|source| targets.values().any(|target| &target.source == *source))
+            .cloned()
+            .collect();
+        Self {
+            inner: self.inner.clone(),
+            update_scope: Some(Arc::new(UpdateScope {
+                targets,
+                sources,
+                index: tokio::sync::OnceCell::new(),
+                downloads: Mutex::default(),
+            })),
+        }
+    }
+
+    /// For a batch with explicit installed origins, fetch only genuinely newer,
+    /// verified candidates in parallel. The resulting bytes are command-local;
+    /// staging still verifies the live files and publishes in the original order.
+    /// Unknown provenance, local distributions and singleton changes retain the
+    /// ordinary update path.
+    pub async fn prefetch_updates(&self) {
+        const PARALLEL: usize = 4;
+        const CACHE_LIMIT: usize = 32 * 1024 * 1024;
+        let Some(scope) = self.update_scope.clone() else {
+            return;
+        };
+        if scope.targets.len() < 2 {
+            return;
+        }
+        let Ok(index) = self.index(false).await else {
+            return;
+        };
+        let entries: Vec<_> = scope
+            .targets
+            .iter()
+            .filter_map(|(name, target)| {
+                let entry = index.entry_from(name, &target.source)?;
+                entry
+                    .is_newer_version(target.version)
+                    .then(|| entry.clone())
+            })
+            .collect();
+        // No-op and single-file updates must not incur a second inventory scan
+        // or a speculative download at all.
+        if entries.len() < 2 {
+            return;
+        }
+        let validation_scope = scope.clone();
+        let Ok(entries) = self
+            .disk(move |files| {
+                Ok(entries
+                    .into_iter()
+                    .filter(|entry| {
+                        let Ok(snapshot) = files.snapshot(&entry.row.name) else {
+                            return false;
+                        };
+                        let Ok(origin) = snapshot.origin() else {
+                            return false;
+                        };
+                        validation_scope
+                            .verify(&snapshot.name, origin.as_ref())
+                            .is_ok()
+                            && snapshot.check_contents().is_ok()
+                            && snapshot
+                                .local
+                                .as_ref()
+                                .is_some_and(|local| local.installed && entry.is_newer(local))
+                    })
+                    .collect::<Vec<_>>())
+            })
+            .await
+        else {
+            return;
+        };
+        if entries.len() < 2 {
+            return;
+        }
+        let Ok(client) = self.remote_client().await else {
+            return;
+        };
+        let mut todo = entries.into_iter();
+        let mut jobs = tokio::task::JoinSet::<(String, Downloaded)>::new();
+        let start = |jobs: &mut tokio::task::JoinSet<_>, entry: Entry| {
+            let client = client.clone();
+            jobs.spawn(async move {
+                let bytes = entry
+                    .download(&client)
+                    .await
+                    .map_err(|error| format!("{error:#}"));
+                (entry.row.name, bytes)
+            });
+        };
+        for entry in todo.by_ref().take(PARALLEL) {
+            start(&mut jobs, entry);
+        }
+        let mut cache = BTreeMap::new();
+        let mut retained = 0usize;
+        let mut full = false;
+        while let Some(result) = jobs.join_next().await {
+            if let Ok((name, bytes)) = result {
+                let size = bytes.as_ref().map_or(0, Vec::len);
+                if size <= CACHE_LIMIT - retained {
+                    retained += size;
+                    cache.insert(name, bytes);
+                } else {
+                    // Won't retain more than the bounded cache (plus the at most
+                    // PARALLEL bounded in-flight responses). Remaining bodies
+                    // follow the ordinary serial download path.
+                    full = true;
+                }
+            }
+            if !full && retained < CACHE_LIMIT {
+                if let Some(entry) = todo.next() {
+                    start(&mut jobs, entry);
+                }
+            }
+        }
+        *scope.downloads.lock().unwrap_or_else(|e| e.into_inner()) = cache;
+    }
+
     async fn index(&self, force: bool) -> Result<Arc<Index>> {
+        if let Some(scope) = &self.update_scope {
+            ensure!(!force, "cannot refresh an update-scoped catalog");
+            let result = scope
+                .index
+                .get_or_init(|| async {
+                    // Share both success and failure for this update command:
+                    // a dead source must not trigger 28 identical 30s retries.
+                    let fetch = async {
+                        let client = self.remote_client().await?;
+                        anyhow::Ok(Arc::new(Index::fetch(&client, &scope.sources).await?))
+                    };
+                    fetch.await.map_err(|error| format!("{error:#}"))
+                })
+                .await;
+            return result
+                .as_ref()
+                .map(Arc::clone)
+                .map_err(|error| anyhow!("{error}"));
+        }
         let mut cache = self.inner.index.lock().await;
         if let Some((at, index)) = cache.as_ref() {
             if !force && at.elapsed() < Duration::from_secs(15 * 60) {
@@ -323,12 +533,16 @@ impl Catalog {
         let (dialect, name) = split_selector(selector)?;
         let name = name.to_owned();
         let index = self.index(false).await?;
+        let scope = self.update_scope.clone();
         self.disk(move |files| {
             if index.group(&name).is_none() {
                 return Ok(None);
             }
             let snapshot = files.snapshot(&name)?;
             let origin = snapshot.origin()?;
+            if let Some(scope) = scope {
+                scope.verify(&name, origin.as_ref())?;
+            }
             let local = snapshot.local.as_ref();
             let selection = Selection::new(
                 local,
@@ -395,6 +609,14 @@ impl Catalog {
 
     /// Sources missing from the latest successful (possibly partial) index.
     pub async fn unavailable_sources(&self) -> Vec<CatalogSource> {
+        if let Some(scope) = &self.update_scope {
+            return scope
+                .index
+                .get()
+                .and_then(|r| r.as_ref().ok())
+                .map(|i| i.unavailable.clone())
+                .unwrap_or_else(|| scope.sources.clone());
+        }
         let cache = self.inner.index.lock().await;
         cache
             .as_ref()
@@ -461,6 +683,13 @@ impl Catalog {
             .group(&snapshot.name)
             .with_context(|| format!("plugin {selector:?} is unavailable"))?;
         let origin = snapshot.origin()?;
+        if let Some(scope) = &self.update_scope {
+            ensure!(
+                update,
+                "update-scoped catalog cannot install another source"
+            );
+            scope.verify(&snapshot.name, origin.as_ref())?;
+        }
         let selection = Selection::new(
             snapshot.local.as_ref(),
             origin.as_ref(),
@@ -495,8 +724,24 @@ impl Catalog {
             );
         }
         snapshot.check_contents()?;
-        let client = self.remote_client().await?;
-        let contents = entry.download(&client).await?;
+        let prefetched = if update {
+            self.update_scope.as_ref().and_then(|scope| {
+                scope
+                    .downloads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&snapshot.name)
+            })
+        } else {
+            None
+        };
+        let contents = match prefetched {
+            Some(bytes) => bytes.map_err(|error| anyhow!("{error}"))?,
+            None => {
+                let client = self.remote_client().await?;
+                entry.download(&client).await?
+            }
+        };
         ensure!(
             document.is_none_or(|expected| expected == contents),
             "attachment differs from the configured catalog package"

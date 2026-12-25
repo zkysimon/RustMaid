@@ -14,7 +14,7 @@ use crate::{
     legacy, numeric,
     settings::Settings,
     transaction::{read_file, Transaction},
-    valid_name, CatalogSource, Dialect, LocalPlugin, Origin,
+    valid_name, CatalogSource, Dialect, LocalPlugin, Origin, UpdateTarget,
 };
 
 pub(crate) struct Store {
@@ -451,6 +451,42 @@ impl Files<'_> {
 
     pub fn snapshot(&self, name: &str) -> Result<Snapshot> {
         self.inspect(name, &Manifests::read(self)?)
+    }
+
+    /// Read installed source identities once without fetching code or reading
+    /// plugin bodies. If any selection is ambiguous, let ordinary resolution
+    /// make the decision rather than infer an origin from the current mirrors.
+    pub fn exact_update_targets(
+        &self,
+        names: &[String],
+        configured: &[CatalogSource],
+    ) -> Result<Option<BTreeMap<String, UpdateTarget>>> {
+        let maps = Manifests::read(self)?;
+        let mut origins = BTreeMap::new();
+        for name in names {
+            let records = maps.records(name);
+            let Some(origin) = records.origin().ok().flatten() else {
+                return Ok(None);
+            };
+            let Some(source) = origin
+                .url
+                .as_deref()
+                .and_then(|url| CatalogSource::new(origin.dialect, url).ok())
+            else {
+                return Ok(None);
+            };
+            if records.version.is_none() || !configured.contains(&source) {
+                return Ok(None);
+            }
+            origins.insert(
+                name.clone(),
+                UpdateTarget {
+                    source,
+                    version: records.version.as_ref().and_then(numeric),
+                },
+            );
+        }
+        Ok(Some(origins))
     }
 
     /// Move one explicitly selected local Python file and all of its manifests together.

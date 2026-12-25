@@ -1101,6 +1101,20 @@ impl Apt<'_> {
             );
             return Ok(text);
         }
+        let catalog = if update {
+            let selectors = names
+                .iter()
+                .map(|name| local_selector(name).1)
+                .collect::<Vec<_>>();
+            let selectors = selectors.iter().map(String::as_str).collect::<Vec<_>>();
+            let scoped = self.catalog.scope_updates(&selectors).await;
+            if selectors.len() > 1 {
+                scoped.prefetch_updates().await;
+            }
+            scoped
+        } else {
+            self.catalog.clone()
+        };
         let mut changes = Changes::default();
         let mut installed = Vec::new();
         let mut failed = Vec::new();
@@ -1114,7 +1128,7 @@ impl Apt<'_> {
             };
             match available::stage(
                 self.runtime.root(),
-                &self.catalog,
+                &catalog,
                 selector,
                 update,
                 &mut changes,

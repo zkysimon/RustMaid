@@ -798,3 +798,254 @@ async fn uninstall_preserves_overrides_that_predate_a_catalog_install() {
         json!({"same":"pyro"})
     );
 }
+
+#[tokio::test]
+async fn update_scope_reads_each_recorded_source_once_and_never_queries_unneeded_mirrors() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let server = Fixture::new().await;
+    server.feed("pyro", vec![row("a", 99), row("b", 99)]);
+    server.feed("modify", vec![row("a", 1), row("b", 1)]);
+    server.put("/modify/a/main.py", 200, b"# first A");
+    server.put("/modify/b/main.py", 200, b"# first B");
+    let manager = server.manager(root);
+    manager.install("modify:a").await.unwrap();
+    manager.install("modify:b").await.unwrap();
+    manager.set_enabled("b", false).await.unwrap();
+    server.feed("modify", vec![row("a", 2), row("b", 1)]);
+    server.put("/modify/a/main.py", 200, b"# next A");
+
+    let original = server.manager(root);
+    let updates = original.scope_updates(&["a", "b"]).await;
+    assert_eq!(server.count("/modify/list.json"), 1, "scope is offline");
+    assert_eq!(
+        updates.lookup("a").await.unwrap().unwrap().dialect,
+        Dialect::Modify
+    );
+    assert!(updates.update("a").await.unwrap().is_some());
+    assert!(!updates.lookup("b").await.unwrap().unwrap().update_available);
+    assert!(updates.update("b").await.unwrap().is_none());
+    assert!(updates.update("pyro:a").await.is_err());
+    assert_eq!(server.count("/pyro/list.json"), 1);
+    assert_eq!(server.count("/modify/list.json"), 2);
+    assert_eq!(server.count("/modify/a/main.py"), 2);
+    assert_eq!(server.count("/modify/b/main.py"), 1);
+    assert_eq!(server.count("/pyro/a/main.py"), 0);
+    assert_eq!(
+        read_json(root, "plugins/version.json"),
+        json!({"a":2.0,"b":1.0})
+    );
+    assert!(root.join("plugins/b.py.disabled").exists());
+
+    // The scoped partial index is not reused by normal search/install.
+    assert_eq!(original.list().await.unwrap().len(), 4);
+    assert_eq!(server.count("/pyro/list.json"), 2);
+    assert_eq!(server.count("/modify/list.json"), 3);
+}
+
+#[tokio::test]
+async fn update_scope_is_conservative_for_old_originless_installs() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let server = Fixture::new().await;
+    server.feed("pyro", vec![row("a", 9)]);
+    server.feed("modify", vec![row("a", 1), row("older", 2)]);
+    server.put("/modify/a/main.py", 200, b"# first A");
+    server.put("/modify/older/main.py", 200, b"# next old");
+    let manager = server.manager(root);
+    manager.install("modify:a").await.unwrap();
+    fs::write(
+        root.join("plugins/older.py"),
+        b"if False:\n from telethon import events\n",
+    )
+    .unwrap();
+    fs::write(root.join("plugins/version.json"), br#"{"a":1,"older":1}"#).unwrap();
+
+    let updates = server.manager(root).scope_updates(&["a", "older"]).await;
+    assert!(updates.update("older").await.unwrap().is_some());
+    assert_eq!(server.count("/pyro/list.json"), 2);
+    assert_eq!(server.count("/modify/list.json"), 2);
+    assert_eq!(server.count("/modify/older/main.py"), 1);
+}
+
+#[tokio::test]
+async fn update_scope_reuses_failed_feed_and_refuses_changed_origin() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let server = Fixture::new().await;
+    server.feed("pyro", vec![row("a", 99)]);
+    server.feed("modify", vec![row("a", 1), row("b", 1)]);
+    server.put("/modify/a/main.py", 200, b"# first A");
+    server.put("/modify/b/main.py", 200, b"# first B");
+    let manager = server.manager(root);
+    manager.install("modify:a").await.unwrap();
+    manager.install("modify:b").await.unwrap();
+
+    let failed = server.manager(root).scope_updates(&["a", "b"]).await;
+    server.put("/modify/list.json", 503, b"unavailable");
+    assert!(failed.lookup("a").await.is_err());
+    assert!(failed.lookup("b").await.is_err());
+    assert_eq!(server.count("/modify/list.json"), 2);
+    assert_eq!(server.count("/pyro/list.json"), 1);
+    server.feed("modify", vec![row("a", 2), row("b", 2)]);
+
+    // Simulate an external manifest edit after the safe update scope was chosen.
+    let changed = server.manager(root).scope_updates(&["a", "b"]).await;
+    let path = root.join("data/plugin_catalog_sources.json");
+    let mut records: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    records["a"]["url"] = json!(format!("{}/pyro/", server.base));
+    records["a"]["dialect"] = json!("pyro");
+    fs::write(&path, serde_json::to_vec(&records).unwrap()).unwrap();
+    assert!(changed.lookup("a").await.is_err());
+    assert!(changed.update("a").await.is_err());
+    assert_eq!(server.count("/modify/a/main.py"), 1);
+    assert_eq!(server.count("/pyro/a/main.py"), 0);
+    assert_eq!(fs::read(root.join("plugins/a.py")).unwrap(), b"# first A");
+}
+
+#[tokio::test]
+async fn scoped_prefetch_is_bounded_read_only_and_consumed_without_refetch() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let server = Fixture::new().await;
+    let names = ["a", "b", "c", "d", "e", "f", "unchanged"];
+    server.feed("pyro", vec![row("a", 99)]);
+    server.feed("modify", names.iter().map(|name| row(name, 1)).collect());
+    for name in names {
+        server.put(&format!("/modify/{name}/main.py"), 200, b"# old");
+    }
+    let manager = server.manager(root);
+    for name in names {
+        manager.install(&format!("modify:{name}")).await.unwrap();
+    }
+    manager.set_enabled("b", false).await.unwrap();
+    let before = tree(root);
+    server.feed(
+        "modify",
+        names
+            .iter()
+            .map(|name| row(name, if *name == "unchanged" { 1 } else { 2 }))
+            .collect(),
+    );
+    let mut gates = Vec::new();
+    for name in &names[..6] {
+        let path = format!("/modify/{name}/main.py");
+        server.put(&path, 200, b"# new");
+        let gate = Arc::new(Gate::default());
+        server.routes.lock().unwrap().get_mut(&path).unwrap().gate = Some(gate.clone());
+        gates.push(gate);
+    }
+    let scoped = server.manager(root).scope_updates(&names).await;
+    let work = scoped.clone();
+    let pending = tokio::spawn(async move {
+        work.prefetch_updates().await;
+    });
+    // The first four can enter while all their responses are held open;
+    // no fifth request may be issued before one has completed.
+    for gate in &gates[..4] {
+        tokio::time::timeout(Duration::from_secs(3), gate.entered.notified())
+            .await
+            .unwrap();
+    }
+    assert_eq!(tree(root), before, "downloads are not staged");
+    assert_eq!(server.count("/modify/e/main.py"), 1);
+    assert_eq!(server.count("/modify/f/main.py"), 1);
+    gates[0].resume.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), gates[4].entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(server.count("/modify/f/main.py"), 1);
+    gates[1].resume.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), gates[5].entered.notified())
+        .await
+        .unwrap();
+    for gate in &gates[2..] {
+        gate.resume.notify_one();
+    }
+    pending.await.unwrap();
+    assert_eq!(
+        tree(root),
+        before,
+        "buffering the contents cannot publish them"
+    );
+    assert_eq!(server.count("/pyro/list.json"), 1);
+    assert_eq!(server.count("/modify/list.json"), 2);
+    assert_eq!(server.count("/modify/unchanged/main.py"), 1);
+
+    // Fresh file verification wins even though a new candidate was prefetched.
+    fs::write(root.join("plugins/a.py"), b"# local edit").unwrap();
+    assert!(scoped.update("a").await.is_err());
+    assert_eq!(
+        fs::read(root.join("plugins/a.py")).unwrap(),
+        b"# local edit"
+    );
+    for name in &names[1..6] {
+        assert!(scoped.update(name).await.unwrap().is_some());
+    }
+    assert!(scoped.update("unchanged").await.unwrap().is_none());
+    for name in &names[..6] {
+        assert_eq!(
+            server.count(&format!("/modify/{name}/main.py")),
+            2,
+            "{name} fetched once per version"
+        );
+    }
+    assert_eq!(server.count("/modify/unchanged/main.py"), 1);
+    assert!(root.join("plugins/b.py.disabled").is_file());
+    assert!(!root.join("plugins/b.py").exists());
+    assert_eq!(
+        fs::read(root.join("plugins/b.py.disabled")).unwrap(),
+        b"# new"
+    );
+}
+
+#[tokio::test]
+async fn scoped_prefetch_does_not_download_when_only_one_version_is_newer() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Fixture::new().await;
+    server.feed("pyro", vec![]);
+    server.feed("modify", vec![row("a", 1), row("b", 1)]);
+    server.put("/modify/a/main.py", 200, b"# a");
+    server.put("/modify/b/main.py", 200, b"# b");
+    let initial = server.manager(root.path());
+    initial.install("modify:a").await.unwrap();
+    initial.install("modify:b").await.unwrap();
+    server.feed("modify", vec![row("a", 2), row("b", 1)]);
+    server.put("/modify/a/main.py", 200, b"# next a");
+    let scoped = server.manager(root.path()).scope_updates(&["a", "b"]).await;
+    scoped.prefetch_updates().await;
+    assert_eq!(server.count("/modify/a/main.py"), 1);
+    assert_eq!(server.count("/modify/b/main.py"), 1);
+    assert!(scoped.update("a").await.unwrap().is_some());
+    assert!(scoped.update("b").await.unwrap().is_none());
+    assert_eq!(server.count("/modify/a/main.py"), 2);
+    assert_eq!(server.count("/modify/b/main.py"), 1);
+}
+
+#[tokio::test]
+async fn prefetched_failure_is_not_retried_and_cancelled_changes_can_restore() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let server = Fixture::new().await;
+    server.feed("pyro", vec![]);
+    server.feed("modify", vec![row("a", 1), row("b", 1)]);
+    server.put("/modify/a/main.py", 200, b"# a");
+    server.put("/modify/b/main.py", 200, b"# b");
+    let initial = server.manager(root);
+    initial.install("modify:a").await.unwrap();
+    initial.install("modify:b").await.unwrap();
+    let before = tree(root);
+    server.feed("modify", vec![row("a", 2), row("b", 2)]);
+    server.put("/modify/a/main.py", 200, b"# next a");
+    server.put("/modify/b/main.py", 503, b"unavailable");
+    let scoped = server.manager(root).scope_updates(&["a", "b"]).await;
+    scoped.prefetch_updates().await;
+    assert_eq!(tree(root), before);
+    let staged = scoped.update_reversible("a").await.unwrap();
+    assert!(staged.changed());
+    assert!(scoped.update_reversible("b").await.is_err());
+    drop(staged);
+    assert_eq!(tree(root), before);
+    assert_eq!(server.count("/modify/a/main.py"), 2);
+    assert_eq!(server.count("/modify/b/main.py"), 2);
+}

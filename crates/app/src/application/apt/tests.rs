@@ -731,3 +731,182 @@ async fn routed_update_only_edits_progress_after_one_second_and_ignores_cosmetic
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn routed_bulk_update_with_one_change_uses_only_the_installed_source() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path();
+    let instance = Instance::open(path)?;
+    let names: Vec<_> = (0..28).map(|i| format!("probe{i}")).collect();
+    let names_for_server = names.clone();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = requests.clone();
+    let (base, server) =
+        serve(move |path| {
+            log.lock().unwrap().push(path.to_owned());
+            if path == "/modify/list.json" {
+                let rows: Vec<_> = names_for_server.iter().map(|name| json!({
+                "name":name, "version": if name == "probe0" {2} else {1},
+                "supported":true, "section":"fixture", "maintainer":"fixture", "size":"tiny"
+            })).collect();
+                Some(serde_json::to_vec(&json!({"list": rows})).unwrap())
+            } else if path == "/modify/probe0/main.py" {
+                Some(b"# updated\n".to_vec())
+            } else {
+                None
+            }
+        })
+        .await?;
+    fs::write(path.join("data/config.yml"), format!(
+        "application_language: en\ngit_source: '{base}/modify/'\nplugin_sources:\n  pyro: '{base}/pyro/'\n  modify: '{base}/modify/'\n"))?;
+    let mut versions = serde_json::Map::new();
+    let mut origins = serde_json::Map::new();
+    for name in &names {
+        versions.insert(name.clone(), 1.into());
+        origins.insert(
+            name.clone(),
+            json!({"dialect":"modify","url":format!("{base}/modify/")}),
+        );
+        fs::write(
+            path.join("plugins").join(format!("{name}.py.disabled")),
+            b"# original\n",
+        )?;
+    }
+    fs::write(
+        path.join("plugins/version.json"),
+        serde_json::to_vec(&versions)?,
+    )?;
+    fs::write(
+        path.join("data/plugin_catalog_sources.json"),
+        serde_json::to_vec(&origins)?,
+    )?;
+    let rpc = Arc::new(Mock::default());
+    let runtime = Runtime::open(instance, None, rpc.clone())?;
+    runtime.start_plugins().await?;
+    runtime.dispatch(event(",apt update")).await?;
+    assert_eq!(
+        *requests.lock().unwrap(),
+        ["/modify/list.json", "/modify/probe0/main.py"]
+    );
+    assert_eq!(
+        fs::read(path.join("plugins/probe0.py.disabled"))?,
+        b"# updated\n"
+    );
+    let versions: Value = serde_json::from_slice(&fs::read(path.join("plugins/version.json"))?)?;
+    for name in &names {
+        assert!(!path.join("plugins").join(format!("{name}.py")).exists());
+        assert_eq!(
+            versions[name],
+            if name == "probe0" {
+                json!(2.0)
+            } else {
+                json!(1)
+            }
+        );
+    }
+    assert!(rpc
+        .0
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .text
+        .contains("probe0"));
+    requests.lock().unwrap().clear();
+    runtime.dispatch(event(",apt update probe0")).await?;
+    assert_eq!(*requests.lock().unwrap(), ["/modify/list.json"]);
+    runtime.close_plugins().await?;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn routed_prefetched_batch_failure_rolls_back_every_file_and_retries_next_command(
+) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let root = tempfile::tempdir()?;
+    let path = root.path();
+    let instance = Instance::open(path)?;
+    let fail_b = Arc::new(AtomicBool::new(true));
+    let serving = fail_b.clone();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = requests.clone();
+    let (base, server) = serve(move |path| {
+        log.lock().unwrap().push(path.to_owned());
+        match path {
+            "/modify/list.json" => {
+                let rows = ["probe_a", "probe_b"].map(|name| json!({
+                    "name":name,"version":2,"supported":true,"section":"fixture","maintainer":"fixture","size":"tiny"
+                }));
+                Some(serde_json::to_vec(&json!({"list": rows})).unwrap())
+            },
+            "/modify/probe_a/main.py" => Some(b"# next a\n".to_vec()),
+            "/modify/probe_b/main.py" if !serving.load(Ordering::SeqCst) => Some(b"# next b\n".to_vec()),
+            _ => None,
+        }
+    }).await?;
+    fs::write(path.join("data/config.yml"), format!(
+        "application_language: en\ngit_source: '{base}/modify/'\nplugin_sources:\n  pyro: '{base}/pyro/'\n  modify: '{base}/modify/'\n"))?;
+    let versions = path.join("plugins/version.json");
+    let origins = path.join("data/plugin_catalog_sources.json");
+    let a = path.join("plugins/probe_a.py.disabled");
+    let b = path.join("plugins/probe_b.py.disabled");
+    fs::write(&a, b"# old a\n")?;
+    fs::write(&b, b"# old b\n")?;
+    fs::write(&versions, br#"{"probe_a":1,"probe_b":1}"#)?;
+    fs::write(
+        &origins,
+        serde_json::to_vec(&json!({
+            "probe_a":{"dialect":"modify","url":format!("{base}/modify/")},
+            "probe_b":{"dialect":"modify","url":format!("{base}/modify/")}
+        }))?,
+    )?;
+    let manifests = (fs::read(&versions)?, fs::read(&origins)?);
+    let rpc = Arc::new(Mock::default());
+    let runtime = Runtime::open(instance, None, rpc.clone())?;
+    runtime.start_plugins().await?;
+    runtime.dispatch(event(",apt update")).await?;
+    assert_eq!(fs::read(&a)?, b"# old a\n");
+    assert_eq!(fs::read(&b)?, b"# old b\n");
+    assert_eq!((fs::read(&versions)?, fs::read(&origins)?), manifests);
+    let mut fetched = requests.lock().unwrap().clone();
+    fetched.sort();
+    assert_eq!(
+        fetched,
+        [
+            "/modify/list.json",
+            "/modify/probe_a/main.py",
+            "/modify/probe_b.py",
+            "/modify/probe_b/main.py"
+        ]
+    );
+    assert!(rpc
+        .0
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .text
+        .contains("probe_b"));
+
+    fail_b.store(false, Ordering::SeqCst);
+    requests.lock().unwrap().clear();
+    runtime.dispatch(event(",apt update")).await?;
+    assert_eq!(fs::read(&a)?, b"# next a\n");
+    assert_eq!(fs::read(&b)?, b"# next b\n");
+    let versions: Value = serde_json::from_slice(&fs::read(&versions)?)?;
+    assert_eq!(versions, json!({"probe_a":2.0,"probe_b":2.0}));
+    let mut fetched = requests.lock().unwrap().clone();
+    fetched.sort();
+    assert_eq!(
+        fetched,
+        [
+            "/modify/list.json",
+            "/modify/probe_a/main.py",
+            "/modify/probe_b/main.py"
+        ]
+    );
+    runtime.close_plugins().await?;
+    server.abort();
+    Ok(())
+}
