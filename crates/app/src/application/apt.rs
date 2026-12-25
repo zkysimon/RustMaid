@@ -510,6 +510,10 @@ impl Runtime {
                     let language = failure_language().await;
                     match error.downcast_ref::<crate::package_exchange::PrivatePackageFile>() {
                         Some(refusal) => language.text("apt_private_file", &refusal.to_string()).into(),
+                        None if error.is::<crate::catalog_admin::ActivationCommitted>() =>
+                            language.text("apt_cleanup_failed", "Plugin change applied, but cleanup failed.").into(),
+                        None if error.is::<super::RestartRequired>() =>
+                            language.text("reload_restart_required", "Plugin reload could not be safely completed. Use restart.").into(),
                         None if handler == "apt.update"
                             && error.is::<crate::catalog_admin::ActivationRestored>() =>
                         {
@@ -604,7 +608,7 @@ impl Runtime {
             Some(Staged::Removed(change)) => {
                 let (name, changes) = change.into_changes();
                 self.activate_packages(changes, true).await?;
-                Some(format!("{} {name}", apt.text("apt_remove_success", "Removed")).into())
+                Some(apt.success("apt_remove_success", "Removed", &name))
             }
             Some(Staged::Moved(name)) => {
                 Some(format!("{} {name}", apt.text("apt_installed", "Installed")).into())
@@ -677,6 +681,12 @@ impl Apt<'_> {
         text.styled(TextStyle::Bold, self.title());
         text
     }
+    // All successful package mutations use the same title and result grammar.
+    fn success(&self, key: &str, fallback: &str, names: &str) -> FormattedText {
+        let mut text = self.heading();
+        text.push(&format!("\n{}: {names}", self.text(key, fallback)));
+        text
+    }
     fn example(&self) -> String {
         format!("{}{}", self.prefix, self.spelling)
     }
@@ -694,23 +704,21 @@ impl Apt<'_> {
                     .into()
             }
             ("reload", [name]) => match self.runtime.reload_named_locked(name).await {
-                Ok(true) => format!(
-                    "{} {name}",
-                    self.text("reload_one_success", "Reloaded plugin:")
-                )
-                .into(),
-                Ok(false) => format!(
-                    "{} {name}",
-                    self.text(
-                        "reload_full_fallback",
-                        "Reloaded all plugins because targeted reload is unavailable for:"
-                    )
-                )
-                .into(),
+                Ok(()) => self
+                    .text("reload_all_success", "Reloaded all plugins.")
+                    .into(),
                 Err(error) => {
                     self.runtime.record(format!("reload {name}: {error:#}"));
-                    self.text("reload_failed", "Could not reload the selected plugin.")
+                    if error.is::<super::RestartRequired>() {
+                        self.text(
+                            "reload_restart_required",
+                            "Plugin reload could not be safely completed. Use restart.",
+                        )
                         .into()
+                    } else {
+                        self.text("reload_failed", "Could not reload the selected plugin.")
+                            .into()
+                    }
                 }
             },
             ("reload", _) => self.argument_error().into(),
@@ -745,7 +753,7 @@ impl Apt<'_> {
             ("apt.update", []) => self.update_all().await?,
             ("apt.update", [name]) => self.install_locked(&[name], true).await?,
             ("apt.enable" | "apt.disable" | "apt.remove", [name]) => {
-                self.change_local(name, handler).await?.into()
+                self.change_local(name, handler).await?
             }
             ("apt_source", _) => self.sources(args).await?,
             ("apt.setting", [name, key, rest @ ..]) => self.setting(name, key, rest).await?.into(),
@@ -803,6 +811,13 @@ impl Apt<'_> {
             } else {
                 text.push(&names.join(", "));
             }
+        }
+        if self.runtime.health_details().await["plugin_reload_requires_restart"] == true {
+            text.push("\n");
+            text.push(self.text(
+                "reload_restart_required",
+                "Plugin reload could not be safely completed. Use restart.",
+            ));
         }
         Ok(text)
     }
@@ -1059,13 +1074,7 @@ impl Apt<'_> {
             name
         };
         self.runtime.activate_packages(changes, false).await?;
-        let mut text = self.heading();
-        text.push(&format!(
-            "\n\n{} {name} {}",
-            self.text("apt_plugin", "Plugin"),
-            self.text("apt_installed", "installed")
-        ));
-        Ok(text)
+        Ok(self.success("apt_install_success", "Installed", &name))
     }
 
     async fn update_all(&self) -> Result<FormattedText> {
@@ -1217,14 +1226,14 @@ impl Apt<'_> {
         text.push(rest);
     }
 
-    async fn change_local(&self, selector: &str, handler: &str) -> Result<String> {
+    async fn change_local(&self, selector: &str, handler: &str) -> Result<FormattedText> {
         let dir = self.runtime.root().join("plugins");
         let (lookup, legacy_selector) = local_selector(selector);
         let package = match packages::find(&dir, &lookup) {
             Ok(p) => p,
             Err(error) => {
                 self.runtime.record(format!("apt: {selector}: {error:#}"));
-                return Ok(self.not_installed());
+                return Ok(self.not_installed().into());
             }
         };
         let name = &package.name;
@@ -1239,7 +1248,7 @@ impl Apt<'_> {
         );
         let historical = package.path.is_file() && !managed;
         if !historical && historical_selector(selector) {
-            return Ok(self.not_installed());
+            return Ok(self.not_installed().into());
         }
         if handler == "apt.remove" {
             let distribution = if !historical_selector(selector) {
@@ -1265,10 +1274,7 @@ impl Apt<'_> {
             } else {
                 self.runtime.remove_locked(&lookup).await?;
             }
-            return Ok(format!(
-                "{} {name}",
-                self.text("apt_remove_success", "Removed")
-            ));
+            return Ok(self.success("apt_remove_success", "Removed", name));
         }
         let enable = handler == "apt.enable";
         if historical {
@@ -1287,10 +1293,7 @@ impl Apt<'_> {
         } else {
             self.text("apt_disable", "disabled")
         };
-        Ok(format!(
-            "{} {name} {label}",
-            self.text("apt_plugin", "Plugin")
-        ))
+        Ok(format!("{} {name} {label}", self.text("apt_plugin", "Plugin")).into())
     }
 
     async fn sources(&self, args: &[&str]) -> Result<FormattedText> {

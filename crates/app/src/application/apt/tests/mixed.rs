@@ -25,6 +25,7 @@ async fn settings_and_source_mutations_require_the_original_owner_command() -> R
     runtime.start_plugins().await?;
     let generation = runtime.generation().await?;
     let endpoint = WorkerEndpoint {
+        effects: Arc::new(tokio::sync::RwLock::new(true)),
         worker_updates: generation.worker_updates.clone(),
         runtime: Arc::downgrade(&runtime),
         account: rpc.clone(),
@@ -114,7 +115,10 @@ async fn owner_can_manage_cli_python_files_and_directories_without_touching_ambi
     let collision = directory.join("library.py.disabled");
     fs::write(&collision, "# unrelated package\n")?;
     assert_eq!(
-        manager.change_local("library", "apt.remove").await?,
+        manager
+            .change_local("library", "apt.remove")
+            .await?
+            .as_str(),
         manager.not_installed()
     );
     assert!(directory.join("library/commands.py").is_file() && collision.is_file());

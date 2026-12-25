@@ -40,6 +40,6 @@ bash <(curl -fsSL https://raw.githubusercontent.com/zkysimon/RustMaid/main/utils
 
 **从旧 Core 或 Legacy 升级**：alpha.3 的更新器不识别新的单包格式。使用原 Compose 项目和实例挂载，先把固定标签改为新版本或 `latest`，再执行 `docker compose pull && docker compose up -d --no-build`。之后账号本人可用 `-update` 同时更新主程序和 Python worker。旧组件不再执行，磁盘文件和业务数据不会被转换成 Python 插件。[更新与回退](utils/docker.md#在容器内更新应用)
 
-手动改了某个插件？在 Telegram 发送 `-reload 插件名` 重新加载它。只发 `-reload` 会重新加载全部插件。用 `-apt install`、`-apt update` 或 `-apt remove` 更改插件后会自动生效，不用再发一次 `-reload`。只有需要重启 RustMaid 主程序时，才用 `-restart`。这里的 `-` 可换成你配置的命令前缀。
+手动改了插件？在 Telegram 发送 `-reload`，会在原 Python 进程中清理并重新加载全部已启用插件。`-apt install`、`-apt update` 和 `-apt remove` 更改插件后都会自动执行同样的重载，无需再次发送命令。`-reload 插件名` 兼容旧用法，会先检查该插件是否已启用，再重载全部插件。只有需要重启 RustMaid 主程序时，才用 `-restart`。这里的 `-` 可换成你配置的命令前缀。
 
 [Linux x64 / ARM64 安装包](https://github.com/zkysimon/RustMaid/releases) · [二进制安装与源码编译](INSTALL.md) · [Docker 完整指南](utils/docker.md)

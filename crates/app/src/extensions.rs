@@ -45,7 +45,9 @@ pub struct Extensions {
     registrations: Vec<Value>,
     issues: Vec<Value>,
     stopping: AtomicBool,
-    pub(crate) global_proof: std::sync::Mutex<Option<[u8; 32]>>,
+    // Freeze admission to old route snapshots only when a validated replacement
+    // is ready to take over. Already-running callbacks may finish.
+    retiring: AtomicBool,
 }
 
 fn check_owner(id: &str) -> Result<()> {
@@ -157,7 +159,6 @@ impl Legacy {
         for name in &names {
             check_owner(name)?;
         }
-        let program = worker.context("enabled Python plugins require the legacy worker")?;
         let deadlines = WorkerDeadlines::load(root).await?;
         let timeouts = Timeouts {
             shutdown: deadlines.shutdown,
@@ -167,20 +168,18 @@ impl Legacy {
             let transport = Arc::clone(&transport);
             async move { transport.invoke(action).await.map_err(legacy_rpc_error) }
         };
-        let staged = match predecessor {
-            Some(client) => client
-                .stage_generation(deadlines.shutdown, invoke.clone())
+        let client = if let Some(predecessor) = predecessor {
+            predecessor
+                .stage_generation(deadlines.shutdown, invoke)
                 .await
-                .context("stage plugins in the running legacy interpreter")?,
-            None => None,
-        };
-        let client = match staged {
-            Some(client) => client,
-            None => LegacyClient::start_generation(program, root, timeouts, startup, invoke)
+                .context("stage plugins in the running legacy interpreter")?
+                .context("the running Python worker cannot reload in place; use restart")?
+        } else {
+            let program = worker.context("enabled Python plugins require the legacy worker")?;
+            LegacyClient::start_generation(program, root, timeouts, startup, invoke)
                 .await
-                .with_context(|| format!("start legacy plugin worker {}", program.display()))?,
+                .with_context(|| format!("start legacy plugin worker {}", program.display()))?
         };
-
         let registrations = client.registrations().to_vec();
         let reported = client.issues().to_vec();
         let report = tokio::task::spawn_blocking(move || {
@@ -234,12 +233,13 @@ impl Extensions {
         root: &Path,
         worker: Option<&Path>,
         transport: Arc<dyn Transport>,
+        mode: LoadMode,
     ) -> Result<Self> {
         Self::build(
             root,
             worker,
             transport,
-            LoadMode::Strict,
+            mode,
             WorkerStartup::StagedReload,
             self.legacy.as_ref().map(|legacy| &legacy.client),
         )
@@ -272,9 +272,11 @@ impl Extensions {
             registrations: Vec::new(),
             issues: Vec::new(),
             stopping: AtomicBool::new(false),
-            global_proof: Default::default(),
+            retiring: AtomicBool::new(false),
         };
-        if !legacy_names.is_empty() {
+        // An ordinary final-plugin removal still opens an empty generation in
+        // the resident host. Reinstalling later must not start another process.
+        if !legacy_names.is_empty() || predecessor.is_some() {
             // The worker imports the enabled Python packages in one process. Only
             // publish its registrations after the entire ready frame is accepted.
             let candidate = Legacy::load(
@@ -287,9 +289,14 @@ impl Extensions {
                 predecessor,
             )
             .await;
-            if let Some((legacy, report)) =
+            let accepted = if predecessor.is_some() {
+                // An in-place generation failure is not a tolerable missing
+                // worker, even during repair of a previously broken plugin.
+                Some(candidate?)
+            } else {
                 mode.accept(candidate, Family::Legacy, None, &mut extensions.issues)?
-            {
+            };
+            if let Some((legacy, report)) = accepted {
                 extensions.legacy = Some(legacy);
                 extensions.registrations.extend(report.registrations);
                 extensions.issues.extend(report.issues);
@@ -305,6 +312,36 @@ impl Extensions {
 
     pub fn registrations(&self) -> Vec<Value> {
         self.registrations.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn shares_worker(&self, other: &Self) -> bool {
+        self.legacy
+            .as_ref()
+            .zip(other.legacy.as_ref())
+            .is_some_and(|(a, b)| a.client.shares_process(&b.client))
+    }
+
+    pub(super) fn supports_transactional_reload(&self) -> bool {
+        self.legacy
+            .as_ref()
+            .is_none_or(|worker| worker.client.supports_reload_transaction())
+    }
+    pub(super) fn pending_retirements(&self) -> bool {
+        self.legacy
+            .as_ref()
+            .is_some_and(|worker| worker.client.pending_retirements())
+    }
+    pub(super) fn admitting(&self) -> bool {
+        !self.retiring.load(Ordering::Acquire)
+    }
+
+    pub(super) fn has_worker(&self) -> bool {
+        self.legacy.is_some()
+    }
+
+    pub(super) fn retire_admission(&self) {
+        self.retiring.store(true, Ordering::Release);
     }
 
     pub fn has_live_worker(&self) -> bool {
@@ -332,87 +369,6 @@ impl Extensions {
             .entry(owner.to_owned())
             .or_default()
             .clone())
-    }
-
-    pub(crate) async fn plan_reconcile_all(
-        &self,
-    ) -> Result<Option<pagermaid_legacy_client::RegistrationSnapshot>> {
-        Ok(self
-            .legacy
-            .as_ref()
-            .context("legacy worker is inactive")?
-            .client
-            .plan_reconcile_all()
-            .await?)
-    }
-
-    pub(crate) async fn commit_reconcile_all(&self) -> Result<bool> {
-        Ok(self
-            .legacy
-            .as_ref()
-            .context("legacy worker is inactive")?
-            .client
-            .commit_reconcile_all()
-            .await?)
-    }
-
-    /// Retire a reconciled worker whose host-side proof changed during its
-    /// commit receipt. Its old and candidate routes must never be published.
-    pub(crate) async fn close_legacy_after_reconcile(&self) -> Result<()> {
-        self.legacy
-            .as_ref()
-            .context("legacy worker is inactive")?
-            .client
-            .shutdown()
-            .await?;
-        Ok(())
-    }
-
-    pub(crate) fn invalidate_global_proof(&self) {
-        *self.global_proof.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
-    pub(crate) async fn plan_reconcile(
-        &self,
-        owner: &str,
-    ) -> Result<Option<pagermaid_legacy_client::RegistrationSnapshot>> {
-        Ok(self
-            .legacy
-            .as_ref()
-            .context("legacy worker is inactive")?
-            .client
-            .plan_reconcile(owner)
-            .await?)
-    }
-
-    pub(crate) async fn commit_reconcile(&self, owner: &str) -> Result<bool> {
-        Ok(self
-            .legacy
-            .as_ref()
-            .context("legacy worker is inactive")?
-            .client
-            .commit_reconcile(owner)
-            .await?)
-    }
-
-    pub(crate) async fn plan_unload(&self, owner: &str) -> Result<bool> {
-        Ok(self
-            .legacy
-            .as_ref()
-            .context("legacy worker is inactive")?
-            .client
-            .plan_unload(owner)
-            .await?)
-    }
-
-    pub(crate) async fn commit_unload(&self, owner: &str) -> Result<bool> {
-        Ok(self
-            .legacy
-            .as_ref()
-            .context("legacy worker is inactive")?
-            .client
-            .commit_unload(owner)
-            .await?)
     }
 
     pub fn needs_restart(&self) -> bool {
@@ -457,6 +413,13 @@ impl Extensions {
     /// has no registered handler. Assign a fresh ID to each delivery, including
     /// consecutive deliveries containing identical event data.
     pub async fn observe_packet(&self, event: &Event, packet_id: u64) -> Result<()> {
+        if !self.admitting() && !self.has_live_worker() {
+            return Ok(());
+        }
+        self.observe_retired_packet(event, packet_id).await
+    }
+
+    pub(super) async fn observe_retired_packet(&self, event: &Event, packet_id: u64) -> Result<()> {
         ensure!(
             !self.stopping.load(Ordering::Acquire),
             "extension runtime is shutting down"

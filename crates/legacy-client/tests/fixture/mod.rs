@@ -20,6 +20,7 @@ pub fn run(root: &Path) {
     let mut input = io::stdin().lock();
     match mode.as_str() {
         "generation-endpoints" => generation_endpoints(&mut input),
+        "slow-generation-retirement" => slow_generation_retirement(&mut input),
         "delay" => thread::sleep(Duration::from_secs(30)),
         "ready-file" => {
             let mut frame = fs::File::open(root.join("ready.json")).unwrap();
@@ -530,6 +531,36 @@ fn generation_endpoints(input: &mut impl BufRead) {
         assert_eq!(close["target"], target);
         send(json!({"type":"result","id":close["id"],"actions":[],"stop":false}));
     }
+}
+
+fn slow_generation_retirement(input: &mut impl BufRead) {
+    send(json!({"type":"ready","registrations":[],"generation_host_v1":true}));
+    let mut generations = Vec::new();
+    for _ in 0..2 {
+        let open = line(input);
+        assert_eq!(open["type"], "open_generation");
+        generations.push(open["target"].as_u64().unwrap());
+        send(
+            json!({"type":"result","id":open["id"],"actions":[],"stop":false,
+            "generation_ready":{"type":"ready","registrations":[]}}),
+        );
+    }
+    let retired = line(input);
+    assert_eq!(retired["type"], "close_generation");
+    assert_eq!(retired["target"], generations[0]);
+    // The old close has not completed, but the host still serves the new
+    // generation. Only after the new ping do we return the late close result.
+    let ping = line(input);
+    assert_eq!(ping["type"], "ping");
+    assert_eq!(ping["generation"], generations[1]);
+    send(
+        json!({"type":"result","id":ping["id"],"generation":generations[1],"actions":[],"stop":false}),
+    );
+    send(json!({"type":"result","id":retired["id"],"actions":[],"stop":false}));
+    let close = line(input);
+    assert_eq!(close["type"], "close_generation");
+    assert_eq!(close["target"], generations[1]);
+    send(json!({"type":"result","id":close["id"],"actions":[],"stop":false}));
 }
 
 fn duplex(root: &Path, input: &mut impl BufRead) {

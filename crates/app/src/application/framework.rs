@@ -45,6 +45,30 @@ impl Deliveries {
         event: Arc<Event>,
         generation: Arc<Generation>,
     ) -> Result<Delivery<'_>> {
+        ensure!(
+            generation.extensions.admitting()
+                || generation
+                    .registrations
+                    .iter()
+                    .all(|row| row["dialect"] == "pm"),
+            "plugin generation retired"
+        );
+        self.pin_inner(event, generation)
+    }
+
+    pub(super) fn pin_retired_observer(
+        &self,
+        event: Arc<Event>,
+        generation: Arc<Generation>,
+    ) -> Result<Delivery<'_>> {
+        ensure!(
+            !generation.extensions.admitting() && *generation.active_packets.borrow() != 0,
+            "no retained callback waiting for observation"
+        );
+        self.pin_inner(event, generation)
+    }
+
+    fn pin_inner(&self, event: Arc<Event>, generation: Arc<Generation>) -> Result<Delivery<'_>> {
         let prev = self
             .next
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
@@ -157,17 +181,37 @@ impl Drop for Delivery<'_> {
 pub(super) struct WorkerEndpoint {
     pub worker_updates: Arc<tokio::sync::Mutex<()>>,
     pub runtime: Weak<Runtime>,
+    pub effects: Arc<tokio::sync::RwLock<bool>>,
     pub account: Arc<dyn Transport>,
 }
 
 #[async_trait]
 impl Transport for WorkerEndpoint {
-    async fn invoke(&self, action: Action) -> Result<Value> {
+    async fn invoke(&self, mut action: Action) -> Result<Value> {
         if !matches!(
             action.op.as_str(),
             "pagermaid.query" | "pagermaid.command" | "pagermaid.registrations"
         ) {
             let lifecycle = action.op.starts_with("account.");
+            // Wire synthesizes this field from its live callback scope. It is
+            // never caller-supplied or forwarded to Telegram.
+            let packet = action
+                .extra
+                .as_object_mut()
+                .and_then(|extra| extra.remove("_generation_packet"))
+                .and_then(|value| value.as_u64());
+            let _admission = self.effects.read().await;
+            if !*_admission {
+                let retained_callback = packet.is_some_and(|id| {
+                    self.runtime
+                        .upgrade()
+                        .and_then(|runtime| runtime.deliveries.get(id).ok())
+                        .is_some_and(|(_, generation)| {
+                            Arc::ptr_eq(&self.worker_updates, &generation.worker_updates)
+                        })
+                });
+                ensure!(retained_callback, "plugin generation retired");
+            }
             let response = self.account.invoke(action).await?;
             if lifecycle {
                 if let (Some(runtime), Some(connected)) =
@@ -469,6 +513,7 @@ mod tests {
         runtime.reload().await?;
         let generation = runtime.generation().await?;
         let endpoint = WorkerEndpoint {
+            effects: Arc::new(tokio::sync::RwLock::new(true)),
             worker_updates: generation.worker_updates.clone(),
             runtime: Arc::downgrade(&runtime),
             account: accounts.clone(),

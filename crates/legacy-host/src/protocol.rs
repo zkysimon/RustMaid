@@ -89,7 +89,10 @@ impl Output {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ReloadPhase {
+    ReloadCheck,
     ReloadPre,
+    ReloadResume,
+    ReloadRetire,
     Reloaded,
 }
 
@@ -269,6 +272,7 @@ struct Running {
     topic: Py<PyAny>,
     scope_var: Py<PyAny>,
     scopes: HashMap<u64, Py<DispatchScope>>,
+    packets: HashMap<u64, u64>,
 }
 
 impl Running {
@@ -382,7 +386,7 @@ impl Wire {
     fn rpc(
         &mut self,
         py: Python<'_>,
-        action: Action,
+        mut action: Action,
         decoder: Option<(Dialect, Py<PyAny>)>,
         boxed_reply: bool,
     ) -> PyResult<Py<PyAny>> {
@@ -402,6 +406,23 @@ impl Wire {
             .call_method0(py, "create_future")?;
         let id = self.output.rpc_id()?;
         let registration = action.op == "pagermaid.registrations";
+        if !action.op.starts_with("pagermaid.") {
+            let running = self.running()?;
+            let scope = running
+                .bridge
+                .bind(py)
+                .getattr("generation_tasks")?
+                .getattr("scope")?
+                .call_method0("get")?
+                .extract::<Option<u64>>()?;
+            let packet = scope.and_then(|id| running.packets.get(&id).copied());
+            if let Some(extra) = action.extra.as_object_mut() {
+                extra.remove("_generation_packet");
+                if let Some(packet) = packet {
+                    extra.insert("_generation_packet".into(), json!(packet));
+                }
+            }
+        }
         self.output
             .emit(json!({"type":"rpc","id":id,"action":action}))?;
         self.running()?.pending.insert(
@@ -564,9 +585,16 @@ impl Wire {
         let scope_token = running
             .scope_var
             .call_method1(py, "set", (scope.as_ref(),))?;
+        let task_scope = running
+            .bridge
+            .bind(py)
+            .getattr("generation_tasks")?
+            .getattr("scope")?;
+        let task_token = task_scope.call_method1("set", (id,))?;
         let task = running
             .event_loop
             .call_method1(py, "create_task", (coroutine,));
+        task_scope.call_method1("reset", (task_token,))?;
         running
             .scope_var
             .call_method1(py, "reset", (scope_token,))?;
@@ -576,6 +604,9 @@ impl Wire {
             running.scopes.insert(id, scope);
         }
         running.track(slf, id, task)?;
+        if let Some(packet) = packet_id {
+            running.packets.insert(id, packet);
+        }
         if owner.is_some() {
             // A global candidate cannot survive admission to any old callback.
             running.global_plan = None;
@@ -593,14 +624,38 @@ impl Wire {
         running.reconcile_plan = None;
         running.global_plan = None;
         let method = match (phase, running.startup.is_some()) {
+            (ReloadPhase::ReloadCheck, true) => "reload_check",
             (ReloadPhase::ReloadPre, true) => "reload_pre",
+            (ReloadPhase::ReloadResume, true) => "reload_resume",
+            (ReloadPhase::ReloadRetire, true) => "reload_retire",
             (ReloadPhase::Reloaded, false) => "reloaded",
             _ => return Err(PyRuntimeError::new_err("invalid lifecycle transition")),
         };
-        let hook = running.runtime.call_method0(py, method)?;
-        let task = running
-            .event_loop
-            .call_method1(py, "create_task", (hook,))?;
+        let generation_tasks = running.bridge.bind(py).getattr("generation_tasks")?;
+        if matches!(phase, ReloadPhase::Reloaded) {
+            running
+                .runtime
+                .bind(py)
+                .getattr("shared")?
+                .call_method1("pop", ("_reload_unactivated", py.None()))?;
+            generation_tasks
+                .getattr("import_gate")?
+                .call_method0("set")?;
+        }
+        let hook = if matches!(phase, ReloadPhase::ReloadRetire) {
+            running
+                .bridge
+                .call_method1(py, "retire", (&running.runtime,))?
+        } else if matches!(phase, ReloadPhase::ReloadCheck) {
+            running.bridge.call_method0(py, "check_reload")?
+        } else {
+            running.runtime.call_method0(py, method)?
+        };
+        let scope = generation_tasks.getattr("scope")?;
+        let token = scope.call_method1("set", (id,))?;
+        let task = running.event_loop.call_method1(py, "create_task", (hook,));
+        scope.call_method1("reset", (token,))?;
+        let task = task?;
         if matches!(phase, ReloadPhase::Reloaded) {
             running.bridge.setattr(py, "starting", &task)?;
             running.startup = Some(task.clone_ref(py));
@@ -911,7 +966,43 @@ impl Wire {
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("already started"))?
             .staged();
-        let runtime = pagermaid_legacy_facade::install(py, &root, bridge.bind(py))?;
+        let generation_tasks = bridge.bind(py).getattr("generation_tasks")?;
+        generation_tasks.setattr("importing", staged)?;
+        if !staged {
+            generation_tasks
+                .getattr("import_gate")?
+                .call_method0("set")?;
+        }
+        let loaded = pagermaid_legacy_facade::install(py, &root, bridge.bind(py));
+        generation_tasks.setattr("importing", false)?;
+        let runtime = loaded?;
+        // SqliteDict owns a real Python worker thread for each generation.
+        // It remains valid until that generation's callbacks drain and
+        // runtime.detach closes the connection.
+        let shared = runtime.bind(py).getattr("shared")?;
+        let sqlite = shared.call_method1("get", ("sqlite",))?;
+        if !sqlite.is_none() {
+            if let Ok(connection) = sqlite.getattr("conn") {
+                generation_tasks
+                    .getattr("owned_threads")?
+                    .call_method1("add", (connection,))?;
+            }
+        }
+        if staged {
+            // A rejected import must detach its private scope, and must not
+            // execute arbitrary plugin shutdown hooks that were never activated.
+            if let Err(error) = bridge.call_method0(py, "check_staged_import") {
+                let _ = runtime.call_method0(py, "detach");
+                return Err(error);
+            }
+            let shared = runtime.bind(py).getattr("shared")?;
+            shared.set_item("_reload_unactivated", true)?;
+            let scheduler = shared.call_method1("get", ("scheduler",))?;
+            if !scheduler.is_none() && scheduler.getattr("running")?.is_truthy()? {
+                scheduler.call_method0("pause")?;
+                shared.set_item("_reload_staged_scheduler", true)?;
+            }
+        }
         let (mut ready, routes) = registry(runtime.bind(py))?;
         let event_loop = py.import("asyncio")?.call_method0("get_running_loop")?;
         let closed = event_loop.call_method0("create_future")?.unbind();
@@ -958,6 +1049,7 @@ impl Wire {
             topic,
             scope_var,
             scopes: HashMap::new(),
+            packets: HashMap::new(),
             startup,
         });
         let deliver = slf.getattr("deliver")?.unbind();
@@ -967,6 +1059,7 @@ impl Wire {
         let event_loop = event_loop.unbind();
         ready["type"] = "ready".into();
         ready["reload_hooks"] = true.into();
+        ready["reload_transaction_v2"] = true.into();
         ready["plugin_unload_v1"] = true.into();
         ready["plugin_reconcile_v1"] = true.into();
         ready["plugin_reconcile_all_v1"] = true.into();
@@ -1062,6 +1155,7 @@ impl Wire {
         running.tasks.remove(&id);
         running.task_owners.remove(&id);
         running.scopes.remove(&id);
+        running.packets.remove(&id);
         // Always retrieve the exception, including while draining cancelled tasks.
         let result = task
             .call_method0("result")
@@ -1117,6 +1211,7 @@ impl Wire {
             .borrow_mut()
             .close_view(py)?;
         running.scopes.clear();
+        running.packets.clear();
         if let Some(startup) = &running.startup {
             startup.call_method0(py, "cancel")?;
         }
@@ -1137,6 +1232,10 @@ impl Wire {
                 .call_method1(py, "set_result", (py.None(),))?;
         }
         Ok(())
+    }
+
+    fn live_task_scopes(&mut self) -> PyResult<Vec<u64>> {
+        Ok(self.running()?.tasks.keys().copied().collect())
     }
 
     fn cancel_tasks(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {

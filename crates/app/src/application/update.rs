@@ -619,6 +619,7 @@ mod tests {
             .await?;
         let generation = app.generation().await?;
         let endpoint = WorkerEndpoint {
+            effects: Arc::new(tokio::sync::RwLock::new(true)),
             worker_updates: generation.worker_updates.clone(),
             runtime: Arc::downgrade(&app),
             account: account.clone(),

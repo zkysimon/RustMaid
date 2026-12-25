@@ -100,6 +100,7 @@ async fn unavailable_supervisor_rejects_control_and_failed_setup_releases_the_po
     let root = tempfile::tempdir()?;
     let runtime = Runtime::open(Instance::open(root.path())?, None, Arc::new(Offline))?;
     let endpoint = WorkerEndpoint {
+        effects: Arc::new(tokio::sync::RwLock::new(true)),
         runtime: Arc::downgrade(&runtime),
         account: Arc::new(Offline),
         worker_updates: Default::default(),
@@ -241,6 +242,7 @@ async fn exercise_worker() -> Result<()> {
     // A current worker with an incoming packet or with extra parameters is refused.
     let generation = runtime.generation().await?;
     let endpoint = WorkerEndpoint {
+        effects: Arc::new(tokio::sync::RwLock::new(true)),
         runtime: Arc::downgrade(&runtime),
         account: Arc::new(Offline),
         worker_updates: generation.worker_updates.clone(),

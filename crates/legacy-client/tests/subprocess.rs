@@ -51,6 +51,12 @@ fn main() {
                 generation_endpoints(),
             )
             .await;
+            case(
+                "slow generation retirement never terminates the successor",
+                slow_generation_retirement(),
+            )
+            .await;
+
             case("a slow pre-hook leaves the predecessor serving", slow_pre()).await;
             case(
                 "negotiated plugin unload and uncertain receipts",
@@ -162,6 +168,33 @@ async fn generation_endpoints() {
     old.shutdown().await.unwrap();
     assert!(old.is_closed());
     next.heartbeat(Duration::from_secs(2)).await.unwrap();
+    next.shutdown().await.unwrap();
+}
+
+async fn slow_generation_retirement() {
+    let setup = root("slow-generation-retirement");
+    let old = start(&setup, limits(), unused).await.unwrap();
+    let next = old
+        .stage_generation(limits().shutdown, unused)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(old.shares_process(&next));
+    assert!(matches!(
+        old.shutdown().await,
+        Err(ClientError::Timeout("retiring previous generation"))
+    ));
+    assert!(next.pending_retirements());
+    assert!(!next.is_closed());
+    next.heartbeat(Duration::from_secs(2)).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        while next.pending_retirements() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!next.is_closed());
     next.shutdown().await.unwrap();
 }
 

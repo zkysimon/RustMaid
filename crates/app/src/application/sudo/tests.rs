@@ -118,6 +118,7 @@ async fn native_and_sdk_use_only_the_authorized_packets_reply() -> Result<()> {
     db.set_alias("sudo", "manage")?;
     let generation = app.generation().await?;
     let endpoint = WorkerEndpoint {
+        effects: Arc::new(tokio::sync::RwLock::new(true)),
         worker_updates: generation.worker_updates.clone(),
         runtime: Arc::downgrade(&app),
         account: tg.clone(),
@@ -142,6 +143,7 @@ async fn native_and_sdk_use_only_the_authorized_packets_reply() -> Result<()> {
     spoof.extra["params"]["reply_sender_id"] = 999.into();
     assert!(endpoint.invoke(spoof).await.is_err());
     let foreign = WorkerEndpoint {
+        effects: Arc::new(tokio::sync::RwLock::new(true)),
         worker_updates: Arc::new(Mutex::new(())),
         runtime: Arc::downgrade(&app),
         account: tg.clone(),
@@ -224,6 +226,7 @@ async fn bare_apt_alias_is_preserved_in_native_and_sdk_examples() -> Result<()> 
     app.builtins.services().set_alias("apt", "pkg")?;
     let generation = app.generation().await?;
     let endpoint = WorkerEndpoint {
+        effects: Arc::new(tokio::sync::RwLock::new(true)),
         worker_updates: generation.worker_updates.clone(),
         runtime: Arc::downgrade(&app),
         account: tg.clone(),

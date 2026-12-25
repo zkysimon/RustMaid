@@ -65,6 +65,7 @@ async fn owner_packet_controls_file_selection_destination_and_single_publication
     runtime.start_plugins().await?;
     let gen = runtime.generation().await?;
     let endpoint = WorkerEndpoint {
+        effects: Arc::new(tokio::sync::RwLock::new(true)),
         worker_updates: gen.worker_updates.clone(),
         runtime: Arc::downgrade(&runtime),
         account: rpc.clone(),
@@ -354,11 +355,13 @@ async fn configured_feeds_drive_catalog_reads_source_changes_batch_install_updat
     assert!(apt
         .change_local("pyro:same", "apt.disable")
         .await?
+        .as_str()
         .contains("disabled"));
     assert!(root.path().join("plugins/same.py.disabled").is_file());
     assert!(apt
         .change_local("pyro:same", "apt.enable")
         .await?
+        .as_str()
         .contains("enabled"));
     fs::write(root.path().join("plugins/same.py"), b"# private edits\n")?;
     assert!(apt.change_local("pyro:same", "apt.remove").await.is_err());
@@ -374,11 +377,11 @@ async fn configured_feeds_drive_catalog_reads_source_changes_batch_install_updat
     )?;
     for operation in ["apt.disable", "apt.enable", "apt.remove"] {
         assert_eq!(
-            apt.change_local("component", operation).await?,
+            apt.change_local("component", operation).await?.as_str(),
             apt.not_installed()
         );
         assert_eq!(
-            apt.change_local("pm:component", operation).await?,
+            apt.change_local("pm:component", operation).await?.as_str(),
             apt.not_installed()
         );
     }
@@ -979,3 +982,5 @@ async fn global_reload_receipt_keeps_the_localized_completion_without_handler_co
     runtime.close_plugins().await?;
     Ok(())
 }
+
+mod lifecycle;

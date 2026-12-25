@@ -30,21 +30,101 @@ async def release(route, claim):
     async with route.lock:
         route.release(claim)
 
+async def pause_scheduler(runtime):
+    """Stop admitting managed jobs; drain jobs already submitted to executors.
+
+    In particular, cancelling a Future from run_in_executor does not stop its
+    underlying thread. Wait for such jobs rather than claiming they are gone.
+    The parent lifecycle deadline bounds the drain and rejects the reload if
+    a job cannot be quiesced.
+    """
+    scheduler = runtime.shared.get("scheduler")
+    if scheduler is None or not scheduler.running:
+        return
+    was_running = scheduler.state == 1
+    scheduler.pause()
+    # The pinned APScheduler AsyncIOExecutor tracks in-flight futures here.
+    # Snapshot after pause, on the same event loop. No new scheduler ticks
+    # can add work while paused.
+    pending = [future
+               for executor in scheduler._executors.values()
+               for future in getattr(executor, "_pending_futures", ())]
+    if pending:
+        await asyncio.gather(*(asyncio.shield(future) for future in pending),
+                             return_exceptions=True)
+    # Preserve the actual old callback objects and next due time. A pre-hook
+    # may remove its managed jobs, e.g. newspaper. Restore only jobs missing
+    # on failure, without running unrelated load-success hooks or duplicating
+    # a job that was never removed.
+    runtime.shared["_reload_saved_jobs"] = (was_running, [
+        dict(func=job.func, trigger=job.trigger, args=job.args, kwargs=job.kwargs,
+             id=job.id, name=job.name, misfire_grace_time=job.misfire_grace_time,
+             coalesce=job.coalesce, max_instances=job.max_instances,
+             next_run_time=job.next_run_time, executor=job.executor,
+             jobstore=job._jobstore_alias)
+        for job in scheduler.get_jobs()
+    ])
+
+
+async def resume_scheduler(runtime, compensate=False):
+    scheduler = runtime.shared.get("scheduler")
+    if compensate:
+        if runtime.shared.get("_reload_retired"):
+            raise RuntimeError("previous generation is retired; restart required")
+        saved = runtime.shared.get("_reload_saved_jobs")
+        if saved is None:
+            return
+        if scheduler is None or not scheduler.running:
+            raise RuntimeError("previous scheduler cannot be restored; restart required")
+        was_running, jobs = saved
+        for job in jobs:
+            if scheduler.get_job(job["id"], job["jobstore"]) is None:
+                scheduler.add_job(**job)
+        runtime.shared.pop("_reload_saved_jobs", None)
+        if was_running:
+            scheduler.resume()
+    elif scheduler is not None and scheduler.running:
+        scheduler.resume()
+
+
 async def lifecycle(runtime, phase, hook_names):
     if runtime.in_lifecycle:
         return
     async with runtime.lifecycle_lock:
         with runtime.lifecycle_scope():
-            if phase != "reload_pre":
+            if phase == "reload_pre":
+                await pause_scheduler(runtime)
+            elif phase == "reload_resume":
+                await resume_scheduler(runtime, compensate=True)
+                return
+            elif phase == "reload_retire":
+                await retire_resources(runtime)
+                return
+            else:
                 await _maybe_await(runtime.refresh_plugins(phase))
+                if phase == "reloaded" and runtime.shared.pop("_reload_staged_scheduler", False):
+                    await resume_scheduler(runtime)
             if hooks := runtime.shared.get("hooks"):
                 for name in hook_names:
                     await getattr(hooks, name)()
 
-async def shutdown(runtime):
-    try:
+async def retire_resources(runtime):
+    # Only run plugin shutdown hooks once, while the old module graph is still
+    # intact. The SDK/client itself remains attached until callbacks drain.
+    if not runtime.shared.get("_reload_retired"):
+        runtime.shared["_reload_retired"] = True
         if hooks := runtime.shared.get("hooks"):
             await hooks.shutdown(None)
+
+
+async def shutdown(runtime):
+    try:
+        if runtime.shared.get("_reload_unactivated"):
+            scheduler = runtime.shared.get("scheduler")
+            if scheduler is not None and scheduler.running:
+                scheduler.shutdown(wait=False)
+        else:
+            await retire_resources(runtime)
     finally:
         try:
             if client := runtime.shared.get("client"):

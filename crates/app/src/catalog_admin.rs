@@ -22,7 +22,6 @@ pub(crate) async fn open(root: &Path) -> Result<Catalog> {
 pub(crate) struct Changes {
     entries: Vec<Change>,
     updated: UpdatedPackages,
-    untracked: bool,
 }
 
 /// The activation failed without leaving any of the tentative package files in place.
@@ -32,6 +31,24 @@ pub(crate) struct ActivationRestored;
 impl fmt::Display for ActivationRestored {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("plugin reload failed; restored previous catalog files")
+    }
+}
+
+/// Runtime and package publication succeeded; only staged-file cleanup failed.
+#[derive(Debug)]
+pub(crate) struct ActivationCommitted;
+
+impl fmt::Display for ActivationCommitted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("plugin change activated, but cleanup failed")
+    }
+}
+
+fn committed_cleanup(errors: Vec<String>) -> Result<()> {
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!("{}", errors.join(", "))).context(ActivationCommitted)
     }
 }
 
@@ -85,7 +102,6 @@ impl From<Applied> for Changes {
         Self {
             entries: vec![Change::Legacy(change)],
             updated,
-            untracked: false,
         }
     }
 }
@@ -109,7 +125,6 @@ impl Changes {
 
     #[cfg(test)]
     pub fn push_local(&mut self, change: LocalChange) {
-        self.untracked |= change.changed();
         self.entries.push(Change::Local(change));
     }
 
@@ -118,10 +133,6 @@ impl Changes {
             self.record_update(Family::Legacy, name);
         }
         self.entries.push(Change::Local(change));
-    }
-
-    pub fn single_tracked_target(&self) -> bool {
-        !self.untracked && self.updated.len() == 1
     }
 
     pub fn push_state(
@@ -177,14 +188,7 @@ impl Changes {
                 cleanup_errors.push(format!("{error:#}"));
             }
         }
-        if cleanup_errors.is_empty() {
-            Ok(())
-        } else {
-            Err(anyhow!(
-                "plugin change activated, but cleanup failed: {}",
-                cleanup_errors.join(", ")
-            ))
-        }
+        committed_cleanup(cleanup_errors)
     }
 }
 
@@ -382,4 +386,14 @@ mod tests {
         assert!(!disabled.exists() && !active.exists());
         fixture.abort();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn committed_cleanup_error_is_not_a_failed_activation_or_rollback() {
+    let error = committed_cleanup(vec!["fixture cleanup failure".into()])
+        .expect_err("cleanup failure must still be reported");
+    assert!(error.is::<ActivationCommitted>());
+    assert!(!error.is::<ActivationRestored>());
+    assert!(committed_cleanup(Vec::new()).is_ok());
 }

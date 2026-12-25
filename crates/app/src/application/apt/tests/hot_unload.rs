@@ -1,90 +1,95 @@
 //! Exercise the owner-routed Telegram apt command, not a direct file helper.
 use super::*;
-use crate::application::ActiveCallbacks;
-use crate::contract::Invoke;
 use std::path::Path;
 
 #[cfg(unix)]
 fn protocol_worker(root: &Path, mode: &str, dialect: &str) -> Result<std::path::PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let worker = root.join("fixture_worker");
-    let row = json!({"plugin":"target","handler":"0","dialect":dialect,"command":"target","kind":"message","sudo":false});
-    let script = r#"#!/bin/sh
-set -eu
-row='__ROW__'
-if test -f "$2/plugins/target.py"; then registrations="[$row]"; else registrations='[]'; fi
-printf '{"type":"ready","plugin_unload_v1":true,"reload_hooks":true,"registrations":%s,"issues":[]}\n' "$registrations"
-while IFS= read -r line; do
-    # The first id follows the frame type; the event may also contain a message id.
-    id=$(printf '%s' "$line" | sed -E 's/^\{"type":"[^"]+","id":([0-9]+).*/\1/')
-    case "$line" in
-        *'"type":"plugin_unload"'*'"commit":false'*)
-            printf 'plan\n' >> "$2/worker.trace"
-            printf '{"type":"result","id":%s,"actions":[],"stop":false,"unload":true}\n' "$id";;
-        *'"type":"plugin_unload"'*'"commit":true'*)
-            test ! -e "$2/plugins/target.py"
-            printf 'commit\n' >> "$2/worker.trace"
-            case '__MODE__' in
-                success) printf '{"type":"result","id":%s,"actions":[],"stop":false,"unload":true}\n' "$id";;
-                delayed) sleep 1; printf '{"type":"result","id":%s,"actions":[],"stop":false,"unload":true}\n' "$id";;
-                decline) printf '{"type":"result","id":%s,"actions":[],"stop":false,"unload":false}\n' "$id";;
-                uncertain) printf '{"type":"result","id":%s,"actions":[],"stop":false}\n' "$id";;
-            esac;;
-        *'"type":"lifecycle"'*)
-            printf 'lifecycle\n' >> "$2/worker.trace"
-            printf '{"type":"result","id":%s,"actions":[],"stop":false}\n' "$id";;
-        *'"type":"dispatch"'*)
-            printf 'dispatch\n' >> "$2/worker.trace"
-            printf '{"type":"result","id":%s,"actions":[],"stop":false}\n' "$id";;
-        *) printf '{"type":"result","id":%s,"actions":[],"stop":false}\n' "$id";;
-    esac
-done
-"#.replace("__ROW__", &row.to_string()).replace("__MODE__", mode);
-    fs::write(&worker, script)?;
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+root=Path(sys.argv[2])
+mode='__MODE__'
+dialect='__DIALECT__'
+opens=0
+with (root/'worker-starts').open('a') as f: print(os.getpid(),file=f)
+def trace(name):
+    with (root/'worker.trace').open('a') as f: print(name,file=f)
+def send(obj):
+    print(json.dumps(obj),flush=True)
+send({'type':'ready','generation_host_v1':True,'registrations':[]})
+for line in sys.stdin:
+    req=json.loads(line); typ=req['type']; id=req['id']
+    base={'type':'result','id':id,'actions':[],'stop':False}
+    if typ=='open_generation':
+        opens+=1
+        trace('open')
+        if mode=='delayed' and opens==2: time.sleep(0.5)
+        rows=[{'plugin':p.stem,'handler':str(i),'dialect':dialect,
+            'command':p.stem,'kind':'message','sudo':False}
+          for i,p in enumerate(sorted((root/'plugins').glob('*.py')))]
+        issues=[]
+        if mode=='invalid' and opens==2:
+            issues=[{'family':'legacy','plugin':'keep','error':'fixture candidate failed'}]
+        base['generation_ready']={'type':'ready','registrations':rows,
+            'issues':issues,'reload_hooks':True,'reload_transaction_v2':True}
+    elif typ=='close_generation':
+        trace('close')
+    elif typ=='lifecycle':
+        trace(req['phase'])
+        base['generation']=req['generation']
+    elif typ in ('dispatch','observe','ping'):
+        if typ=='dispatch': trace('dispatch')
+        if 'generation' in req: base['generation']=req['generation']
+    else:
+        raise AssertionError('unexpected '+typ)
+    send(base)
+"#
+    .replace("__MODE__", mode)
+    .replace("__DIALECT__", dialect);
+    fs::write(root.join("fixture_worker.py"), script)?;
+    fs::write(&worker, "#!/bin/sh\nunset PYTHONHOME PYTHONPATH VIRTUAL_ENV\nexec python3 \"$2/fixture_worker.py\" \"$@\"\n")?;
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
     Ok(worker)
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn routed_hot_unload_keeps_worker_and_fences_stale_route_snapshots() -> Result<()> {
+async fn routed_remove_reloads_all_and_fences_old_route_snapshots() -> Result<()> {
     for dialect in ["modify", "pyro"] {
         let root = tempfile::tempdir()?;
         let instance = Instance::open(root.path())?;
         let file = root.path().join("plugins/target.py");
         fs::write(&file, "pass\n")?;
+        fs::write(root.path().join("plugins/keep.py"), "pass\n")?;
         let worker = protocol_worker(root.path(), "success", dialect)?;
         let transport = Arc::new(Mock::default());
         let runtime = Runtime::open(instance, Some(&worker), transport)?;
         runtime.start_plugins().await?;
         let before = runtime.generation().await?;
-        let target = before
-            .registrations
-            .iter()
-            .find(|r| r["plugin"] == "target")
-            .unwrap();
         runtime.dispatch(event(",apt remove target")).await?;
         let after = runtime.generation().await?;
-        assert!(Arc::ptr_eq(&before.extensions, &after.extensions));
+        assert!(!Arc::ptr_eq(&before.extensions, &after.extensions));
+        assert!(before.extensions.shares_worker(&after.extensions));
         assert!(!after.registrations.iter().any(|r| r["plugin"] == "target"));
+        assert!(after.registrations.iter().any(|r| r["plugin"] == "keep"));
         assert!(!file.exists());
-
-        // A packet pinned during the control transaction can hold the previous
-        // route snapshot, but may not call a retired handler.
         let pinned_event = event(",target");
-        let packet = runtime
+        assert!(runtime
             .deliveries
-            .pin(Arc::new(pinned_event.clone()), before.clone())?;
-        let callback = ActiveCallbacks {
-            runtime: &runtime,
-            generation: &before,
-            packet_id: packet.id,
-        };
-        assert!(!callback.invoke(target, &pinned_event, "").await?.handled);
-        drop(packet);
+            .pin(Arc::new(pinned_event), before.clone())
+            .is_err());
+        let trace = fs::read_to_string(root.path().join("worker.trace"))?;
+        assert!(
+            trace.starts_with("open\nreload_check\nreload_pre\nopen\nreload_retire\nreloaded\n"),
+            "{trace}"
+        );
         assert_eq!(
-            fs::read_to_string(root.path().join("worker.trace"))?,
-            "plan\ncommit\n"
+            fs::read_to_string(root.path().join("worker-starts"))?
+                .lines()
+                .count(),
+            1
         );
         runtime.close_plugins().await?;
     }
@@ -106,9 +111,11 @@ async fn cancelled_delivery_does_not_split_worker_and_catalog_commit() -> Result
     let call = tokio::spawn(async move { running.dispatch(event(",apt remove target")).await });
     let trace = root.path().join("worker.trace");
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !fs::read_to_string(&trace)
+        while fs::read_to_string(&trace)
             .unwrap_or_default()
-            .contains("commit")
+            .matches("open")
+            .count()
+            < 2
         {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -116,7 +123,6 @@ async fn cancelled_delivery_does_not_split_worker_and_catalog_commit() -> Result
     .await?;
     call.abort();
     assert!(call.await.unwrap_err().is_cancelled());
-    // The owned transaction retains the package lock through the final receipt.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let _guard = runtime.reload_lock.lock().await;
@@ -126,7 +132,7 @@ async fn cancelled_delivery_does_not_split_worker_and_catalog_commit() -> Result
                 .iter()
                 .any(|r| r["plugin"] == "target")
             {
-                assert!(Arc::ptr_eq(&old.extensions, &current.extensions));
+                assert!(old.extensions.shares_worker(&current.extensions));
                 assert!(!file.exists());
                 break Ok::<(), anyhow::Error>(());
             }
@@ -141,12 +147,13 @@ async fn cancelled_delivery_does_not_split_worker_and_catalog_commit() -> Result
 
 #[cfg(unix)]
 #[tokio::test]
-async fn routed_lost_unload_receipt_restores_files_and_replaces_worker() -> Result<()> {
+async fn rejected_generation_rolls_back_removal_and_recovers_same_host() -> Result<()> {
     let root = tempfile::tempdir()?;
     let instance = Instance::open(root.path())?;
     let file = root.path().join("plugins/target.py");
     fs::write(&file, "pass\n")?;
-    let worker = protocol_worker(root.path(), "uncertain", "modify")?;
+    fs::write(root.path().join("plugins/keep.py"), "pass\n")?;
+    let worker = protocol_worker(root.path(), "invalid", "modify")?;
     let transport = Arc::new(Mock::default());
     let runtime = Runtime::open(instance, Some(&worker), transport.clone())?;
     runtime.start_plugins().await?;
@@ -155,64 +162,22 @@ async fn routed_lost_unload_receipt_restores_files_and_replaces_worker() -> Resu
     assert_eq!(fs::read_to_string(&file)?, "pass\n");
     let recovered = runtime.generation().await?;
     assert!(!Arc::ptr_eq(&old.extensions, &recovered.extensions));
-    assert!(!old.extensions.has_live_worker());
+    assert!(old.extensions.shares_worker(&recovered.extensions));
     assert!(recovered
         .registrations
         .iter()
         .any(|r| r["plugin"] == "target"));
+    let trace = fs::read_to_string(root.path().join("worker.trace"))?;
+    assert_eq!(trace.matches("reload_pre").count(), 1, "{trace}");
+    assert_eq!(trace.matches("reload_retire").count(), 1, "{trace}");
+    assert_eq!(trace.matches("reloaded").count(), 1, "{trace}");
     let replies = transport.0.lock().unwrap();
-    assert_eq!(replies.len(), 1);
     assert_eq!(
-        replies[0].text,
+        replies.last().unwrap().text,
         failure_notice("apt.remove", &runtime.builtins.services().language()?)
     );
     drop(replies);
     runtime.close_plugins().await?;
-    Ok(())
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn routed_busy_or_declined_unload_uses_existing_full_reload() -> Result<()> {
-    for busy in [false, true] {
-        let root = tempfile::tempdir()?;
-        let instance = Instance::open(root.path())?;
-        let file = root.path().join("plugins/target.py");
-        fs::write(&file, "pass\n")?;
-        let worker = protocol_worker(root.path(), "decline", "modify")?;
-        let runtime = Runtime::open(instance, Some(&worker), Arc::new(Mock::default()))?;
-        runtime.start_plugins().await?;
-        let old = runtime.generation().await?;
-        let admission = if busy {
-            Some(
-                old.extensions
-                    .legacy_owner_gate("target")?
-                    .read_owned()
-                    .await,
-            )
-        } else {
-            None
-        };
-        runtime.dispatch(event(",apt remove target")).await?;
-        assert!(!file.exists());
-        let current = runtime.generation().await?;
-        assert!(!Arc::ptr_eq(&old.extensions, &current.extensions));
-        assert!(!current
-            .registrations
-            .iter()
-            .any(|r| r["plugin"] == "target"));
-        let trace = fs::read_to_string(root.path().join("worker.trace"))?;
-        assert_eq!(
-            trace,
-            if busy {
-                "lifecycle\n"
-            } else {
-                "plan\ncommit\nlifecycle\n"
-            }
-        );
-        drop(admission);
-        runtime.close_plugins().await?;
-    }
     Ok(())
 }
 
@@ -240,7 +205,7 @@ async fn routed_hot_remove_and_disable_with_real_legacy_sdk() -> Result<()> {
     let initial = runtime.generation().await?;
     runtime.dispatch(event(",apt remove first")).await?;
     let after_remove = runtime.generation().await?;
-    assert!(Arc::ptr_eq(&initial.extensions, &after_remove.extensions));
+    assert!(initial.extensions.shares_worker(&after_remove.extensions));
     assert!(!plugins.join("first.py").exists());
     assert!(!after_remove
         .registrations
@@ -248,7 +213,7 @@ async fn routed_hot_remove_and_disable_with_real_legacy_sdk() -> Result<()> {
         .any(|r| r["plugin"] == "first"));
     runtime.dispatch(event(",apt disable second")).await?;
     let after_disable = runtime.generation().await?;
-    assert!(Arc::ptr_eq(&initial.extensions, &after_disable.extensions));
+    assert!(initial.extensions.shares_worker(&after_disable.extensions));
     assert!(plugins.join("second.py.disabled").exists());
     assert!(!after_disable
         .registrations
@@ -312,19 +277,18 @@ async fn routed_reconcile_install_update_enable_and_named_reload() -> Result<()>
         runtime.dispatch(event("-apt install target")).await?;
         let installed = runtime.generation().await?;
         assert!(
-            Arc::ptr_eq(&initial.extensions, &installed.extensions),
+            initial.extensions.shares_worker(&installed.extensions),
             "install restarted {dialect}"
         );
-        let original = installed
+        assert!(installed
             .registrations
             .iter()
-            .find(|r| r["command"] == "target1")
-            .context("missing installed command")?;
+            .any(|r| r["command"] == "target1"));
         version.store(2, Ordering::Release);
         runtime.dispatch(event("-apt update target")).await?;
         let updated = runtime.generation().await?;
         assert!(
-            Arc::ptr_eq(&initial.extensions, &updated.extensions),
+            initial.extensions.shares_worker(&updated.extensions),
             "update restarted {dialect}"
         );
         assert!(updated
@@ -336,21 +300,17 @@ async fn routed_reconcile_install_update_enable_and_named_reload() -> Result<()>
             .iter()
             .any(|r| r["command"] == "target1"));
         let stale_event = event("-target1");
-        let packet = runtime
+        assert!(runtime
             .deliveries
-            .pin(Arc::new(stale_event.clone()), installed.clone())?;
-        let callback = ActiveCallbacks {
-            runtime: &runtime,
-            generation: &installed,
-            packet_id: packet.id,
-        };
-        assert!(!callback.invoke(original, &stale_event, "").await?.handled);
-        drop(packet);
+            .pin(Arc::new(stale_event), installed.clone())
+            .is_err());
 
         version.store(3, Ordering::Release);
         let old_bytes = fs::read(plugins.join("target.py"))?;
         runtime.dispatch(event("-apt update target")).await?;
-        assert!(Arc::ptr_eq(&updated, &runtime.generation().await?));
+        assert!(updated
+            .extensions
+            .shares_worker(&runtime.generation().await?.extensions));
         assert_eq!(fs::read(plugins.join("target.py"))?, old_bytes);
 
         // Managed bytes remain verified on catalog update. Here an explicit
@@ -358,7 +318,7 @@ async fn routed_reconcile_install_update_enable_and_named_reload() -> Result<()>
         fs::write(plugins.join("keep.py"), source("renamed_keep"))?;
         runtime.dispatch(event("-reload keep")).await?;
         let named = runtime.generation().await?;
-        assert!(Arc::ptr_eq(&initial.extensions, &named.extensions));
+        assert!(initial.extensions.shares_worker(&named.extensions));
         assert!(named
             .registrations
             .iter()
@@ -367,31 +327,27 @@ async fn routed_reconcile_install_update_enable_and_named_reload() -> Result<()>
         runtime.dispatch(event("-reload nonexistent")).await?;
         assert!(Arc::ptr_eq(&before_unknown, &runtime.generation().await?));
         runtime.dispatch(event("-apt disable target")).await?;
-        assert!(Arc::ptr_eq(
-            &initial.extensions,
-            &runtime.generation().await?.extensions
-        ));
+        assert!(initial
+            .extensions
+            .shares_worker(&runtime.generation().await?.extensions));
         runtime.dispatch(event("-apt enable target")).await?;
-        assert!(Arc::ptr_eq(
-            &initial.extensions,
-            &runtime.generation().await?.extensions
-        ));
+        assert!(initial
+            .extensions
+            .shares_worker(&runtime.generation().await?.extensions));
         assert!(runtime
             .registered()
             .await
             .iter()
             .any(|r| r["command"] == "target2"));
         runtime.dispatch(event("-apt remove target")).await?;
-        assert!(Arc::ptr_eq(
-            &initial.extensions,
-            &runtime.generation().await?.extensions
-        ));
+        assert!(initial
+            .extensions
+            .shares_worker(&runtime.generation().await?.extensions));
         assert!(!plugins.join("target.py").exists());
         runtime.dispatch(event("-reload")).await?;
-        assert!(!Arc::ptr_eq(
-            &initial.extensions,
-            &runtime.generation().await?.extensions
-        ));
+        assert!(initial
+            .extensions
+            .shares_worker(&runtime.generation().await?.extensions));
         runtime.close_plugins().await?;
         server.abort();
     }
@@ -460,76 +416,67 @@ async fn standalone_reload_help_prefix_alias_and_unknown_name() -> Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn named_reconcile_validates_full_snapshot_before_commit() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    for mode in ["valid", "foreign", "reuse", "uncertain"] {
+async fn install_update_remove_receipts_match_in_all_languages() -> Result<()> {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    for (locale, installed, updated, removed) in [
+        ("en", "Installed", "Updated", "Removed"),
+        ("zh-cn", "安装成功", "更新成功", "卸载成功"),
+        ("zh-tw", "安裝成功", "更新成功", "解除安裝成功"),
+        ("ja", "インストールしました", "更新しました", "削除しました"),
+    ] {
         let root = tempfile::tempdir()?;
-        let instance = Instance::open(root.path())?;
-        for name in ["target", "keep"] {
-            fs::write(root.path().join(format!("plugins/{name}.py")), "pass\n")?;
-        }
-        let old_target = json!({"plugin":"target","handler":"0","dialect":"modify","command":"target","kind":"message","sudo":false});
-        let old_keep = json!({"plugin":"keep","handler":"1","dialect":"modify","command":"keep","kind":"message","sudo":false});
-        let mut new_target = old_target.clone();
-        new_target["command"] = "changed_target".into();
-        new_target["handler"] = if mode == "reuse" { "0" } else { "2" }.into();
-        let mut new_keep = old_keep.clone();
-        if mode == "foreign" {
-            new_keep["sudo"] = true.into();
-        }
-        let worker = root.path().join("fixture_worker");
-        let script = r#"#!/bin/sh
-set -eu
-printf '%s\n' '__READY__'
-while IFS= read -r line; do
-    id=$(printf '%s' "$line" | sed -E 's/^\{"type":"[^"]+","id":([0-9]+).*/\1/')
-    case "$line" in
-        *'"type":"plugin_reconcile"'*'"token":'*)
-            printf 'commit\n' >> "$2/worker.trace"
-            if test '__MODE__' = uncertain; then
-                printf '{"type":"result","id":%s,"actions":[],"stop":false}\n' "$id"
-            else
-                printf '{"type":"result","id":%s,"actions":[],"stop":false,"reconcile":{"phase":"committed","applied":true}}\n' "$id"
-            fi;;
-        *'"type":"plugin_reconcile"'*)
-            printf 'plan\n' >> "$2/worker.trace"
-            printf '{"type":"result","id":%s,"actions":[],"stop":false,"reconcile":{"phase":"planned","token":%s,"snapshot":%s}}\n' "$id" "$id" '__SNAPSHOT__';;
-        *) printf '{"type":"result","id":%s,"actions":[],"stop":false}\n' "$id";;
-    esac
-done
-"#.replace("__READY__",&json!({"type":"ready","plugin_reconcile_v1":true,"reload_hooks":true,"registrations":[old_target,old_keep],"issues":[]}).to_string())
-    .replace("__SNAPSHOT__",&json!({"registrations":[new_target,new_keep],"issues":[]}).to_string())
-    .replace("__MODE__",mode);
-        fs::write(&worker, script)?;
-        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
+        let path = root.path();
+        let instance = Instance::open(path)?;
+        let revision = Arc::new(AtomicU8::new(1));
+        let source = revision.clone();
+        let (base,server)=serve(move |request| {
+            let v=source.load(Ordering::Acquire);
+            match request {
+                "/modify/list.json"|"/pyro/list.json"=>Some(serde_json::to_vec(&json!({"list":[{"name":"target","version":v,"des_short":"fixture","supported":true,"section":"fixture","maintainer":"owner","size":"tiny"}]})).unwrap()),
+                "/modify/target/main.py"=>Some(format!("# fixture version {v}\n").into_bytes()),
+                _=>None,
+            }
+        }).await?;
+        fs::write(path.join("data/config.yml"),format!(
+            "application_language: {locale}\ngit_source: '{base}/modify/'\nplugin_sources:\n  pyro: '{base}/pyro/'\n  modify: '{base}/modify/'\n"))?;
+        fs::write(path.join("plugins/keep.py"), "pass\n")?;
+        let worker = protocol_worker(path, "success", "modify")?;
         let rpc = Arc::new(Mock::default());
-        let runtime = Runtime::open(instance, Some(&worker), rpc)?;
+        let runtime = Runtime::open(instance, Some(&worker), rpc.clone())?;
         runtime.start_plugins().await?;
-        let previous = runtime.generation().await?;
-        runtime.dispatch(event(",reload target")).await?;
-        let after = runtime.generation().await?;
-        let trace = fs::read_to_string(root.path().join("worker.trace"))?;
-        match mode {
-            "valid" => {
-                assert!(Arc::ptr_eq(&previous.extensions, &after.extensions));
-                assert!(after
-                    .registrations
-                    .iter()
-                    .any(|r| r["command"] == "changed_target"));
-                assert_eq!(trace, "plan\ncommit\n");
+        let original = runtime.generation().await?;
+        let language = runtime.builtins.services().language()?;
+        let title = language.text("apt_name", "RustMaid Plugins Manager");
+        for (id, command, label) in [
+            (101, ",apt install target", installed),
+            (102, ",apt update target", updated),
+            (103, ",apt remove target", removed),
+        ] {
+            if id == 102 {
+                revision.store(2, Ordering::Release);
             }
-            "uncertain" => {
-                assert!(!Arc::ptr_eq(&previous.extensions, &after.extensions));
-                assert!(!previous.extensions.has_live_worker());
-                assert!(after.registrations.iter().any(|r| r["command"] == "target"));
-                assert_eq!(trace, "plan\ncommit\n");
-            }
-            _ => {
-                assert!(Arc::ptr_eq(&previous, &after));
-                assert_eq!(trace, "plan\n");
-            }
+            runtime
+                .dispatch(Event {
+                    id,
+                    ..event(command)
+                })
+                .await?;
+            let actions = rpc.0.lock().unwrap();
+            let receipt = actions.last().unwrap();
+            assert_eq!(
+                receipt.text,
+                format!("{title}\n{label}: target"),
+                "{locale} {command}"
+            );
+            assert_eq!(receipt.extra["topic_id"], 2);
+            drop(actions);
+            assert!(original
+                .extensions
+                .shares_worker(&runtime.generation().await?.extensions));
         }
+        assert!(!path.join("plugins/target.py").exists());
         runtime.close_plugins().await?;
+        server.abort();
     }
     Ok(())
 }

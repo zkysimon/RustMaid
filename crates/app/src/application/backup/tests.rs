@@ -57,6 +57,7 @@ async fn backup_worker_cannot_substitute_an_sdk_message_or_another_workers_deliv
     runtime.reload().await?;
     let generation = runtime.generation().await?;
     let endpoint = WorkerEndpoint {
+        effects: Arc::new(tokio::sync::RwLock::new(true)),
         worker_updates: generation.worker_updates.clone(),
         runtime: Arc::downgrade(&runtime),
         account,
@@ -152,6 +153,7 @@ async fn verified_owner_receipt_stages_one_restore_and_never_writes_live_files()
         .deliveries
         .pin(Arc::new(event), generation.clone())?;
     let endpoint = WorkerEndpoint {
+        effects: Arc::new(tokio::sync::RwLock::new(true)),
         worker_updates: generation.worker_updates.clone(),
         runtime: Arc::downgrade(&runtime),
         account: account.clone(),

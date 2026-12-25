@@ -1,23 +1,12 @@
 //! Single publication path for package activation and explicitly targeted reload.
 //! The caller owns the instance mutation lock and (for a package operation) the
 //! original file/catalog undo token until a valid worker receipt is published.
-use std::{
-    collections::{BTreeSet, HashSet},
-    sync::Arc,
-};
-
-use anyhow::{ensure, Context, Result};
-use serde_json::Value;
-
-use super::{Generation, Runtime};
+use super::Runtime;
 use crate::{
-    builtins,
     catalog_admin::{Changes, UpdatedPackages},
-    contract::is_builtin,
-    extensions::{LegacyReport, LoadMode},
-    packages::{self, Family},
-    routing::Routes,
+    packages,
 };
+use anyhow::{ensure, Context, Result};
 
 #[derive(Clone, Copy)]
 pub(super) enum Activation {
@@ -26,234 +15,138 @@ pub(super) enum Activation {
     Update,
 }
 
-fn target(row: &Value, name: &str) -> bool {
-    row["plugin"] == name && matches!(row["dialect"].as_str(), Some("pyro" | "modify"))
-}
-
 impl Runtime {
     /// Called after authorized package staging and before accepting its undo token.
     pub(super) async fn activate_changes(&self, changes: Changes, mode: Activation) -> Result<()> {
-        let tracked = changes.single_tracked_target();
+        let mut handoff = None;
         let targets = changes.updated_packages().clone();
-        let mut uncertain = false;
+        let mut pre_started = false;
         let result = changes
             .activate(|| async {
                 if self.current.read().await.is_none() {
                     return Ok(());
                 }
-                if let Some((Family::Legacy, name)) =
-                    tracked.then(|| targets.iter().next()).flatten()
-                {
-                    if self.reconcile_locked(name, &mut uncertain).await? {
-                        return Ok(());
-                    }
-                }
-                self.activation_fallback_locked(mode, &targets).await
+                self.activation_fallback_locked(mode, &targets, &mut pre_started, &mut handoff)
+                    .await
             })
             .await;
-        // The commit receipt is ambiguous; the client closes its worker.
-        // Restore catalog/disk first, then replace the unusable worker. Even a
-        // successful recovery cannot turn the interrupted mutation into success.
-        if uncertain {
-            if let Err(error) = self.reload_after_change(true).await {
+        // A failed package candidate can leave old pre-hooks (e.g. a
+        // newspaper queue cancellation) in effect. After successful disk
+        // rollback, build the previous versions again in the same interpreter;
+        // do not repeat those pre-hooks or pretend that merely restoring
+        // files resumed their background jobs.
+        if result
+            .as_ref()
+            .is_err_and(|error| error.is::<crate::catalog_admin::ActivationCommitted>())
+        {
+            return result;
+        }
+        if pre_started && result.is_err() {
+            if !result
+                .as_ref()
+                .is_err_and(|err| err.is::<crate::catalog_admin::ActivationRestored>())
+            {
+                // The disk transaction itself could not restore its inputs.
+                // Old pre-hooks may already have run; do not announce a
+                // functional worker or load potentially inconsistent files.
+                if handoff.is_none() {
+                    handoff = Some(self.handoff.write().await);
+                }
+                self.publish_reload_fault().await?;
+                return result.context(super::RestartRequired);
+            }
+            let previous = self.issues().await;
+            let recovery_mode = if previous.is_empty() {
+                super::Loading::Strict
+            } else {
+                super::Loading::Repair {
+                    previous,
+                    required: UpdatedPackages::new(),
+                }
+            };
+            let mut recovery_pre = false;
+            if let Err(error) = self
+                .publish_candidate_locked(
+                    recovery_mode,
+                    true,
+                    pre_started,
+                    &mut recovery_pre,
+                    &mut handoff,
+                )
+                .await
+            {
                 self.record(format!(
-                    "Recovering after uncertain plugin change: {error:#}"
+                    "Recovering previous plugins after rejected change: {error:#}"
+                ));
+                // A previously healthy plugin can become unimportable because
+                // an unrelated external input changed. If its original module
+                // graph is still admitted, restore the paused managed jobs
+                // rather than discarding that live generation as well.
+                let old = self.current.read().await.clone();
+                if !error.is::<super::RestartRequired>() {
+                    if let Some(old) = old.filter(|g| g.extensions.admitting()) {
+                        if old
+                            .extensions
+                            .reload_phase(pagermaid_legacy_client::ReloadPhase::ReloadResume)
+                            .await
+                            .is_ok()
+                        {
+                            return result;
+                        }
+                    }
+                }
+                if handoff.is_none() {
+                    handoff = Some(self.handoff.write().await);
+                }
+                self.publish_reload_fault().await?;
+                return result.context(super::RestartRequired).context(format!(
+                    "previous plugin runtime recovery also failed: {error:#}"
                 ));
             }
         }
         result
     }
 
-    pub(super) async fn activation_fallback_locked(
-        &self,
+    pub(super) async fn activation_fallback_locked<'a>(
+        &'a self,
         mode: Activation,
         targets: &UpdatedPackages,
+        pre_started: &mut bool,
+        handoff: &mut Option<tokio::sync::RwLockWriteGuard<'a, ()>>,
     ) -> Result<()> {
-        match mode {
-            Activation::Strict => self.reload_after_change(false).await,
-            Activation::Repair => self.reload_after_change(true).await,
-            Activation::Update => {
-                let directory = self.root().join("plugins");
-                let targets = targets.clone();
-                let required = tokio::task::spawn_blocking(move || -> Result<UpdatedPackages> {
-                    Ok(packages::discover(&directory)?
-                        .into_iter()
-                        .filter(|p| p.enabled)
-                        .map(|p| (p.family, p.name))
-                        .filter(|key| targets.contains(key))
-                        .collect())
-                })
-                .await??;
-                self.reload_with_known_failures(required).await
-            }
+        if self.current.read().await.is_none() {
+            return Ok(());
         }
+        let previous = self.issues().await;
+        let required = if matches!(mode, Activation::Update) {
+            let directory = self.root().join("plugins");
+            let targets = targets.clone();
+            tokio::task::spawn_blocking(move || -> Result<UpdatedPackages> {
+                Ok(packages::discover(&directory)?
+                    .into_iter()
+                    .filter(|p| p.enabled)
+                    .map(|p| (p.family, p.name))
+                    .filter(|key| targets.contains(key))
+                    .collect())
+            })
+            .await??
+        } else {
+            UpdatedPackages::new()
+        };
+        let loading = if matches!(mode, Activation::Strict) || previous.is_empty() {
+            super::Loading::Strict
+        } else {
+            super::Loading::Repair { previous, required }
+        };
+        self.publish_candidate_locked(loading, true, false, pre_started, handoff)
+            .await
     }
 
-    /// False means a definite, unchanged-worker decline and requests a full
-    /// fallback. Only a single owner with an unambiguous legacy file qualifies.
-    pub(super) async fn reconcile_locked(&self, name: &str, uncertain: &mut bool) -> Result<bool> {
-        if packages::valid_name(name).is_err()
-            || is_builtin(name)
-            || name.contains(['.', '/', '\\', ':'])
-            || name.chars().any(char::is_control)
-        {
-            return Ok(false);
-        }
-        let previous = match self.current.read().await.clone() {
-            Some(g) if g.extensions.has_live_worker() && g.issues.is_empty() => g,
-            _ => return Ok(false),
-        };
-        let _updates = previous.worker_updates.lock().await;
-        if *self.closing.borrow()
-            || !self
-                .current
-                .read()
-                .await
-                .as_ref()
-                .is_some_and(|g| Arc::ptr_eq(g, &previous))
-        {
-            return Ok(false);
-        }
-        let directory = self.root().join("plugins");
-        let installed = packages::discover(&directory)?;
-        let selected = installed
-            .iter()
-            .filter(|p| p.name == name)
-            .collect::<Vec<_>>();
-        if selected.len() > 1 || selected.iter().any(|p| !p.path.is_file()) {
-            return Ok(false);
-        }
-        let enabled = selected.first().is_some_and(|p| p.enabled);
-        let Ok(mut gate) = previous
-            .extensions
-            .legacy_owner_gate(name)?
-            .try_write_owned()
-        else {
-            return Ok(false);
-        };
-        let old_target: BTreeSet<String> = previous
-            .registrations
-            .iter()
-            .filter(|r| target(r, name))
-            .filter_map(|r| r["handler"].as_str().map(str::to_owned))
-            .collect();
-        if !enabled && old_target.is_empty() {
-            return Ok(false);
-        }
-        let registrations = if enabled {
-            let Some(snapshot) = previous.extensions.plan_reconcile(name).await? else {
-                return Ok(false);
-            };
-            let known = installed
-                .iter()
-                .filter(|p| p.enabled)
-                .map(|p| p.name.clone())
-                .collect();
-            let report = LegacyReport::validate(
-                known,
-                snapshot.registrations,
-                snapshot.issues,
-                LoadMode::Strict,
-            )?;
-            // Existing unrelated bindings are immutable, in their original order.
-            let unrelated = |r: &&Value| !target(r, name);
-            let old = previous
-                .registrations
-                .iter()
-                .filter(|r| r["dialect"] != "pm")
-                .filter(unrelated);
-            ensure!(
-                old.eq(report.registrations.iter().filter(unrelated)),
-                "targeted reload changed unrelated legacy registrations"
-            );
-            let mut ids: HashSet<(&str, &str)> = HashSet::new();
-            let mut new_target_count = 0;
-            for row in &report.registrations {
-                let owner = row["plugin"].as_str().context("missing plugin owner")?;
-                let handler = row["handler"].as_str().context("missing plugin handler")?;
-                ensure!(ids.insert((owner, handler)), "duplicate worker handler");
-                if owner == name {
-                    new_target_count += 1;
-                    ensure!(
-                        !gate.contains(handler) && !old_target.contains(handler),
-                        "reused retired handler identity"
-                    );
-                }
-            }
-            ensure!(
-                new_target_count != 0,
-                "targeted reload reported no replacement handler"
-            );
-            let mut next: Vec<_> = previous
-                .registrations
-                .iter()
-                .filter(|r| r["dialect"] == "pm")
-                .cloned()
-                .collect();
-            next.extend(report.registrations);
-            next
-        } else {
-            if !previous.extensions.plan_unload(name).await? {
-                return Ok(false);
-            }
-            previous
-                .registrations
-                .iter()
-                .filter(|r| !target(r, name))
-                .cloned()
-                .collect()
-        };
-        let replacement = Arc::new(Generation {
-            worker_updates: previous.worker_updates.clone(),
-            active_packets: previous.active_packets.clone(),
-            extensions: previous.extensions.clone(),
-            commands: builtins::commands(&registrations)?,
-            routes: Routes::new(registrations.clone())?,
-            registrations,
-            issues: previous.issues.clone(),
-        });
-        let receipt = if enabled {
-            previous.extensions.commit_reconcile(name).await
-        } else {
-            previous.extensions.commit_unload(name).await
-        };
-        match receipt {
-            Ok(true) => {
-                gate.extend(old_target);
-                previous.extensions.invalidate_global_proof();
-                *self.current.write().await = Some(replacement);
-                self.health.reloaded();
-                Ok(true)
-            }
-            Ok(false) => Ok(false),
-            Err(error) => {
-                *uncertain = true;
-                Err(error)
-            }
-        }
-    }
-
-    /// Explicit reload never changes the disk. Unknown or disabled names cannot
-    /// accidentally trigger a global restart. Complex supported plugins use the
-    /// same strict full-generation fallback as package activation.
-    pub(super) async fn reload_named_locked(&self, selector: &str) -> Result<bool> {
+    /// Named reload validates the requested enabled package, then invokes the
+    /// same full in-process reload as package mutations and plain reload.
+    pub(super) async fn reload_named_locked(&self, selector: &str) -> Result<()> {
         let package = self.catalog_package(selector)?;
         ensure!(package.enabled, "plugin is disabled");
-        let mut uncertain = false;
-        let result = if package.path.is_file() {
-            self.reconcile_locked(&package.name, &mut uncertain).await
-        } else {
-            Ok(false)
-        };
-        if uncertain {
-            if let Err(error) = self.reload_after_change(true).await {
-                self.record(format!("Recovering after uncertain reload: {error:#}"));
-            }
-        }
-        if result? {
-            return Ok(true);
-        }
-        self.publish_locked(super::Loading::HotReload).await?;
-        Ok(false)
+        self.publish_locked(super::Loading::HotReload).await
     }
 }

@@ -41,6 +41,11 @@ impl LegacyClient {
         Fut: Future<Output = Result<Value, String>> + Send + 'static,
     {
         // A zero grace period asks for process-level forced retirement.
+        if self.pending_retirements() {
+            return Err(ClientError::Remote(
+                "a previous generation is still retiring; wait or use restart".into(),
+            ));
+        }
         if shutdown_timeout.is_zero()
             || self
                 .generation
@@ -99,43 +104,77 @@ impl LegacyClient {
         let host = self.clone();
         tokio::spawn(async move {
             let _ = stopping.wait_for(|s| *s).await;
+            let deadline = Instant::now() + shutdown_timeout;
             let timing = RequestTiming::Generation {
-                deadline: Instant::now() + shutdown_timeout,
+                deadline,
                 opening: false,
             };
-            let result = host
-                .request(timing, |req| wire::Outgoing::CloseGeneration {
-                    id: req,
-                    target: id,
-                })
-                .await;
+            let closing = host.request(timing, |req| wire::Outgoing::CloseGeneration {
+                id: req,
+                target: id,
+            });
+            tokio::pin!(closing);
+            let pending = &host.process.retirements_pending;
+            let mut timed_out = false;
+            let result = tokio::select! {
+                result = &mut closing => result,
+                _ = tokio::time::sleep_until(deadline) => {
+                    // Keep the retired endpoint as a tombstone whose invoke
+                    // refuses all RPCs. A non-framework thread may still be
+                    // exiting; late control receipts remain valid.
+                    timed_out = true;
+                    pending.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    let last = host.process.endpoints.lock().expect("generation endpoints").len() == 1;
+                    if last {
+                        host.process.stop.send_replace(true);
+                    } else {
+                        finished.send_replace(Some(Err(ClientError::Timeout("retiring previous generation"))));
+                    }
+                    closing.await
+                }
+            };
             let reap = {
                 let mut endpoints = host.process.endpoints.lock().expect("generation endpoints");
-                endpoints.remove(&id);
-                let reap = endpoints.is_empty() || result.is_err();
+                if result.is_ok() || host.is_closed() || endpoints.len() == 1 {
+                    endpoints.remove(&id);
+                } else if !timed_out {
+                    // A refused close can leave live Python work. Do not
+                    // forget its (disabled) endpoint or stage another reload.
+                    pending.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+                let reap = endpoints.is_empty();
                 if reap {
                     host.process.stop.send_replace(true);
                 }
                 reap
             };
+            if timed_out && (result.is_ok() || reap || host.is_closed()) {
+                pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
             let cleanup = if reap {
                 host.exit().await.and_then(|exit| exit.cleanup)
             } else {
-                Ok(())
+                result.map(|_| ())
             };
-            finished.send_replace(Some(cleanup));
+            if !timed_out || reap {
+                finished.send_replace(Some(cleanup));
+            }
         });
+        let deadline = Instant::now() + self.process.timeouts.startup;
         let timing = RequestTiming::Generation {
-            deadline: Instant::now() + self.process.timeouts.startup,
+            deadline,
             opening: true,
         };
-        let response = self
-            .request(timing, |req| wire::Outgoing::OpenGeneration {
+        let response = tokio::time::timeout_at(
+            deadline,
+            self.request(timing, |req| wire::Outgoing::OpenGeneration {
                 id: req,
                 target: id,
                 staged,
-            })
-            .await?;
+            }),
+        )
+        .await
+        .map_err(|_| ClientError::Timeout("generation startup"))??;
         let startup = response
             .generation_ready
             .ok_or_else(|| ClientError::Protocol("missing generation ready".into()))?;

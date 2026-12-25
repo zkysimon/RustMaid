@@ -57,6 +57,7 @@ impl Facade {
         let glue = slf.borrow().glue.bind(py).clone();
         let hooks: &[&str] = match phase {
             "reload_pre" => &["reload_pre_exec"],
+            "reload_resume" | "reload_retire" => &[],
             "startup" | "load_all" => &["load_success_exec", "startup"],
             "reloaded" => &["load_success_exec"],
             _ => unreachable!("unknown lifecycle phase"),
@@ -276,6 +277,14 @@ impl Facade {
 
     fn reload_pre<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         Self::lifecycle(slf, "reload_pre")
+    }
+
+    fn reload_resume<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        Self::lifecycle(slf, "reload_resume")
+    }
+
+    fn reload_retire<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        Self::lifecycle(slf, "reload_retire")
     }
 
     fn reloaded<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {

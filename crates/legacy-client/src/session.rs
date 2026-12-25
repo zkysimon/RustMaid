@@ -233,9 +233,11 @@ impl Worker {
             | RequestTiming::PluginReconcile(deadline, _) => {
                 (WriteKind::Callback(request.id), deadline, None)
             }
-            RequestTiming::Generation { deadline, .. } => {
-                (WriteKind::Callback(request.id), Some(deadline), None)
-            }
+            // Hosted generations have independent deadlines. A timed-out
+            // old generation must not terminate an otherwise live interpreter.
+            // The generation owner handles its deadline; a sent control frame
+            // retains its bounded pending slot until its eventual receipt.
+            RequestTiming::Generation { .. } => (WriteKind::Callback(request.id), None, None),
             RequestTiming::Lifecycle => (WriteKind::Callback(request.id), None, None),
             RequestTiming::Heartbeat(timeout) => (WriteKind::Ping(request.id), None, Some(timeout)),
         };

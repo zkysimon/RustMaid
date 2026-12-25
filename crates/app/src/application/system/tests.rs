@@ -155,6 +155,7 @@ async fn authorized_restart_waits_for_dispatch_and_keeps_unconfirmed_edits_acros
         app.start_plugins().await?;
         let generation = app.generation().await?;
         let endpoint = WorkerEndpoint {
+            effects: Arc::new(tokio::sync::RwLock::new(true)),
             worker_updates: generation.worker_updates.clone(),
             runtime: Arc::downgrade(&app),
             account: account.clone(),
@@ -182,6 +183,7 @@ async fn authorized_restart_waits_for_dispatch_and_keeps_unconfirmed_edits_acros
             .deliveries
             .pin(Arc::new(message.clone()), generation.clone())?;
         let foreign = WorkerEndpoint {
+            effects: Arc::new(tokio::sync::RwLock::new(true)),
             worker_updates: Arc::new(Mutex::new(())),
             runtime: Arc::downgrade(&app),
             account: account.clone(),
@@ -331,6 +333,7 @@ async fn saved_diagnostics_edit_from_the_original_route_once_even_after_a_lost_a
     app.start_plugins().await?;
     let generation = app.generation().await?;
     let endpoint = WorkerEndpoint {
+        effects: Arc::new(tokio::sync::RwLock::new(true)),
         worker_updates: generation.worker_updates.clone(),
         runtime: Arc::downgrade(&app),
         account: account.clone(),
@@ -403,6 +406,7 @@ async fn refused_diagnostics_issue_no_outbound_actions() -> Result<()> {
     app.start_plugins().await?;
     let generation = app.generation().await?;
     let endpoint = WorkerEndpoint {
+        effects: Arc::new(tokio::sync::RwLock::new(true)),
         worker_updates: generation.worker_updates.clone(),
         runtime: Arc::downgrade(&app),
         account: account.clone(),
@@ -540,6 +544,7 @@ async fn refused_diagnostics_issue_no_outbound_actions() -> Result<()> {
         assert!(endpoint.invoke(action).await.is_err());
     }
     let foreign = WorkerEndpoint {
+        effects: Arc::new(tokio::sync::RwLock::new(true)),
         worker_updates: Arc::new(Mutex::new(())),
         runtime: Arc::downgrade(&app),
         account: account.clone(),
@@ -746,6 +751,7 @@ async fn slow_filtered_log_export_edits_once_then_preserves_the_document_receipt
         .deliveries
         .pin(Arc::new(event(",send_log", 42, 10)), generation.clone())?;
     let endpoint = WorkerEndpoint {
+        effects: Arc::new(tokio::sync::RwLock::new(true)),
         worker_updates: generation.worker_updates.clone(),
         runtime: Arc::downgrade(&app),
         account: account.clone(),

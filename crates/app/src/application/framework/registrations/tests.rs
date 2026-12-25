@@ -91,6 +91,7 @@ async fn retired_worker_cannot_republish_while_its_packet_is_pinned() -> Result<
     runtime.reload().await?;
     let old = runtime.generation().await?;
     let endpoint = WorkerEndpoint {
+        effects: Arc::new(tokio::sync::RwLock::new(true)),
         worker_updates: old.worker_updates.clone(),
         runtime: Arc::downgrade(&runtime),
         account,

@@ -99,6 +99,26 @@ struct Scope {
 }
 
 impl Scope {
+    fn watch_native<'py>(
+        &self,
+        py: Python<'py>,
+        value: Bound<'py, PyAny>,
+        absolute: &str,
+        names: &[String],
+    ) -> PyResult<Bound<'py, PyAny>> {
+        // Facade-only test clients and older callers may not expose the
+        // generation lifecycle audit. Never replace the actual imported object.
+        let bridge = {
+            let owner = self.owner.borrow(py);
+            let facade = owner.facade.borrow(py);
+            facade.loader()?.bridge.clone_ref(py)
+        };
+        if let Ok(tasks) = bridge.bind(py).getattr("generation_tasks") {
+            tasks.call_method1("watch_import", (&value, absolute, names.to_vec()))?;
+        }
+        Ok(value)
+    }
+
     fn real_name(&self, canonical: &str) -> String {
         format!(
             "{}{}",
@@ -563,10 +583,11 @@ impl Scope {
             }
         }
         if matches!(root, "builtins" | "sys" | "pyrogram" | "telethon") {
-            return self
+            let value = self
                 .native_import
                 .bind(py)
-                .call1((name, globals, locals, fromlist, level));
+                .call1((name, globals, locals, fromlist, level))?;
+            return self.watch_native(py, value, &absolute, &names);
         }
         if root == "importlib" {
             let real = self
@@ -625,9 +646,11 @@ impl Scope {
             }
             return Ok(target);
         }
-        self.native_import
+        let value = self
+            .native_import
             .bind(py)
-            .call1((name, globals, locals, fromlist, level))
+            .call1((name, globals, locals, fromlist, level))?;
+        self.watch_native(py, value, &absolute, &names)
     }
 
     #[pyo3(signature=(name, package=None))]
@@ -653,7 +676,8 @@ impl Scope {
             absolute.split('.').next(),
             Some("builtins" | "sys" | "pyrogram" | "telethon")
         ) {
-            return self.dynamic_import.bind(py).call1((name, package));
+            let value = self.dynamic_import.bind(py).call1((name, package))?;
+            return self.watch_native(py, value, &absolute, &[]);
         }
         if let Some(local) = self.local_name(&absolute, package.unwrap_or("plugins")) {
             return self.load_local(py, &local, None);
@@ -661,7 +685,8 @@ impl Scope {
         if matches!(absolute.split('.').next(), Some("pagermaid" | "pyromod")) {
             return Err(missing(&absolute));
         }
-        self.dynamic_import.bind(py).call1((name, package))
+        let value = self.dynamic_import.bind(py).call1((name, package))?;
+        self.watch_native(py, value, &absolute, &[])
     }
 }
 

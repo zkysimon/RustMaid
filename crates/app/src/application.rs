@@ -53,6 +53,15 @@ pub trait Login: Send + Sync {
     async fn login(&self, operation: &str, params: Value) -> Result<Value>;
 }
 
+#[derive(Debug)]
+struct RestartRequired;
+impl std::fmt::Display for RestartRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the previous Python generation could not be restored safely; use restart")
+    }
+}
+impl std::error::Error for RestartRequired {}
+
 enum Loading {
     Initial,
     HotReload,
@@ -102,6 +111,9 @@ struct Generation {
     // One publication lock per worker, shared by every route snapshot bound to it.
     worker_updates: Arc<Mutex<()>>,
     active_packets: watch::Sender<usize>,
+    // Read-held by an admitted account action; write-held at generation
+    // handoff to drain detached background RPCs before new hooks start.
+    effects: Arc<RwLock<bool>>,
     issues: Vec<Value>,
     commands: Commands,
     extensions: Arc<Extensions>,
@@ -127,9 +139,14 @@ pub struct Runtime {
     transport: Arc<dyn Transport>,
     builtins: Builtins,
     current: RwLock<Option<Arc<Generation>>>,
+    // Hold only during the final transition. Live ingestion already bounds
+    // queued and active packets; arrivals wait here for a complete new table.
+    handoff: RwLock<()>,
+    reload_fault: std::sync::atomic::AtomicBool,
     reload_lock: Mutex<()>,
     closing: watch::Sender<bool>,
     retirements: std::sync::Mutex<tokio::task::JoinSet<Result<()>>>,
+    retiring_observers: std::sync::Mutex<Vec<Weak<Generation>>>,
     pub health: Health,
 }
 
@@ -167,9 +184,12 @@ impl Runtime {
             transport,
             builtins,
             current: RwLock::new(None),
+            handoff: RwLock::new(()),
+            reload_fault: std::sync::atomic::AtomicBool::new(false),
             reload_lock: Mutex::new(()),
             closing: watch::channel(false).0,
             retirements: std::sync::Mutex::new(tokio::task::JoinSet::new()),
+            retiring_observers: Default::default(),
             health: Health::new(),
         }))
     }
@@ -221,6 +241,17 @@ impl Runtime {
     }
 
     fn retire(&self, generation: Arc<Generation>) {
+        // A callback retained from the prior table may be waiting for a
+        // Telegram reply. Keep observation (never new handler dispatch) for it
+        // until its pinned packets are done.
+        if *generation.active_packets.borrow() != 0 && generation.extensions.has_live_worker() {
+            let mut observers = self
+                .retiring_observers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            observers.retain(|old| old.strong_count() != 0);
+            observers.push(Arc::downgrade(&generation));
+        }
         let mut tasks = self.retirements.lock().unwrap_or_else(|e| e.into_inner());
         while let Some(done) = tasks.try_join_next() {
             if let Err(err) = done.context("plugin retirement task").and_then(|r| r) {
@@ -275,7 +306,16 @@ impl Runtime {
     }
 
     async fn load_locked(&self) -> Result<()> {
-        self.publish_locked(Loading::Strict).await
+        let mut handoff = None;
+        let mut pre_started = false;
+        self.publish_candidate_locked(
+            Loading::Strict,
+            false,
+            false,
+            &mut pre_started,
+            &mut handoff,
+        )
+        .await
     }
 
     async fn reload_available_locked(&self) -> Result<()> {
@@ -303,27 +343,134 @@ impl Runtime {
     }
 
     async fn publish_locked(&self, mode: Loading) -> Result<()> {
-        ensure!(!*self.closing.borrow(), "plugin runtime is closing");
-        // A pre-hook may flush state that the next process reads during import.
-        // Release the current-generation lock before calling into the old event loop.
-        let predecessor = self
+        let mut handoff = None;
+        let warm = !matches!(mode, Loading::Initial);
+        let mut pre_started = false;
+        let result = self
+            .publish_candidate_locked(mode, warm, false, &mut pre_started, &mut handoff)
+            .await;
+        if result.is_err() && pre_started {
+            // No package transaction owns this reload. Keep the old routes
+            // and resume admission to their managed scheduler, without
+            // rerunning unrelated startup/load-success hooks.
+            let predecessor = self.current.read().await.clone();
+            if let Some(old) = predecessor {
+                let compensated = async {
+                    old.extensions
+                        .reload_phase(ReloadPhase::ReloadCheck)
+                        .await?;
+                    old.extensions.reload_phase(ReloadPhase::ReloadResume).await
+                }
+                .await;
+                if let Err(error) = compensated {
+                    self.record(format!(
+                        "Could not resume prior plugin scheduler: {error:#}"
+                    ));
+                    if handoff.is_none() {
+                        handoff = Some(self.handoff.write().await);
+                    }
+                    self.publish_reload_fault().await?;
+                    return result.context(RestartRequired);
+                }
+            }
+        }
+        result
+    }
+
+    async fn publish_reload_fault(&self) -> Result<()> {
+        self.reload_fault
+            .store(true, std::sync::atomic::Ordering::Release);
+        let old = self
             .current
             .read()
             .await
-            .as_ref()
-            .filter(|generation| generation.extensions.has_live_worker())
-            .cloned();
+            .clone()
+            .context("missing prior generation")?;
+        old.extensions.retire_admission();
+        *old.effects.write().await = false;
+        let registrations: Vec<_> = old
+            .registrations
+            .iter()
+            .filter(|row| row["dialect"] == "pm")
+            .cloned()
+            .collect();
+        let mut issues = old.issues.clone();
+        issues.push(json!({"family":"legacy","plugin":null,
+            "error":"plugin reload could not restore the previous runtime; restart required"}));
+        let degraded = Arc::new(Generation {
+            worker_updates: old.worker_updates.clone(),
+            active_packets: old.active_packets.clone(),
+            effects: old.effects.clone(),
+            commands: builtins::commands(&registrations)?,
+            routes: Routes::new(registrations.clone())?,
+            extensions: old.extensions.clone(),
+            registrations,
+            issues,
+        });
+        *self.current.write().await = Some(degraded);
+        Ok(())
+    }
+
+    // Execution strategy and registration validation are independent. A warm
+    // package generation must satisfy precisely the same validation policy as
+    // a newly started one. Rollback ordinarily restores within the same host.
+    async fn publish_candidate_locked<'a>(
+        &'a self,
+        mode: Loading,
+        warm: bool,
+        skip_pre: bool,
+        pre_started: &mut bool,
+        handoff: &mut Option<tokio::sync::RwLockWriteGuard<'a, ()>>,
+    ) -> Result<()> {
+        ensure!(!*self.closing.borrow(), "plugin runtime is closing");
+        if warm && self.reload_fault.load(std::sync::atomic::Ordering::Acquire) {
+            bail!(RestartRequired);
+        }
+        // A pre-hook may flush state that the next process reads during import.
+        // Release the current-generation lock before calling into the old event loop.
+        let previous = self.current.read().await.clone();
+        if warm
+            && previous
+                .as_ref()
+                .is_some_and(|g| !g.extensions.supports_transactional_reload())
+        {
+            bail!(RestartRequired);
+        }
+        if warm
+            && previous
+                .as_ref()
+                .is_some_and(|g| g.extensions.pending_retirements())
+        {
+            bail!(RestartRequired);
+        }
+        if warm
+            && previous
+                .as_ref()
+                .is_some_and(|g| g.extensions.has_worker() && !g.extensions.has_live_worker())
+        {
+            bail!(RestartRequired);
+        }
+        let predecessor = previous.filter(|generation| generation.extensions.has_live_worker());
         let startup = if let Some(predecessor) = &predecessor {
-            predecessor
-                .extensions
-                .reload_phase(ReloadPhase::ReloadPre)
-                .await
-                .context("run legacy reload_pre hook")?;
+            if warm {
+                predecessor
+                    .extensions
+                    .reload_phase(ReloadPhase::ReloadCheck)
+                    .await
+                    .context(RestartRequired)?;
+            }
+            if !skip_pre {
+                *pre_started = true;
+                predecessor
+                    .extensions
+                    .reload_phase(ReloadPhase::ReloadPre)
+                    .await
+                    .context("run legacy reload_pre hook")?;
+            }
             WorkerStartup::StagedReload
         } else {
             WorkerStartup::Initial
         };
-        let proof_before = global_reload::proof(self.root(), false).await;
         let partial = matches!(mode, Loading::Initial | Loading::Repair { .. });
         let worker = if self.instance.has_legacy_plugins()? {
             match self.instance.worker(self.explicit_worker.as_deref()) {
@@ -338,16 +485,26 @@ impl Runtime {
             None
         };
         let worker_updates = Arc::new(Mutex::new(()));
+        let effects = Arc::new(RwLock::new(true));
         let endpoint = Arc::new(web_replies::Endpoint(framework::WorkerEndpoint {
             worker_updates: worker_updates.clone(),
+            effects: effects.clone(),
             runtime: self.identity.clone(),
             account: self.transport.clone(),
         }));
-        let reuse = predecessor.filter(|_| matches!(mode, Loading::HotReload));
-        let extensions = if let Some(previous) = reuse {
+        let extensions = if let Some(previous) = predecessor.as_ref().filter(|_| warm) {
             previous
                 .extensions
-                .reload(self.root(), worker.as_deref(), endpoint)
+                .reload(
+                    self.root(),
+                    worker.as_deref(),
+                    endpoint,
+                    if partial {
+                        crate::extensions::LoadMode::Initial
+                    } else {
+                        crate::extensions::LoadMode::Strict
+                    },
+                )
                 .await?
         } else if partial {
             Extensions::load_initial(self.root(), worker.as_deref(), endpoint, startup).await?
@@ -382,33 +539,47 @@ impl Runtime {
         let next = Arc::new(Generation {
             worker_updates,
             active_packets: watch::channel(0).0,
+            effects,
             issues,
             commands,
             extensions: Arc::new(extensions),
             registrations,
             routes,
         });
-        // Run load_success only on a validated replacement. Its requesting callback
-        // can remain suspended in the old worker until the reload returns.
+        // The old scheduler has been paused/drained, and the candidate has
+        // passed complete route/issue validation. Clear old-generation hooks
+        // and stop admitting old routes before starting the candidate's hooks.
+        // Its requesting callback may remain suspended until reload returns.
+        // Old conversation waiters must be able to receive replies while
+        // pre-hooks drain or the candidate imports. Block new admission only
+        // at the final transition. Keep this guard through any rollback repair.
+        if handoff.is_none() {
+            *handoff = Some(self.handoff.write().await);
+        }
+        if let Some(old) = predecessor.as_ref() {
+            old.extensions.retire_admission();
+            old.extensions
+                .reload_phase(ReloadPhase::ReloadRetire)
+                .await
+                .context("retire previous legacy plugin resources")?;
+            // Wait for account work already admitted from the previous
+            // generation, then fence future detached scheduler/timer RPCs.
+            // Authorized in-flight packet callbacks retain their old binding.
+            *old.effects.write().await = false;
+        }
         if matches!(startup, WorkerStartup::StagedReload) {
             next.extensions
                 .reload_phase(ReloadPhase::Reloaded)
                 .await
                 .context("activate replacement legacy plugins")?;
         }
-        let proof_after = global_reload::proof(self.root(), false).await;
-        if proof_before.is_some() && proof_before == proof_after {
-            *next
-                .extensions
-                .global_proof
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = proof_after;
-        }
         // Each packet retains one generation. In-flight callbacks finish with their original bindings.
         let previous = self.current.write().await.replace(next);
         if let Some(previous) = previous {
             self.retire(previous);
         }
+        self.reload_fault
+            .store(false, std::sync::atomic::Ordering::Release);
         self.health.reloaded();
         Ok(())
     }
@@ -449,6 +620,7 @@ impl Runtime {
         let work = self.health.begin();
         let event = Arc::new(event);
         let (generation, packet) = {
+            let _handoff = self.handoff.read().await;
             let current = self.current.read().await;
             let generation = current
                 .as_ref()
@@ -468,7 +640,13 @@ impl Runtime {
         // Run notification alongside routing so a stalled interpreter cannot delay
         // an independent built-in reply.
         let observation = async {
-            if !rules.ignored {
+            if !rules.ignored
+                && (generation.extensions.admitting()
+                    || generation
+                        .registrations
+                        .iter()
+                        .any(|row| row["dialect"] != "pm"))
+            {
                 generation
                     .extensions
                     .observe_packet(event, packet.id)
@@ -476,8 +654,37 @@ impl Runtime {
             }
             Ok::<(), anyhow::Error>(())
         };
-        let (observed, routed) =
-            tokio::join!(biased; observation, generation.routes.dispatch(event, &rules, &invoker));
+        let old_observation = async {
+            if rules.ignored {
+                return;
+            }
+            let observers: Vec<_> = {
+                let mut list = self
+                    .retiring_observers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                list.retain(|entry| {
+                    entry
+                        .upgrade()
+                        .is_some_and(|old| *old.active_packets.borrow() != 0)
+                });
+                list.iter()
+                    .filter_map(Weak::upgrade)
+                    .filter(|old| !Arc::ptr_eq(&old.worker_updates, &generation.worker_updates))
+                    .collect()
+            };
+            for old in observers {
+                if let Ok(pin) = self
+                    .deliveries
+                    .pin_retired_observer(Arc::new(event.clone()), old.clone())
+                {
+                    if let Err(error) = old.extensions.observe_retired_packet(event, pin.id).await {
+                        self.record(format!("Retained conversation observation: {error:#}"));
+                    }
+                }
+            }
+        };
+        let (observed, routed, _) = tokio::join!(biased; observation, generation.routes.dispatch(event, &rules, &invoker), old_observation);
         routed?;
         observed.context("notify legacy conversation waiters")?;
         work.complete();
@@ -525,6 +732,16 @@ impl Runtime {
         let issues = self.issues().await;
         if !issues.is_empty() {
             status["plugin_load_errors"] = Value::Array(issues);
+        }
+        if self.reload_fault.load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .current
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|g| g.extensions.pending_retirements())
+        {
+            status["plugin_reload_requires_restart"] = Value::Bool(true);
         }
         status
     }
@@ -598,16 +815,6 @@ impl Runtime {
             Ok(rows)
         })
         .await?
-    }
-
-    async fn reload_after_change(&self, repair: bool) -> Result<()> {
-        if self.current.read().await.is_none() {
-            Ok(())
-        } else if repair {
-            self.reload_available_locked().await
-        } else {
-            self.load_locked().await
-        }
     }
 
     async fn toggle(&self, name: &str, enabled: bool) -> Result<()> {

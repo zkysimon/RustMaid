@@ -333,7 +333,7 @@ async fn owner_reply_installs_the_checked_file_without_a_local_source() -> Resul
             spelling: "apt",
         };
         let reply = apt.install_document().await?;
-        assert!(reply.as_str().contains("installed"));
+        assert!(reply.as_str().contains("Installed"));
         assert!(!dir.path().join("packages").exists());
         let (plugin, installed) = apt.catalog.installed_file("private").await?;
         assert_eq!(installed, bytes);
@@ -549,8 +549,8 @@ async fn reply_install_preserves_document_identity_both_legacy_sdks_and_activati
                 .any(|r| r["plugin"] == name && r["dialect"] == dialect));
             assert!(
                 reply.contains(&format!(
-                    "{name} {}",
-                    language.text("apt_installed", "installed")
+                    "{}: {name}",
+                    language.text("apt_install_success", "Installed")
                 )),
                 "{reply}"
             );
@@ -707,8 +707,8 @@ async fn catalog_backend_follows_verified_python_not_source_label_in_every_insta
         )?;
         assert!(
             reply.contains(&format!(
-                "catalog_modify {}",
-                language.text("apt_installed", "installed")
+                "{}: catalog_modify",
+                language.text("apt_install_success", "Installed")
             )),
             "{reply}"
         );
@@ -751,7 +751,7 @@ async fn routed_checked_reply_installs_in_the_existing_legacy_worker() -> Result
     let event = command_event(13, false);
     runtime.dispatch(event.clone()).await?;
     let after = runtime.generation().await?;
-    assert!(Arc::ptr_eq(&before.extensions, &after.extensions));
+    assert!(before.extensions.shares_worker(&after.extensions));
     assert!(after
         .registrations
         .iter()
@@ -769,8 +769,8 @@ async fn routed_checked_reply_installs_in_the_existing_legacy_worker() -> Result
     )?;
     assert!(
         reply.contains(&format!(
-            "private_unknown {}",
-            language.text("apt_installed", "installed")
+            "{}: private_unknown",
+            language.text("apt_install_success", "Installed")
         )),
         "{reply}"
     );

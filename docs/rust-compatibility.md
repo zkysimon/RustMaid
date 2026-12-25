@@ -357,83 +357,67 @@ Pyro 的异步命令回调接受 `handler(client, message)`，Modify 接受 `han
 
 ### Reloading plugins
 
-The owner command is **`-reload`**, using the instance's configured command
-prefix. With a name (`-reload example`), reload just that installed plugin
-when possible. With no argument, request a full plugin-generation reload,
-including lifecycle hooks. The Telegram account process itself is not
-restarted. No second command is needed after `apt install`, `apt update` or
-`apt remove`: the package mutation goes through the same activation service.
-Use the distinct `-restart` command to restart the application.
-This is also different from `-update`, which updates RustMaid itself.
+The owner command is **`-reload`**, using the configured command prefix.
+Like the upstream [Pyro command](https://github.com/TeamPGM/PagerMaid-Pyro/blob/35fff9bd735c0bc07f524133e19029cea6821058/pagermaid/modules/reload.py)
+and [Modify command](https://github.com/TeamPGM/PagerMaid-Modify/blob/96b7e623bb036e7f193debd30c85d6c8b2a8aaf0/pagermaid/modules/reload.py),
+it clears and reloads the complete enabled plugin inventory, including
+lifecycle hooks. For compatibility, `-reload example` first validates that
+the named plugin is installed and enabled; it then runs the same full reload.
+An unknown or disabled name is an error.
 
-The upstream [Pyro command](https://github.com/TeamPGM/PagerMaid-Pyro/blob/35fff9bd735c0bc07f524133e19029cea6821058/pagermaid/modules/reload.py)
-and [Modify command](https://github.com/TeamPGM/PagerMaid-Modify/blob/96b7e623bb036e7f193debd30c85d6c8b2a8aaf0/pagermaid/modules/reload.py)
-both call their full `reload_all()` helper without reading a plugin-name
-argument. RustMaid restores that **standalone, no-argument command**; the
-targeted form is an extension. A compatible running Legacy Worker can import a
-fresh plugin generation in the same interpreter.
-
-The Rust parent owns a reversible package change and validates the new routes
-before accepting it. With a supporting Legacy Worker, eligible single-file
-commands can be installed, refreshed, updated or removed in the same process.
-The old and new callback IDs are different: a packet that held an old route
-cannot accidentally run the new code. A successful targeted change does not
-run unrelated global reload hooks. An unacknowledged change is not success.
-
-This is a bounded optimization, not general Python module reloading or a
-security sandbox. The worker must prove both that the old owner can be retired
-and that candidate initialization is safe. Opaque callbacks that were
-already invoked, raw SDK listeners, background resources whose owners are
-uncertain, startup hooks, cross-plugin imports and ambiguous packages can
-require the existing generation-replacement path. Old workers also keep
-their existing behavior. Catalog provenance, attachment authorization and
-checksums are still checked by the original installation paths.
-
-For a reproducible local comparison, use the paired real-app/real-worker
-replays under `rust-tests/bench/`. `plugin-reconcile.py` uses a loopback
-catalog, synthetic plugins and fake Telegram events. `plugin-unload.py`
-exercises a pending unrelated publish during removal and
-`plugin-unload-fallback.py` checks a late Telethon listener and timer.
-The benchmarks measure commands after initial startup, not Internet latency.
+Successful package changes through `apt install`, `apt update`, `apt remove`,
+enable and disable automatically use the same reload path. An update that finds
+nothing to change does not reload. Neither the Rust Telegram account process nor
+its resident Python interpreter is restarted by a normal successful reload.
+Use `-restart` to restart the application explicitly. This is distinct from
+`-update`, which updates RustMaid itself.
 
 ### Full reload without replacing the interpreter
 
-The standalone `-reload` still means **reload all installed plugins**, not update
-the application or just refresh its visible list of commands. If the complete
-healthy Python inventory contains only supported flat, bounded modules and the
-worker supports the transaction, RustMaid stages *every* candidate in new module
-scopes, validates the whole routing table, and swaps it together. Even unchanged
-handlers get fresh identities. A stale callback never starts running the new
-plugin by mistake.
+The Rust parent holds the instance mutation lock and the undo token for any
+package changes. The resident worker creates a fresh logical Python generation
+in a separate asyncio loop and loads every enabled Pyro and Modify plugin.
+Even unchanged handlers get fresh identities; a packet that held an old route
+does not accidentally run the new code. The candidate routing table is
+validated before the package transaction is accepted. Installed but disabled
+plugins remain disabled.
 
-For other inventories, the app builds a complete replacement generation. Current
-app/worker pairs share the running interpreter for explicit reloads, including
-the full fallback of a named reload and the SDK's `await reload_all()`. Packages,
-hooks, scheduled jobs and mixed native/Python inventories use normal discovery.
-Reload-pre runs before import. The app validates the new table and awaits
-load-success before publication. Packets already in progress keep their old SDK
-clients and RPC endpoint until they finish. Retirement cancels that generation's
-asyncio tasks, runs its shutdown hooks, and closes its loop and storage.
+Before import, the preceding generation pauses its managed scheduler, waits
+for its running scheduler work and runs its reload-pre hooks. Candidate tasks
+are held until activation. Once validation is complete, the predecessors stop
+admitting new work, retire their managed scheduler and run shutdown hooks before
+the successor runs load-success hooks. New events wait briefly for the
+publication boundary. Previously admitted callbacks can finish against their
+own generation with fenced effects, and their conversation observers are
+preserved while needed. Old tasks, listeners, storage and the loop are retired
+after the handoff. The worker also tracks managed default-executor work so
+cancellation of an asyncio wrapper cannot masquerade as completion of an
+underlying thread.
 
-Each full generation has a dedicated asyncio thread. Imported third-party
-libraries and process-wide Python state survive reload. Plugins that allocate
-their own threads or process-global resources should release them in their
-lifecycle hooks. For plugins that require Python's main thread (for example,
-to install OS signal handlers), start the app with
-`PAGERMAID_LEGACY_GENERATIONS=0` to select the single-generation worker.
-Older workers, forced process retirement and crash recovery also use a fresh
-process. Package installation/removal retains its own activation policy.
+On candidate failure, package changes are rolled back and the old versions
+reloaded in the resident interpreter, or the prior live generation is resumed
+when its managed state can be restored. A failed manual reload likewise restores
+the still-admitted scheduler where possible. No unacknowledged change is
+reported as success. If recovery cannot safely restore the old runtime,
+RustMaid reports an explicit restart requirement rather than silently starting a
+new Python process. First startup and recovery of an actually failed worker are
+separate from normal plugin reloads.
 
-To time the routed command with actual hooks, run
+Imported third-party libraries and process-wide Python state survive a reload.
+Generation tracking is not a security sandbox or a guarantee that arbitrary
+Python code is reversible. Plugin authors should release independently owned
+threads and process-global resources in their lifecycle hooks. The runtime
+checks observed shared-module mutations and unmanaged threads and can reject
+unsafe transitions; it cannot track every foreign mutable object, executor or
+external side effect. An incompatible older worker requires a deliberate
+restart after upgrading the app/worker pair. Catalog provenance, attachment
+authorization and checksums continue to be checked by the installation paths.
+
+To time the actual routed command with hooks, use
 `python rust-tests/bench/global-reload.py APP WORKER --lifecycle`.
-The replay checks every command, verifies hook order, records each worker PID
-and times the interval between callbacks around the final acknowledgement.
-Omit `--lifecycle` to measure the bounded-listener path.
-
-A full worker replacement still validates Python syntax and encoding before
-running plugin bodies. If every enabled entry in that batch is a single file
-whose backend is already explicitly recorded, it need not walk every syntax
-tree a second time to infer dialect and distinguish entrypoints from helper
-modules: both decisions are already fixed. A package or even one unpinned
-entry keeps the complete classification for the whole batch. This shortens a
-phase of the cold path without skipping user hooks or either SDK's checks.
+The offline replay verifies commands, hook order and worker identity.
+The regression tests under `application::apt::tests` also exercise successful
+install/update/remove, failed candidates, scheduler recovery, packet fencing
+and worker reuse with both SDKs. The older targeted-unload/reconcile benchmark
+harnesses describe the pre-full-reload implementation and are historical,
+not measurements of the current activation policy.

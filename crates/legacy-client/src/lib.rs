@@ -125,7 +125,10 @@ pub enum WorkerStartup {
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReloadPhase {
+    ReloadCheck,
     ReloadPre,
+    ReloadResume,
+    ReloadRetire,
     Reloaded,
 }
 
@@ -190,6 +193,7 @@ struct Client {
     heartbeats: Capacity,
     lifecycle: Lifecycle,
     next_id: Mutex<u64>,
+    retirements_pending: std::sync::atomic::AtomicUsize,
     timeouts: Timeouts,
 }
 
@@ -294,6 +298,7 @@ impl LegacyClient {
                 heartbeats: Capacity::new(MAX_HEARTBEATS, 256),
                 lifecycle: Lifecycle::default(),
                 next_id: Mutex::new(1),
+                retirements_pending: std::sync::atomic::AtomicUsize::new(0),
                 timeouts,
             }),
             generation: None,
@@ -317,6 +322,22 @@ impl LegacyClient {
         self.generation
             .as_ref()
             .map_or(&self.process.startup, |g| &g.startup)
+    }
+
+    pub fn supports_reload_transaction(&self) -> bool {
+        self.startup().reload_transaction_v2 && self.generation.is_some()
+    }
+
+    pub fn pending_retirements(&self) -> bool {
+        self.process
+            .retirements_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+    }
+
+    /// True when two logical generations are hosted by the same interpreter.
+    pub fn shares_process(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.process, &other.process)
     }
 
     pub fn registrations(&self) -> &[Registration] {
