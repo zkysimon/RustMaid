@@ -8,13 +8,13 @@ use crate::{
 };
 
 const PART_SIZE: usize = 512 * 1024;
-const MAX_IMAGE: usize = 10 * 1024 * 1024;
+const SMALL_FILE: usize = 10 * 1024 * 1024;
 
 struct Image {
     location: e::InputFileLocation,
     dc: i32,
     size: usize,
-    name: &'static str,
+    name: String,
 }
 
 fn image(reply: &Reply) -> Result<Image> {
@@ -32,7 +32,7 @@ fn image(reply: &Reply) -> Result<Image> {
                     e::PhotoSize::Progressive(s) => Some((&s.r#type, *s.sizes.last()?)),
                     _ => None,
                 })
-                .filter(|(_, size)| *size > 0 && *size as usize <= MAX_IMAGE)
+                .filter(|(_, size)| *size > 0)
                 .max_by_key(|(_, size)| *size)
                 .ok_or_else(unsupported)?;
             (
@@ -45,19 +45,24 @@ fn image(reply: &Reply) -> Result<Image> {
                 .into(),
                 photo.dc_id,
                 i64::from(size),
-                "profile.jpg",
+                "profile.jpg".to_owned(),
             )
         }
         Some(e::MessageMedia::Document(media)) => {
             let Some(e::Document::Document(doc)) = &media.document else {
                 return Err(unsupported());
             };
-            let name = match doc.mime_type.as_str() {
-                "image/jpeg" | "image/jpg" => "profile.jpg",
-                "image/png" => "profile.png",
-                "image/webp" => "profile.webp",
-                _ => return Err(unsupported()),
+            let mime = doc.mime_type.to_ascii_lowercase();
+            let ext = mime
+                .strip_prefix("image/")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(unsupported)?;
+            let ext = match ext {
+                "jpeg" => "jpg",
+                s if s.bytes().all(|b| b.is_ascii_alphanumeric()) => s,
+                _ => "img",
             };
+            let name = format!("profile.{ext}");
             (
                 t::InputDocumentFileLocation {
                     id: doc.id,
@@ -73,17 +78,15 @@ fn image(reply: &Reply) -> Result<Image> {
         }
         _ => return Err(unsupported()),
     };
-    if !(1..=MAX_IMAGE as i64).contains(&size) {
-        return Err(translated_error(
-            "pfp_too_large",
-            "Choose an image up to 10 MiB.",
-        ));
-    }
+    let size = usize::try_from(size)
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(unsupported)?;
     ensure!(dc > 0, "missing Telegram media datacenter");
     Ok(Image {
         location,
         dc,
-        size: size as usize,
+        size,
         name,
     })
 }
@@ -145,9 +148,10 @@ impl Command<'_> {
         }
         let file_id = rand::random();
         let mut checksum = md5::Context::new();
-        let parts = image.size.div_ceil(PART_SIZE);
+        let parts = i32::try_from(image.size.div_ceil(PART_SIZE))?;
+        let big = image.size > SMALL_FILE;
         for part in 0..parts {
-            let offset = part * PART_SIZE;
+            let offset = part as usize * PART_SIZE;
             let result = self
                 .rpc_dc(
                     &f::upload::GetFile {
@@ -170,26 +174,45 @@ impl Command<'_> {
                 data.bytes.len() == PART_SIZE.min(image.size - offset),
                 "incomplete image download"
             );
-            checksum.consume(&data.bytes);
-            let stored = self
-                .rpc(&f::upload::SaveFilePart {
+            let stored = if big {
+                self.rpc(&f::upload::SaveBigFilePart {
                     file_id,
-                    file_part: part as i32,
+                    file_part: part,
+                    file_total_parts: parts,
                     bytes: data.bytes,
                 })
-                .await?;
+                .await?
+            } else {
+                checksum.consume(&data.bytes);
+                self.rpc(&f::upload::SaveFilePart {
+                    file_id,
+                    file_part: part,
+                    bytes: data.bytes,
+                })
+                .await?
+            };
             ensure!(stored, "Telegram rejected a profile photo part");
         }
-        let file = t::InputFile {
-            id: file_id,
-            parts: parts as i32,
-            name: image.name.to_owned(),
-            md5_checksum: format!("{:x}", checksum.finalize()),
+        let file: e::InputFile = if big {
+            t::InputFileBig {
+                id: file_id,
+                parts,
+                name: image.name,
+            }
+            .into()
+        } else {
+            t::InputFile {
+                id: file_id,
+                parts,
+                name: image.name,
+                md5_checksum: format!("{:x}", checksum.finalize()),
+            }
+            .into()
         };
         self.rpc(&f::photos::UploadProfilePhoto {
             fallback: false,
             bot: None,
-            file: Some(file.into()),
+            file: Some(file),
             video: None,
             video_start_ts: None,
             video_emoji_markup: None,

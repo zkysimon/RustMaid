@@ -86,6 +86,11 @@ fn main() -> Result<()> {
                 pyo3::ffi::c_str!("pagermaid_legacy_sdk.py"),
                 pyo3::ffi::c_str!("_pagermaid_legacy_sdk"),
             )?;
+            py.run(
+                pyo3::ffi::c_str!(include_str!("../../../compat/python/evaluate.py")),
+                Some(&sdk.dict()),
+                None,
+            )?;
             // Capture the SDK constructors before the first plugin can install
             // pyromod patches. Each generation attaches its own listeners.
             for (managed, base) in [("Pyro", "Client"), ("Modify", "TelegramClient")] {

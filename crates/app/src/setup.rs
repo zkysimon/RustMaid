@@ -130,8 +130,8 @@ impl Wizard {
         self.credentials(&provided, &mut ask, &mut replace)?;
         if !provided("WEB_SECRET_KEY") {
             if let Some(key) = self.web_key(&mut ask)? {
-                replace("  enable", "False", "True")?;
                 replace("  secret_key", "RANDOM_STRING_HERE", &key)?;
+                config = config.replacen("  enable: false", "  enable: true", 1);
             }
         }
         Ok(config)
@@ -307,8 +307,19 @@ mod tests {
         assert_eq!(yaml["api_id"], "42");
         assert_eq!(yaml["api_hash"], hash);
         assert_eq!(yaml["web_interface"]["secret_key"], key);
-        assert_eq!(yaml["web_interface"]["enable"], "True");
-        assert_eq!(yaml["web_login"], "False");
+        assert_eq!(yaml["web_interface"]["enable"], true);
+        assert_eq!(yaml["web_login"], false);
+        assert!(yaml["disabled_cmd"].as_sequence().unwrap().is_empty());
+        for obsolete in [
+            "git_ssh",
+            "speed_test_path",
+            "allow_analytic",
+            "update_check",
+            "use_pb",
+            "mtp_secret",
+        ] {
+            assert!(yaml.get(obsolete).is_none(), "{obsolete}");
+        }
         assert!(config.contains("# Locale settings"));
         Ok(())
     }
@@ -326,7 +337,7 @@ mod tests {
                 assert_eq!(yaml["application_language"].as_str(), Some(*code));
                 assert_eq!(yaml["api_id"], "ID_HERE");
                 assert_eq!(yaml["api_hash"], "HASH_HERE");
-                assert_eq!(yaml["web_interface"]["enable"], "False");
+                assert_eq!(yaml["web_interface"]["enable"], false);
                 assert_eq!(yaml["web_interface"]["secret_key"], "RANDOM_STRING_HERE");
             }
         }

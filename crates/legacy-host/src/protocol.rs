@@ -89,9 +89,8 @@ impl Output {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ReloadPhase {
-    ReloadCheck,
+    Startup,
     ReloadPre,
-    ReloadResume,
     ReloadRetire,
     Reloaded,
 }
@@ -128,6 +127,16 @@ enum Request {
         matched_prefix: Option<String>,
         matched_command: Option<String>,
         packet_id: Option<u64>,
+    },
+    Language {
+        id: u64,
+        name: String,
+    },
+    Evaluate {
+        id: u64,
+        packet_id: u64,
+        event: Event,
+        code: String,
     },
     Observe {
         id: u64,
@@ -516,6 +525,7 @@ impl Wire {
         slf: &Bound<'_, Self>,
         id: u64,
         route: Option<(String, String)>,
+        code: Option<String>,
         event: Event,
         matched: Option<(String, String)>,
         packet_id: Option<u64>,
@@ -561,7 +571,11 @@ impl Wire {
                 .emit(json!({"type":"result","id":id,"actions":[],
                 "stop":false,"propagation":"skipped"}));
         }
-        let coroutine = if let Some(key) = route {
+        let coroutine = if let Some(code) = code {
+            running
+                .bridge
+                .call_method1(py, "owner_eval", (event, code))?
+        } else if let Some(key) = route {
             let (dialect, kind) = running.routes.get(&key).ok_or_else(|| {
                 PyKeyError::new_err(format!("unknown handler {}/{}", key.0, key.1))
             })?;
@@ -624,15 +638,19 @@ impl Wire {
         running.reconcile_plan = None;
         running.global_plan = None;
         let method = match (phase, running.startup.is_some()) {
-            (ReloadPhase::ReloadCheck, true) => "reload_check",
             (ReloadPhase::ReloadPre, true) => "reload_pre",
-            (ReloadPhase::ReloadResume, true) => "reload_resume",
             (ReloadPhase::ReloadRetire, true) => "reload_retire",
+            (ReloadPhase::Startup, false) => "startup",
             (ReloadPhase::Reloaded, false) => "reloaded",
             _ => return Err(PyRuntimeError::new_err("invalid lifecycle transition")),
         };
+        if matches!(phase, ReloadPhase::ReloadRetire) {
+            running
+                .retired_routes
+                .extend(running.routes.keys().cloned());
+        }
         let generation_tasks = running.bridge.bind(py).getattr("generation_tasks")?;
-        if matches!(phase, ReloadPhase::Reloaded) {
+        if matches!(phase, ReloadPhase::Startup | ReloadPhase::Reloaded) {
             running
                 .runtime
                 .bind(py)
@@ -646,8 +664,6 @@ impl Wire {
             running
                 .bridge
                 .call_method1(py, "retire", (&running.runtime,))?
-        } else if matches!(phase, ReloadPhase::ReloadCheck) {
-            running.bridge.call_method0(py, "check_reload")?
         } else {
             running.runtime.call_method0(py, method)?
         };
@@ -656,7 +672,7 @@ impl Wire {
         let task = running.event_loop.call_method1(py, "create_task", (hook,));
         scope.call_method1("reset", (token,))?;
         let task = task?;
-        if matches!(phase, ReloadPhase::Reloaded) {
+        if matches!(phase, ReloadPhase::Startup | ReloadPhase::Reloaded) {
             running.bridge.setattr(py, "starting", &task)?;
             running.startup = Some(task.clone_ref(py));
         }
@@ -976,25 +992,7 @@ impl Wire {
         let loaded = pagermaid_legacy_facade::install(py, &root, bridge.bind(py));
         generation_tasks.setattr("importing", false)?;
         let runtime = loaded?;
-        // SqliteDict owns a real Python worker thread for each generation.
-        // It remains valid until that generation's callbacks drain and
-        // runtime.detach closes the connection.
-        let shared = runtime.bind(py).getattr("shared")?;
-        let sqlite = shared.call_method1("get", ("sqlite",))?;
-        if !sqlite.is_none() {
-            if let Ok(connection) = sqlite.getattr("conn") {
-                generation_tasks
-                    .getattr("owned_threads")?
-                    .call_method1("add", (connection,))?;
-            }
-        }
         if staged {
-            // A rejected import must detach its private scope, and must not
-            // execute arbitrary plugin shutdown hooks that were never activated.
-            if let Err(error) = bridge.call_method0(py, "check_staged_import") {
-                let _ = runtime.call_method0(py, "detach");
-                return Err(error);
-            }
             let shared = runtime.bind(py).getattr("shared")?;
             shared.set_item("_reload_unactivated", true)?;
             let scheduler = shared.call_method1("get", ("scheduler",))?;
@@ -1059,7 +1057,6 @@ impl Wire {
         let event_loop = event_loop.unbind();
         ready["type"] = "ready".into();
         ready["reload_hooks"] = true.into();
-        ready["reload_transaction_v2"] = true.into();
         ready["plugin_unload_v1"] = true.into();
         ready["plugin_reconcile_v1"] = true.into();
         ready["plugin_reconcile_all_v1"] = true.into();
@@ -1126,6 +1123,7 @@ impl Wire {
                         slf,
                         id,
                         Some((plugin, handler)),
+                        None,
                         event,
                         matched_prefix.zip(matched_command),
                         packet_id,
@@ -1133,11 +1131,41 @@ impl Wire {
                 };
                 (id, result)
             }
+            Request::Language { id, name } => (
+                id,
+                (|| {
+                    let wire = slf.borrow();
+                    let runtime = wire
+                        .running
+                        .as_ref()
+                        .ok_or_else(|| PyRuntimeError::new_err("worker is disconnected"))?;
+                    let shared = runtime.runtime.bind(slf.py()).getattr("shared")?;
+                    pagermaid_legacy_facade::set_language(
+                        shared.downcast::<PyDict>()?,
+                        &wire.root,
+                        &name,
+                    )?;
+                    wire.output
+                        .emit(json!({"type":"result","id":id,"actions":[],"stop":false}))
+                })(),
+            ),
+            Request::Evaluate {
+                id,
+                packet_id,
+                event,
+                code,
+            } => (
+                id,
+                Self::schedule(slf, id, None, Some(code), event, None, Some(packet_id)),
+            ),
             Request::Observe {
                 id,
                 event,
                 packet_id,
-            } => (id, Self::schedule(slf, id, None, event, None, packet_id)),
+            } => (
+                id,
+                Self::schedule(slf, id, None, None, event, None, packet_id),
+            ),
             Request::RpcResult { id, body } => return slf.borrow_mut().reply(slf.py(), id, body),
         };
         if let Err(err) = result {
@@ -1719,6 +1747,9 @@ fn completion(result: &Bound<'_, PyAny>) -> PyResult<Value> {
         frame["stop"] = json!(outcome == "stop");
         frame["propagation"] = json!(outcome);
     } else if let Some(object) = value.as_object() {
+        if let Some(output) = object.get("evaluation") {
+            frame["evaluation"] = output.clone();
+        }
         if let Some(actions) = object.get("actions") {
             let actions: Vec<Action> = serde_json::from_value(actions.clone()).map_err(invalid)?;
             frame["actions"] = json!(actions);

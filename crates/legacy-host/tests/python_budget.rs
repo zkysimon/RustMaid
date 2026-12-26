@@ -50,12 +50,7 @@ fn first_party_runtime_python_stays_within_the_legacy_adapter() -> io::Result<()
         "first-party runtime Python: {} files, {total} nonblank, noncomment lines",
         files.len()
     );
-    // Same-process reload adds adapter-only bookkeeping for the SDK's Python
-    // objects: asyncio task ownership, actual executor futures, shared module
-    // bindings and APScheduler job snapshots. The transaction, validation,
-    // routing, admission and process supervision remain in Rust. Keep a tight
-    // explicit budget (519 lines at the time of this change) and retain the
-    // prohibition on Python sources in crates above.
+    // Adapter-only Python covers SDK tasks, lifecycle and owner execution.
     const MAX_RUNTIME_ADAPTER_LINES: usize = 530;
     assert!(
         total <= MAX_RUNTIME_ADAPTER_LINES,

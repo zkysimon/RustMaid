@@ -532,7 +532,7 @@ impl Files<'_> {
         self.save_attachment(
             name,
             bytes,
-            derived,
+            Some(derived),
             Some((&from, !filename.ends_with(".disabled"))),
         )?;
         Ok(name.to_owned())
@@ -543,7 +543,7 @@ impl Files<'_> {
         &self,
         name: &str,
         bytes: Vec<u8>,
-        derived: Dialect,
+        derived: Option<Dialect>,
         local_move: Option<(&Dir, bool)>,
     ) -> Result<(LocalPlugin, RestorePoint)> {
         self.check_package_directory(name)?;
@@ -575,15 +575,21 @@ impl Files<'_> {
         };
         let loader = configured
             .or_else(|| manual.as_ref().and_then(dialect))
-            .unwrap_or(derived);
-        let mut origin = json!({"dialect":derived, "managed_loader_dialect":loader});
+            .or(derived);
+        // Unpinned manual files follow the worker's normal auto-detection.
+        // Keep an origin for the file digest, without writing a forced SDK.
+        let mut origin = json!({"dialect":derived.or(loader).unwrap_or(Dialect::Pyro), "managed_loader_dialect":loader});
         if local_move.is_none() {
             origin["installed_sha256"] = json!(content_sha256(&bytes));
         }
         if let Some(manual) = manual {
             origin["prior_loader_override"] = manual;
         }
-        maps.dialects.set(name, json!(loader));
+        if let Some(loader) = loader {
+            maps.dialects.set(name, json!(loader));
+        } else {
+            maps.dialects.remove(name);
+        }
         maps.origins.set(name, origin);
         maps.legacy.remove(name);
         self.publish(
@@ -591,7 +597,7 @@ impl Files<'_> {
             maps,
             bytes,
             enabled,
-            loader,
+            loader.unwrap_or(Dialect::Pyro),
             local_move.map(|(dir, _)| dir),
         )
     }
@@ -628,8 +634,15 @@ impl Files<'_> {
     ) -> Result<(LocalPlugin, Vec<u8>)> {
         let snapshot =
             self.inspect_limited(name, &Manifests::read(self)?, Some(16 * 1024 * 1024))?;
-        let plugin = snapshot.verified(qualifier, sources)?.clone();
-        Ok((plugin, snapshot.contents.context("missing plugin file")?))
+        let mut plugin = snapshot.verified(qualifier, sources)?.clone();
+        let bytes = snapshot.contents.context("missing plugin file")?;
+        // Only a later request for file metadata needs an SDK hint. Installation
+        // and rollback never parse the selected Telegram attachment.
+        if snapshot.preference.is_none() && plugin.origin.as_ref().is_some_and(|o| o.url.is_none())
+        {
+            plugin.dialect = legacy::verified_source_dialect(&bytes).or(plugin.dialect);
+        }
+        Ok((plugin, bytes))
     }
 
     fn inspect(&self, name: &str, maps: &Manifests) -> Result<Snapshot> {

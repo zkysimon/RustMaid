@@ -114,6 +114,8 @@ fn language_change_reaches_already_installed_python_plugins() -> Result<()> {
         root.path().join("plugins/probe_lang.py"),
         r#"from pagermaid.listener import listener
 from pagermaid.config import Config
+with open("imports.txt", "a") as output:
+    print("loaded", file=output)
 
 @listener(command="probe_lang")
 async def probe_lang(message):
@@ -142,18 +144,17 @@ async def probe_lang(message):
         .lines()
         .map(serde_json::from_str)
         .collect::<serde_json::Result<Vec<Value>>>()?;
-    // Reload may cross the slow-command threshold on a cold or busy worker.
-    // If present, the progress edit and the final receipt must target the same command.
+    assert_eq!(
+        fs::read_to_string(root.path().join("imports.txt"))?
+            .lines()
+            .count(),
+        1
+    );
     ensure!(
-        matches!(records.len(), 1 | 2)
-            && records.iter().all(|r| r["action"]["op"] == "edit"
-                && r["action"]["chat_id"] == 101
-                && r["action"]["message_id"] == 2)
-            && (records.len() == 1
-                || matches!(
-                    records[0]["action"]["text"].as_str(),
-                    Some("正在重载插件…" | "Reloading plugins…")
-                ))
+        records.len() == 1
+            && records[0]["action"]["op"] == "edit"
+            && records[0]["action"]["chat_id"] == 101
+            && records[0]["action"]["message_id"] == 2
             && records
                 .last()
                 .and_then(|r| r["action"]["text"].as_str())

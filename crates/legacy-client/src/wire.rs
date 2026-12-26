@@ -81,6 +81,16 @@ pub(crate) enum Outgoing<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         matched_command: Option<&'a str>,
     },
+    Language {
+        id: u64,
+        name: &'a str,
+    },
+    Evaluate {
+        id: u64,
+        packet_id: u64,
+        event: &'a Event,
+        code: &'a str,
+    },
     Observe {
         id: u64,
         #[serde(skip_serializing_if = "Option::is_none")]

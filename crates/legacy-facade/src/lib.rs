@@ -18,7 +18,7 @@
 //! When `bridge.pyro._pagermaid_dialogs.pending` is true, forward each new
 //! message once to its awaitable `observe(message)`. The optional event field
 //! `_pagermaid_match = (matched_prefix, matched_command)` carries live router aliases.
-pub use pagermaid_legacy_services::WebChange;
+pub use pagermaid_legacy_services::{set_language, WebChange};
 use pyo3::prelude::*;
 use std::path::Path;
 

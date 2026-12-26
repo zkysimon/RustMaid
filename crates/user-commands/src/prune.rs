@@ -9,7 +9,6 @@ use crate::{
     rpc, translated_error, Command,
 };
 
-const MAX_PRUNE: i32 = 1000;
 const PAGE_SIZE: i32 = 100;
 
 struct Selection {
@@ -165,7 +164,7 @@ impl Command<'_> {
         // Collect before deleting. Fetch recent history first because a new
         // message may not be in Telegram's sender search index yet.
         let mut recent = true;
-        for page_number in 1..=32 {
+        loop {
             if selected.len() >= selection.limit {
                 break;
             }
@@ -208,12 +207,6 @@ impl Command<'_> {
             if oldest <= selection.first || !more || oldest == offset {
                 break;
             }
-            if page_number == 32 && selected.len() < selection.limit {
-                return Err(translated_error(
-                    "prune_page_limit",
-                    "The requested selection requires more than 32 pages. Choose a smaller range.",
-                ));
-            }
             offset = oldest;
         }
         while selected.len() > selection.limit {
@@ -248,20 +241,11 @@ impl Command<'_> {
                 ));
             }
             first = reply_id.unwrap();
-            if command - first > MAX_PRUNE {
-                return Err(translated_error(
-                    "prune_range_limit",
-                    "The prune range may span at most 1000 preceding message IDs.",
-                ));
-            }
-            MAX_PRUNE as usize
+            usize::MAX
         } else {
-            arg.parse::<usize>()
-                .ok()
-                .filter(|n| *n <= MAX_PRUNE as usize)
-                .ok_or_else(|| {
-                    translated_error("arg_error", "Specify a message count from 0 to 1000.")
-                })?
+            arg.parse::<usize>().ok().ok_or_else(|| {
+                translated_error("arg_error", "Specify a non-negative message count.")
+            })?
         };
         let dialog = self.dialog(self.event.chat_id).await?;
         let reply = match reply_id {

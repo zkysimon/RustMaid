@@ -17,10 +17,16 @@ const MAX_LINES: usize = 1_000;
 /// counts skip lines from the start. Each read is limited to 256 KiB and 1,000 lines.
 pub async fn instance_log_tail(root: &Path, count: i64) -> io::Result<String> {
     let root = root.to_path_buf();
-    tokio::task::spawn_blocking(move || read(&root, count)).await?
+    tokio::task::spawn_blocking(move || read(&root, Some(count))).await?
 }
 
-fn read(root: &Path, count: i64) -> io::Result<String> {
+/// Owner exports use the document limit instead of the Web page size.
+pub async fn instance_log_export(root: &Path) -> io::Result<String> {
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || read(&root, None)).await?
+}
+
+fn read(root: &Path, count: Option<i64>) -> io::Result<String> {
     let root = Dir::open_ambient_dir(root, ambient_authority())?;
     let data = root.open_dir_nofollow("data")?;
     let mut options = OpenOptions::new();
@@ -44,8 +50,12 @@ fn read(root: &Path, count: i64) -> io::Result<String> {
         ));
     }
 
-    let size = metadata.len().min(MAX_BYTES);
-    if count >= 0 {
+    let size = metadata.len().min(if count.is_some() {
+        MAX_BYTES
+    } else {
+        16 * 1024 * 1024
+    });
+    if count.unwrap_or_default() >= 0 {
         file.seek(SeekFrom::Start(metadata.len() - size))?;
     }
     // Pin the length even if the writer continues appending during this read.
@@ -54,6 +64,7 @@ fn read(root: &Path, count: i64) -> io::Result<String> {
     let text = String::from_utf8_lossy(&bytes)
         .replace("\r\n", "\n")
         .replace('\r', "\n");
+    let Some(count) = count else { return Ok(text) };
     let lines = text.split_inclusive('\n');
     if count < 0 {
         let skip = usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX);
@@ -97,6 +108,14 @@ mod tests {
             .unwrap()
             .is_empty());
         fs::write(&log, "x\n".repeat(MAX_LINES + 20)).unwrap();
+        assert_eq!(
+            instance_log_export(instance.path())
+                .await
+                .unwrap()
+                .lines()
+                .count(),
+            MAX_LINES + 20
+        );
         assert_eq!(
             instance_log_tail(instance.path(), i64::MAX)
                 .await

@@ -7,22 +7,19 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use async_trait::async_trait;
 use pagermaid_model::{Action, Event, FormattedText, TextStyle};
-use pagermaid_services::{
-    diagnostics,
-    restart::{Receipt, Target},
-};
+use pagermaid_services::restart::{Receipt, Target};
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, Notify, OnceCell};
 
 use super::Runtime;
 use crate::{contract::MANAGEMENT, transport::Transport};
 
-fn is_diagnostic(handler: &str) -> bool {
+fn is_execution(handler: &str) -> bool {
     matches!(handler, "sh" | "eval")
 }
 
 pub(super) fn handles(handler: &str) -> bool {
-    matches!(handler, "restart" | "send_log") || is_diagnostic(handler)
+    matches!(handler, "restart" | "send_log") || is_execution(handler)
 }
 
 pub(super) fn validate_worker_request(method: &str, action: &Action) -> Result<()> {
@@ -30,7 +27,7 @@ pub(super) fn validate_worker_request(method: &str, action: &Action) -> Result<(
         action.extra["params"] == json!({"arguments":""}),
         "system commands do not accept worker parameters"
     );
-    if is_diagnostic(method) {
+    if is_execution(method) {
         ensure!(
             action.chat_id == 0
                 && action.message_id.is_none()
@@ -39,7 +36,7 @@ pub(super) fn validate_worker_request(method: &str, action: &Action) -> Result<(
                     .extra
                     .as_object()
                     .is_some_and(|fields| fields.len() == 3),
-            "diagnostics only accept the active packet and command name"
+            "commands only accept the active packet and command name"
         );
     }
     Ok(())
@@ -49,12 +46,12 @@ pub(super) fn registrations(language: &pagermaid_services::i18n::Catalog) -> [Va
     [
         ("restart", "Restart RustMaid", None),
         ("send_log", "Send filtered runtime logs to your Saved Messages.", None),
-        ("sh", "Show the version or echo literal text in Saved Messages.", Some("version | echo <text>")),
-        ("eval", "Calculate a bounded literal or arithmetic expression in Saved Messages.", Some("<expression>")),
+        ("sh", "Run a shell command in Saved Messages.", Some("<command>")),
+        ("eval", "Run Python in Saved Messages.", Some("<code>")),
     ].map(|(name, fallback, usage)| {
         let mut row = json!({
             "plugin": MANAGEMENT, "handler": name, "dialect":"pm", "command":name,
-            "kind": if is_diagnostic(name) { "message" } else { "messages" },
+            "kind": if is_execution(name) { "message" } else { "messages" },
             "sudo":false, "need_admin":true, "builtin":true,
             "permission":format!("system.{name}"), "description":language.text(&format!("{name}_des"), fallback)
         });
@@ -69,26 +66,8 @@ pub(super) fn registrations(language: &pagermaid_services::i18n::Catalog) -> [Va
 pub(super) struct PacketState {
     accepted: OnceCell<()>,
     send_log_outcome: Mutex<Option<std::result::Result<(), &'static str>>>,
-    diagnostic_edit: Mutex<Option<std::result::Result<(), &'static str>>>,
+    execution: Mutex<Option<std::result::Result<(), &'static str>>>,
     restart: OnceLock<Arc<Notify>>,
-}
-
-impl PacketState {
-    async fn edit_diagnostic(&self, owner: &Owner<'_>, edit: Action) -> Result<()> {
-        let mut outcome = self.diagnostic_edit.lock().await;
-        if let Some(result) = *outcome {
-            return result.map_err(anyhow::Error::msg);
-        }
-        // A cancelled future or a lost acknowledgement may already have edited Telegram.
-        // Remember that attempt before awaiting it so the same packet cannot issue it twice.
-        *outcome = Some(Err("diagnostic edit was interrupted"));
-        let result = owner
-            .edit(edit)
-            .await
-            .map_err(|_| "diagnostic edit was not confirmed");
-        *outcome = Some(result);
-        result.map_err(anyhow::Error::msg)
-    }
 }
 
 impl Drop for PacketState {
@@ -101,9 +80,9 @@ impl Drop for PacketState {
     }
 }
 
-struct Owner<'a> {
-    id: i64,
-    transport: &'a dyn Transport,
+pub(super) struct Owner<'a> {
+    pub(super) id: i64,
+    pub(super) transport: &'a dyn Transport,
 }
 
 #[async_trait]
@@ -118,6 +97,21 @@ impl pagermaid_user_commands::Host for Owner<'_> {
 }
 
 impl Owner<'_> {
+    async fn output(&self, event: &Event, text: &str) -> Result<()> {
+        let text = text.trim_end();
+        if text.encode_utf16().count() > 4096 {
+            return pagermaid_user_commands::send_command_output(event, self, text).await;
+        }
+        let mut formatted = FormattedText::new();
+        let style = if text.contains('\n') {
+            TextStyle::Pre(String::new())
+        } else {
+            TextStyle::Code
+        };
+        formatted.styled(style, if text.is_empty() { "''" } else { text });
+        self.edit(event.formatted_response(formatted)).await
+    }
+
     fn not_modified(error: &anyhow::Error) -> bool {
         error
             .downcast_ref::<pagermaid_telegram::TransportError>()
@@ -125,12 +119,75 @@ impl Owner<'_> {
             .is_some_and(|r| r.name == "MESSAGE_NOT_MODIFIED")
     }
 
-    async fn edit(&self, action: Action) -> Result<()> {
+    pub(super) async fn edit(&self, action: Action) -> Result<()> {
         match self.transport.invoke_as_owner(self.id, action).await {
             Err(error) if Self::not_modified(&error) => Ok(()),
             result => result.map(|_| ()),
         }
     }
+}
+
+// Combine stdout and stderr in command order. Keep draining after the
+// Telegram document limit so a verbose child can still finish.
+async fn shell(root: &std::path::Path, code: &str) -> Result<String> {
+    use std::io::Read;
+    use tokio::process::Command;
+    if matches!(
+        code.trim_end(),
+        "version" | "rustmaid --version" | "pagermaid --version"
+    ) {
+        return Ok(format!("RustMaid {}", pagermaid_model::VERSION));
+    }
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("cmd.exe");
+        command.raw_arg(format!(r#"/D /S /C "{code}""#));
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let shell = std::env::var_os("SHELL")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                if std::path::Path::new("/bin/bash").is_file() {
+                    "/bin/bash".into()
+                } else {
+                    "/bin/sh".into()
+                }
+            });
+        let mut command = Command::new(shell);
+        command.arg("-c").arg(code);
+        command
+    };
+    let (mut reader, writer) = std::io::pipe()?;
+    let mut child = command
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(writer.try_clone()?)
+        .stderr(writer)
+        .kill_on_drop(true)
+        .spawn()?;
+    drop(command);
+    let output = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        const LIMIT: usize = 16 * 1024 * 1024;
+        const TRUNCATED: &str = "\n[output truncated]";
+        let mut bytes = Vec::new();
+        reader.by_ref().take(LIMIT as u64).read_to_end(&mut bytes)?;
+        let discarded = std::io::copy(&mut reader, &mut std::io::sink())?;
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if discarded != 0 || text.len() > LIMIT {
+            text.truncate(text.floor_char_boundary(LIMIT - TRUNCATED.len()));
+            text.push_str(TRUNCATED);
+        }
+        Ok(text)
+    });
+    let status = child.wait().await?;
+    let text = output.await??;
+    Ok(if text.trim().is_empty() {
+        status.to_string()
+    } else {
+        text
+    })
 }
 
 pub(super) fn owner(event: &Event) -> Result<i64> {
@@ -149,6 +206,36 @@ pub(super) fn owner(event: &Event) -> Result<i64> {
 }
 
 impl Runtime {
+    async fn evaluate(
+        &self,
+        extensions: &crate::extensions::Extensions,
+        event: &Event,
+        packet_id: u64,
+        code: &str,
+        owner: i64,
+    ) -> Result<String> {
+        if let Some(worker) = extensions.python() {
+            return Ok(worker.evaluate(event, packet_id, code).await?);
+        }
+        // No plugins installed: start the bundled SDK on demand for this command.
+        let program = self.instance.worker(self.explicit_worker.as_deref())?;
+        let account = self.transport.clone();
+        let worker =
+            pagermaid_legacy_client::LegacyClient::start(program, self.root(), move |action| {
+                let account = account.clone();
+                async move {
+                    account
+                        .invoke_as_owner(owner, action)
+                        .await
+                        .map_err(|err| err.to_string())
+                }
+            })
+            .await?;
+        let result = worker.evaluate(event, packet_id, code).await;
+        worker.shutdown().await?;
+        Ok(result?)
+    }
+
     pub(super) async fn run_system(
         &self,
         packet_id: u64,
@@ -165,11 +252,11 @@ impl Runtime {
             id: owner(&event)?,
             transport: self.transport.as_ref(),
         };
-        let diagnostic = is_diagnostic(method);
-        if diagnostic {
+        let execution = is_execution(method);
+        if execution {
             ensure!(
-                pagermaid_user_commands::original_saved_diagnostic(&event, owner.id),
-                "diagnostics require the owner's original message in Saved Messages"
+                pagermaid_user_commands::original_saved_text(&event, owner.id),
+                "commands require the owner's original message in Saved Messages"
             );
         }
         let rules = self.builtins.rules(&event, &generation.commands).await?;
@@ -179,32 +266,42 @@ impl Runtime {
             generation.routes.plan(&event, &rules)?.find(|call| {
                 call.registration.plugin == MANAGEMENT
                     && call.registration.handler == method
-                    && (diagnostic || call.arguments.trim().is_empty())
+                    && (execution || call.arguments.trim().is_empty())
             })
         };
-        if diagnostic {
-            let command = matched.context("diagnostics require their own enabled owner command")?;
-            let output = if method == "sh" {
-                diagnostics::shell(&command.arguments)?
+        if execution {
+            let command = matched.context("commands require their own enabled owner command")?;
+            self.transport.verify_command_owner(owner.id)?;
+            let mut outcome = state.execution.lock().await;
+            if let Some(previous) = *outcome {
+                return previous.map_err(anyhow::Error::msg);
+            }
+            // Reserve before starting a process. A cancelled callback or lost reply
+            // must not repeat the command through the other dispatch path.
+            *outcome = Some(Err("command interrupted"));
+            let code = command.arguments.trim_start();
+            let output = if code.is_empty() {
+                Ok(self
+                    .builtins
+                    .services()
+                    .language()?
+                    .text("arg_error", "Invalid argument.")
+                    .to_owned())
+            } else if method == "sh" {
+                shell(self.root(), code).await
             } else {
-                diagnostics::calculate(&command.arguments)?
+                self.evaluate(&generation.extensions, &event, packet_id, code, owner.id)
+                    .await
             };
-            // Telegram cannot edit to empty text. Show an empty literal explicitly.
-            let text = if output.trim().is_empty() {
-                "''".to_owned()
-            } else {
-                output
-            };
-            let mut formatted = FormattedText::new();
-            let style = if text.contains('\n') {
-                TextStyle::Pre(String::new())
-            } else {
-                TextStyle::Code
-            };
-            formatted.styled(style, &text);
-            return state
-                .edit_diagnostic(&owner, event.formatted_response(formatted))
-                .await;
+            let text = output.unwrap_or_else(|err| format!("{err:#}"));
+            let result = owner.output(&event, &text).await;
+            *outcome = Some(
+                result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|_| "command reply failed"),
+            );
+            return result;
         }
         ensure!(
             matched.is_some(),
@@ -236,7 +333,7 @@ impl Runtime {
                         "Preparing the filtered log file…",
                     )),
                     async {
-                        let entries = pagermaid_web::instance_log_tail(self.root(), 0).await?;
+                        let entries = pagermaid_web::instance_log_export(self.root()).await?;
                         chat.prepare(&entries, &language).await
                     },
                 )

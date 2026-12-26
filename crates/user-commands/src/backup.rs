@@ -62,11 +62,6 @@ pub fn original_saved_text(event: &Event, owner: i64) -> bool {
     saved_text(event, owner).is_some()
 }
 
-/// Diagnostics require the strict envelope even for self-addressed messages.
-pub fn original_saved_diagnostic(event: &Event, owner: i64) -> bool {
-    saved_text(event, owner).is_some_and(|m| m.saved_peer_id.is_none() && m.media.is_none())
-}
-
 /// Check both the parent-held update and its current message. An old update
 /// cannot re-run a command already edited to a receipt.
 async fn confirm_owner_command(cmd: &Command<'_>) -> Result<(i64, Dialog)> {
@@ -103,6 +98,19 @@ pub async fn confirm_update_command(event: &Event, host: &dyn Host) -> Result<()
     };
     confirm_owner_command(&cmd).await?;
     Ok(())
+}
+
+/// Select a private backup document when the reply is not the local receipt.
+pub fn backup_file_reply(event: &Event, host: &dyn Host, local_id: Option<i64>) -> Result<bool> {
+    let cmd = Command {
+        event,
+        host,
+        lang: Default::default(),
+    };
+    Ok(original_saved_text(event, event.sender_id)
+        && cmd
+            .reply_id()?
+            .is_some_and(|id| Some(i64::from(id)) != local_id))
 }
 
 /// A recovery reply must still select the owner's exact receipt.

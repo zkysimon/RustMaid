@@ -1,114 +1,45 @@
-# ===================================================================
-# __________                                _____         .__    .___
-# \______   \_____     ____   ___________  /     \ _____  |__| __| _/
-# |     ___/\__  \   / ___\_/ __ \_  __ \/  \ /  \\__  \ |  |/ __ |
-# |    |     / __ \_/ /_/  >  ___/|  | \/    Y    \/ __ \|  / /_/ |
-# |____|    (____  /\___  / \___  >__|  \____|__  (____  /__\____ |
-#                \//_____/      \/              \/     \/        \/
-# ===================================================================
-
-# API Credentials of your telegram application created at https://my.telegram.org/apps
+# RustMaid | data/config.yml
+# Telegram credentials from https://my.telegram.org/apps
 api_id: "ID_HERE"
 api_hash: "HASH_HERE"
-qrcode_login: "False"
-web_login: "False"
+qrcode_login: false
+web_login: false
 
-# Either debug logging is enabled or not
-debug: "False"
-
-# Admin interface related
+# Web console. Use a random secret of at least 32 bytes for remote access.
 web_interface:
-  enable: "False"
+  enable: false
   secret_key: "RANDOM_STRING_HERE"
   host: "127.0.0.1"
-  port: "3333"
+  port: 3333
+  secure_cookies: false
   origins: ["*"]
 
 # Locale settings
 application_language: "zh-cn"
-application_region: "China"
-application_tts: "zh-CN"
 timezone: "Asia/Shanghai"
+time_form: "%H:%M"
+date_form: "%A %y/%m/%d"
 
-# Enable log or PGM_LOG to send chat logs only to your own Telegram Saved Messages.
-# External destinations in log_chatid or PGM_LOG_ID are ignored.
-log: "False"
+# Explicit log and uslog commands. Use me, a numeric ID or @username.
+log: false
 log_chatid: "me"
+disabled_cmd: []
 
-# Disabled Built-in Commands
-disabled_cmd:
-  - example1
-  - example2
-
-# Google search preferences
-result_length: "5"
-
-# TopCloud image output preferences
-width: "1920"
-height: "1080"
-background: "#101010"
-margin: "20"
-
-# socks5 or http or MTProto
+# Telegram connection. Leave both SOCKS5 fields empty for a direct connection.
+ipv6: false
 proxy_addr: ""
 proxy_port: ""
-http_addr: ""
-http_port: ""
-mtp_addr: ""
-mtp_port: ""
-mtp_secret: ""
 
-# Preferred apt source (existing installations keep their source and search order)
+# Preferred plugin feed and optional per-plugin SDK overrides.
 git_source: "https://v2.xtaolabs.com/"
-# Both catalogs are loaded. Use these keys for mirrors of either feed.
 # plugin_sources:
 #   pyro: "https://v2.xtaolabs.com/"
 #   modify: "https://v1.xtaolabs.com/"
-# Override the runtime dialect of individual plugins by local filename (without .py).
 plugin_dialects: {}
 
-# Historical catalog profile. This setting does not select the application update source.
-git_ssh: "https://github.com/TeamPGM/PagerMaid-Pyro.git"
-
-# Update Notice
-update_check: "True"
-update_time: "86400"
-# Retained for old configuration readers. Application updates use GitHub Releases.
-update_username: ""
-update_delete: "True"
-
-# ipv6
-ipv6: "False"
-
-# These legacy settings are ignored. Built-in analytics and error reporting are disabled.
-allow_analytic: "False"
-error_report: "False"
-sentry_api: ""
-mixpanel_api: ""
-
-# Speed_test cli path
-speed_test_path: ""
-
-# Time format https://www.runoob.com/python/att-time-strftime.html
-# 24 default
-time_form: "%H:%M"
-date_form: "%A %y/%m/%d"
-# only support %m %d %H %M %S
-start_form: "%m/%d %H:%M"
-
-# Silent to reduce editing times
-silent: "True"
-
-# Eval use pb or not
-use_pb: "True"
-
-# Seconds. The event-loop watchdog is armed after Telegram authorization.
-# The passive callback budget and an explicitly invoked command use separate limits.
+# Python worker timeouts in seconds
 health:
   watchdog_timeout: 60
   shutdown_timeout: 30
   callback_timeout: 120
   command_timeout: 3600
-  probe_interval: 60
-  probe_timeout: 15
-  probe_failures: 3

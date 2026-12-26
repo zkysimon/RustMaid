@@ -22,17 +22,30 @@ use serde_json::{json, Value};
 
 pub use avoid::{is_local_operation, local_operation};
 pub use backup::{
-    confirm_backup_command, confirm_update_command, original_saved_diagnostic, original_saved_text,
+    backup_file_reply, confirm_backup_command, confirm_update_command, original_saved_text,
 };
 pub use message::{complete_restart_receipt, complete_saved_restart, RestartBody, RestartDialog};
 pub use message::{complete_update_receipt, verify_update_notice, UpdateDisposition};
 pub use peer::{sudo_peer_label, sudo_reply_target};
 pub use plugin_document::{
-    is_package_component, original_package_reply, package_document_stem, read_package_document,
-    read_plugin_document, send_package_document, send_plugin_document,
-    send_titled_package_document,
+    is_package_component, original_package_reply, package_document_stem, read_backup_document,
+    read_package_document, read_plugin_document, send_backup_document, send_package_document,
+    send_plugin_document, send_titled_package_document,
 };
 pub use system_log::LogChat;
+
+pub async fn send_command_output(event: &Event, host: &dyn Host, text: &str) -> Result<()> {
+    plugin_document::send_document(
+        event,
+        host,
+        "output.log",
+        "text/plain",
+        text.as_bytes(),
+        "",
+        "system.output",
+    )
+    .await
+}
 
 pub const PLUGIN: &str = "@pagermaid-account";
 
@@ -100,13 +113,13 @@ const COMMANDS: &[(&str, &str, &str, bool)] = &[
     ),
     (
         "log",
-        "Send text or forward a reply to your Saved Messages and remove the command.",
+        "Send text or forward a reply to the configured log chat and remove the command.",
         "[text]",
         false,
     ),
     (
         "uslog",
-        "Send text or forward a reply to your Saved Messages.",
+        "Send text or forward a reply to the configured log chat.",
         "[text]",
         false,
     ),

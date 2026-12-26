@@ -9,7 +9,7 @@ mod pages;
 pub mod web_lifecycle;
 pub use auth::validate_bind_host;
 pub use legacy::LegacyConsole;
-pub use log::instance_log_tail;
+pub use log::{instance_log_export, instance_log_tail};
 
 use std::{future::Future, io, net::SocketAddr, sync::Arc};
 

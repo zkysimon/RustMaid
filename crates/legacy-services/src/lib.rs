@@ -35,6 +35,7 @@ mod state;
 mod subscriptions;
 mod telemetry;
 mod web_views;
+pub use config::set_language;
 pub use managers::bind_plugin_settings;
 pub use web_views::WebChange;
 

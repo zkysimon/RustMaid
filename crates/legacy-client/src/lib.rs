@@ -67,6 +67,8 @@ pub enum ClientError {
 pub struct DispatchResult {
     pub actions: Vec<Action>,
     pub stop: bool,
+    #[serde(default)]
+    evaluation: Option<String>,
     /// Supplied when the worker distinguishes an SDK filter miss or an explicit continue.
     #[serde(default)]
     pub propagation: Option<Propagation>,
@@ -125,9 +127,8 @@ pub enum WorkerStartup {
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReloadPhase {
-    ReloadCheck,
+    Startup,
     ReloadPre,
-    ReloadResume,
     ReloadRetire,
     Reloaded,
 }
@@ -324,8 +325,8 @@ impl LegacyClient {
             .map_or(&self.process.startup, |g| &g.startup)
     }
 
-    pub fn supports_reload_transaction(&self) -> bool {
-        self.startup().reload_transaction_v2 && self.generation.is_some()
+    pub fn resident(&self) -> bool {
+        self.generation.is_some()
     }
 
     pub fn pending_retirements(&self) -> bool {
@@ -467,6 +468,37 @@ impl LegacyClient {
             }
         })
         .await
+    }
+
+    pub async fn set_language(&self, name: &str) -> Result<(), ClientError> {
+        let call = self.request(RequestTiming::Lifecycle, |id| wire::Outgoing::Language {
+            id,
+            name,
+        });
+        tokio::time::timeout(self.process.timeouts.startup, call)
+            .await
+            .map_err(|_| ClientError::Timeout("language change"))??;
+        Ok(())
+    }
+
+    /// Only the parent can issue this request after matching the owner's original command.
+    pub async fn evaluate(
+        &self,
+        event: &Event,
+        packet_id: u64,
+        code: &str,
+    ) -> Result<String, ClientError> {
+        self.request(RequestTiming::callback(None), |id| {
+            wire::Outgoing::Evaluate {
+                id,
+                packet_id,
+                event,
+                code,
+            }
+        })
+        .await?
+        .evaluation
+        .ok_or_else(|| ClientError::Protocol("missing evaluation result".into()))
     }
 
     /// Deliver an update to the worker's conversation waiters.

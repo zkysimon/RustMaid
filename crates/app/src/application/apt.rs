@@ -8,7 +8,7 @@ use crate::packages::Family;
 mod tests;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use pagermaid_catalog::{Applied, Catalog, CheckedAttachment};
+use pagermaid_catalog::{Applied, Catalog};
 use pagermaid_model::{Event, FormattedText, TextStyle};
 use pagermaid_services::i18n::Catalog as Language;
 use serde_json::{json, Value};
@@ -71,10 +71,7 @@ pub(super) fn registrations(language: &Language) -> Vec<Value> {
             let mut reload = row("reload", "reload");
             reload["parameters"] = language.text("reload_parameters", "[name]").into();
             reload["description"] = language
-                .text(
-                    "reload_des",
-                    "Reload all plugins, or reload one installed plugin.",
-                )
+                .text("reload_des", "Reload all enabled plugins.")
                 .into();
             reload
         },
@@ -224,7 +221,7 @@ fn command_notice(
             pagermaid_user_commands::original_package_reply(event, &host)
                 .ok()
                 .filter(|v| *v)
-                .map(|_| Notice::delayed("progress_apt_check", "Checking plugin…"))
+                .map(|_| Notice::delayed("progress_apt_install", "Installing plugins…"))
         }
         ("apt.install", [_, ..]) => Some(Notice::delayed(
             "progress_apt_install",
@@ -512,8 +509,6 @@ impl Runtime {
                         Some(refusal) => language.text("apt_private_file", &refusal.to_string()).into(),
                         None if error.is::<crate::catalog_admin::ActivationCommitted>() =>
                             language.text("apt_cleanup_failed", "Plugin change applied, but cleanup failed.").into(),
-                        None if error.is::<super::RestartRequired>() =>
-                            language.text("reload_restart_required", "Plugin reload could not be safely completed. Use restart.").into(),
                         None if handler == "apt.update"
                             && error.is::<crate::catalog_admin::ActivationRestored>() =>
                         {
@@ -576,6 +571,17 @@ impl Runtime {
             None
         };
         let services = self.builtins.services().clone();
+        if handler == "reload" {
+            // Reload reads local plugins only. An invalid feed must not block it.
+            let language = tokio::task::spawn_blocking(move || services.language()).await??;
+            let reply = if args.len() > 1 {
+                language.text("arg_error", "Invalid argument.").into()
+            } else {
+                self.publish_locked(super::Loading::HotReload).await?;
+                reload_receipt(&language, &self.issues().await)
+            };
+            return Ok(Some(Reply::Text(reply)));
+        }
         let root = self.root().to_owned();
         let (catalog, language) = tokio::task::spawn_blocking(move || -> Result<_> {
             Ok((Catalog::new(root)?, services.language()?))
@@ -616,6 +622,25 @@ impl Runtime {
             None => apt.command(handler, args, has_child).await?,
         };
         Ok(text.map(Reply::Text))
+    }
+}
+
+fn reload_receipt(language: &Language, issues: &[Value]) -> FormattedText {
+    let failed = issues
+        .iter()
+        .filter_map(|issue| issue["plugin"].as_str())
+        .collect::<Vec<_>>();
+    if failed.is_empty() {
+        language
+            .text("reload_all_success", "Reloaded all plugins.")
+            .into()
+    } else {
+        format!(
+            "{}: {}",
+            language.text("apt_plugin_failed", "Failed"),
+            failed.join(", ")
+        )
+        .into()
     }
 }
 
@@ -698,30 +723,6 @@ impl Apt<'_> {
         has_child: bool,
     ) -> Result<Option<FormattedText>> {
         let result = match (handler, args) {
-            ("reload", []) => {
-                self.runtime.reload_all_command_locked().await?;
-                self.text("reload_all_success", "Reloaded all plugins.")
-                    .into()
-            }
-            ("reload", [name]) => match self.runtime.reload_named_locked(name).await {
-                Ok(()) => self
-                    .text("reload_all_success", "Reloaded all plugins.")
-                    .into(),
-                Err(error) => {
-                    self.runtime.record(format!("reload {name}: {error:#}"));
-                    if error.is::<super::RestartRequired>() {
-                        self.text(
-                            "reload_restart_required",
-                            "Plugin reload could not be safely completed. Use restart.",
-                        )
-                        .into()
-                    } else {
-                        self.text("reload_failed", "Could not reload the selected plugin.")
-                            .into()
-                    }
-                }
-            },
-            ("reload", _) => self.argument_error().into(),
             ("apt", [] | ["help"]) => {
                 let mut text = self.heading();
                 text.push("\n");
@@ -811,13 +812,6 @@ impl Apt<'_> {
             } else {
                 text.push(&names.join(", "));
             }
-        }
-        if self.runtime.health_details().await["plugin_reload_requires_restart"] == true {
-            text.push("\n");
-            text.push(self.text(
-                "reload_restart_required",
-                "Plugin reload could not be safely completed. Use restart.",
-            ));
         }
         Ok(text)
     }
@@ -1008,18 +1002,6 @@ impl Apt<'_> {
         let root = self.runtime.root();
         let mut changes = Changes::default();
         let name = if let Some(name) = filename.strip_suffix(".py") {
-            let checked =
-                tokio::task::spawn_blocking(move || CheckedAttachment::check(bytes)).await?;
-            let attachment = match checked {
-                Ok(attachment) => attachment,
-                Err(error) => {
-                    self.runtime.record(format!("apt.install: {error:#}"));
-                    return Ok(self.text(
-                        "apt_attachment_rejected",
-                        "Not installed. The Python file contains high-risk operations or could not be checked. Review the source first.",
-                    ).into());
-                }
-            };
             let host = crate::user_commands::Managed(self.runtime.transport.as_ref());
             if pagermaid_user_commands::original_package_reply(self.event, &host)? {
                 // A direct owner reply selects the file itself, even when the
@@ -1032,18 +1014,14 @@ impl Apt<'_> {
                 if let Some(receipt) = local_apt::stage_detach_file(root, name)? {
                     changes.push_local_for(receipt, name.to_owned());
                 }
-                changes.push(self.catalog.install_attachment(name, attachment).await?);
+                changes.push(self.catalog.install_attachment(name, bytes).await?);
             } else {
                 // Captions and other selections still require an exact source match.
                 let directory = root.to_owned();
                 let file = filename.to_owned();
-                let (offer, attachment) = tokio::task::spawn_blocking(move || {
-                    let offer = package_exchange::match_local_document(
-                        &directory,
-                        &file,
-                        attachment.bytes(),
-                    );
-                    (offer, attachment)
+                let (offer, bytes) = tokio::task::spawn_blocking(move || {
+                    let offer = package_exchange::match_local_document(&directory, &file, &bytes);
+                    (offer, bytes)
                 })
                 .await?;
                 if let Some(offer) = offer? {
@@ -1056,7 +1034,7 @@ impl Apt<'_> {
                             root,
                             &self.catalog,
                             filename,
-                            attachment.bytes(),
+                            &bytes,
                         )
                         .await?,
                     );
@@ -1073,7 +1051,7 @@ impl Apt<'_> {
                 .await?;
             name
         };
-        self.runtime.activate_packages(changes, false).await?;
+        self.runtime.activate_package_update(changes).await?;
         Ok(self.success("apt_install_success", "Installed", &name))
     }
 
@@ -1089,9 +1067,8 @@ impl Apt<'_> {
 
     async fn install_locked(&self, names: &[&str], update: bool) -> Result<FormattedText> {
         if !update
-            && names
-                .iter()
-                .any(|name| pagermaid_catalog::check_install_selector(name).is_err())
+            && names.len() == 1
+            && pagermaid_catalog::check_install_selector(names[0]).is_err()
         {
             let mut text = self.heading();
             text.push("\n");
@@ -1125,6 +1102,10 @@ impl Apt<'_> {
         let mut failed = Vec::new();
         let mut current = Vec::new();
         for &selector in names {
+            if !update && pagermaid_catalog::check_install_selector(selector).is_err() {
+                failed.push(selector.to_owned());
+                continue;
+            }
             let name = available::bare_name(selector);
             let name = if packages::valid_name(name).is_ok() {
                 name
@@ -1169,11 +1150,15 @@ impl Apt<'_> {
             ));
             return Ok(text);
         }
-        if update {
-            self.runtime.activate_package_update(changes).await?;
+        let rejected = if !update && names.len() > 1 {
+            let rejected = self.runtime.install_batch(changes).await?;
+            installed.retain(|name| !rejected.iter().any(|item| item == *name));
+            current.retain(|name| !rejected.iter().any(|item| item == *name));
+            rejected
         } else {
-            self.runtime.activate_packages(changes, false).await?;
-        }
+            self.runtime.activate_package_update(changes).await?;
+            Vec::new()
+        };
 
         if !installed.is_empty() {
             let label = if update {
@@ -1182,6 +1167,13 @@ impl Apt<'_> {
                 self.text("apt_install_success", "Installed")
             };
             text.push(&format!("\n{label}: {}", installed.join(", ")));
+        }
+        if !rejected.is_empty() {
+            text.push(&format!(
+                "\n{}: {}",
+                self.text("apt_plugin_failed", "Failed"),
+                rejected.join(", ")
+            ));
         }
         if !failed.is_empty() {
             text.push(&format!(

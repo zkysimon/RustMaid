@@ -353,8 +353,6 @@ impl Services {
             text.push(language.text("lang_change_to", "The language has been switched to"));
             text.push(" ");
             text.styled(TextStyle::Code, requested);
-            text.push(", ");
-            text.push(language.text("lang_reboot", "Reloading."));
             Ok(text)
         })
     }

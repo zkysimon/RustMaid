@@ -12,8 +12,8 @@
 - 插件发送、回复、编辑的正文或媒体说明没有指定格式时，默认按 Markdown 处理。只有出现有效、受支持的 HTML 标记（如 `<b>粗体</b>`）时才整条改用 HTML，此时 `**文字**` 显示为原文，不混合解析。尖括号参数 `<模型>`、反引号代码里的标签和未闭合标签都不会触发切换。插件显式指定解析模式或直接提供格式实体时不使用这条自动选择规则。
 - 插件详情中的说明遵循同一选择规则；Markdown 支持行内代码、代码块、粗体和斜体。说明不会把元数据中的链接变成隐藏跳转，命令和参数仍可点按复制。此规则不用于重写收到的 Telegram 消息或已生成的格式实体。
 - 套接字和账号会话由主进程持有。受管插件可在已获授权的账号上下文中调用旧 Web 启停、二维码登录和管理接口。兼容函数 `login(user)` 保留单参数形式，HTTP 请求和凭据从当前请求上下文取得。真实部署域名、浏览器和 Telegram 的端到端互通仍需对应的在线账号验证。
-- 老插件的 `sh`、`eval` 相关接口提供只读版本查询、简单文本和有界算术。聊天回显限定在本人收藏夹。任意进程启动、Python 脚本执行和远程 shell 均未开放。[诊断实现](../crates/services/src/diagnostics.rs)
-- `attach_report()` 已从两个旧插件环境移除。旧日志函数只做本地记录，Sentry 和 Mixpanel 不再收集或发送事件。本人在收藏夹中可手动使用 `,send_log` 取回筛选过的运行记录。[日志回归](../crates/legacy-facade/tests/log_privacy.rs)
+- 本人收藏夹里的 `sh` 调用系统 Shell，`eval` 在 Python worker 内运行，可访问 `message`、`reply`、`chat` 和 `client`。支持裸表达式、打印、多行语句和异步调用。Web 和离线回放不开放这两个执行入口。
+- `attach_report()` 已从两个旧插件环境移除。旧插件的自动日志函数只做本地记录，Sentry 和 Mixpanel 不再收集或发送事件。本人在收藏夹中可手动使用 `,send_log` 取回运行日志和错误堆栈。[日志回归](../crates/legacy-facade/tests/log_privacy.rs)
 
 ### 当前版本实测
 
@@ -361,9 +361,7 @@ The owner command is **`-reload`**, using the configured command prefix.
 Like the upstream [Pyro command](https://github.com/TeamPGM/PagerMaid-Pyro/blob/35fff9bd735c0bc07f524133e19029cea6821058/pagermaid/modules/reload.py)
 and [Modify command](https://github.com/TeamPGM/PagerMaid-Modify/blob/96b7e623bb036e7f193debd30c85d6c8b2a8aaf0/pagermaid/modules/reload.py),
 it clears and reloads the complete enabled plugin inventory, including
-lifecycle hooks. For compatibility, `-reload example` first validates that
-the named plugin is installed and enabled; it then runs the same full reload.
-An unknown or disabled name is an error.
+lifecycle hooks. A legacy plugin name argument is ignored.
 
 Successful package changes through `apt install`, `apt update`, `apt remove`,
 enable and disable automatically use the same reload path. An update that finds
@@ -382,36 +380,19 @@ does not accidentally run the new code. The candidate routing table is
 validated before the package transaction is accepted. Installed but disabled
 plugins remain disabled.
 
-Before import, the preceding generation pauses its managed scheduler, waits
-for its running scheduler work and runs its reload-pre hooks. Candidate tasks
-are held until activation. Once validation is complete, the predecessors stop
-admitting new work, retire their managed scheduler and run shutdown hooks before
-the successor runs load-success hooks. New events wait briefly for the
-publication boundary. Previously admitted callbacks can finish against their
-own generation with fenced effects, and their conversation observers are
-preserved while needed. Old tasks, listeners, storage and the loop are retired
-after the handoff. The worker also tracks managed default-executor work so
-cancellation of an asyncio wrapper cannot masquerade as completion of an
-underlying thread.
+Before importing replacements, RustMaid pauses the scheduler, runs reload-pre
+hooks, closes admission to the old routes and clears listeners and scheduled
+jobs. It cancels detached asyncio work and drains managed executor jobs.
+A callback that requested the reload can finish on its original loop. New
+packets wait until the replacement table and load-success hooks are ready.
 
-On candidate failure, package changes are rolled back and the old versions
-reloaded in the resident interpreter, or the prior live generation is resumed
-when its managed state can be restored. A failed manual reload likewise restores
-the still-admitted scheduler where possible. No unacknowledged change is
-reported as success. If recovery cannot safely restore the old runtime,
-RustMaid reports an explicit restart requirement rather than silently starting a
-new Python process. First startup and recovery of an actually failed worker are
-separate from normal plugin reloads.
-
-Imported third-party libraries and process-wide Python state survive a reload.
-Generation tracking is not a security sandbox or a guarantee that arbitrary
-Python code is reversible. Plugin authors should release independently owned
-threads and process-global resources in their lifecycle hooks. The runtime
-checks observed shared-module mutations and unmanaged threads and can reject
-unsafe transitions; it cannot track every foreign mutable object, executor or
-external side effect. An incompatible older worker requires a deliberate
-restart after upgrading the app/worker pair. Catalog provenance, attachment
-authorization and checksums continue to be checked by the installation paths.
+Manual reload skips individual import failures. A batch install rolls back
+only the named failed targets and loads the remaining files together. A
+worker-wide error without a plugin identity still fails the transaction.
+Updates retain their all-or-nothing rollback. Plugin authors should release
+private threads and process-wide resources in lifecycle hooks. Reload keeps
+third-party libraries in memory and does not audit their attributes or scan
+the process thread list.
 
 To time the actual routed command with hooks, use
 `python rust-tests/bench/global-reload.py APP WORKER --lifecycle`.

@@ -136,16 +136,16 @@ async fn scheduler_reload_handoff_and_failed_candidate_recovery() -> Result<()> 
     .await?;
     assert_eq!(count(&recovered, "pre"), 1);
     assert_eq!(count(&recovered, "shutdown"), 1);
-    // Failed explicit reload has no disk rollback. Restore removed scheduler
-    // jobs from the old snapshot, with no duplicate load_success callback.
+    // An unrelated bad edit does not prevent the healthy jobs from reloading.
     fs::write(
         path.join("plugins/rejected_manual.py"),
         b"raise RuntimeError('bad manual edit')\n",
     )?;
     runtime.dispatch(id_event(52, ",reload")).await?;
     let continued = wait_for(path, |s| count(s, "tick") >= count(&recovered, "tick") + 2).await?;
-    assert_eq!(count(&continued, "loaded"), 2, "{continued}");
-    assert!(Arc::ptr_eq(&next, &runtime.generation().await?));
+    assert_eq!(count(&continued, "loaded"), 3, "{continued}");
+    assert!(!Arc::ptr_eq(&next, &runtime.generation().await?));
+    assert_eq!(runtime.issues().await[0]["plugin"], "rejected_manual");
     fs::remove_file(path.join("plugins/rejected_manual.py"))?;
 
     // The old pre-hook waits for another update. Admission must remain open
@@ -219,51 +219,7 @@ async fn scheduler_reload_handoff_and_failed_candidate_recovery() -> Result<()> 
 
 #[tokio::test]
 #[ignore = "requires rebuilt legacy host and both pinned Python SDKs"]
-async fn actual_shared_module_patch_requires_explicit_restart_not_cold_reload() -> Result<()> {
-    let host = std::env::var_os("PAGERMAID_LEGACY_HOST").context("set PAGERMAID_LEGACY_HOST")?;
-    let root = tempfile::tempdir()?;
-    let path = root.path();
-    let instance = Instance::open(path)?;
-    fs::write(
-        path.join("plugins/patcher.py"),
-        r#"
-import math
-from pagermaid.listener import listener
-from pagermaid.hook import Hook
-@listener(command='patch')
-async def patch(message):
-    math.sqrt = lambda value: value
-@Hook.reload_preprocessor()
-async def pre():
-    with open('pre-ran','w') as f: f.write('unexpected')
-"#,
-    )?;
-    let rpc = Arc::new(Mock::default());
-    let runtime = Runtime::open(instance, Some(Path::new(&host)), rpc.clone())?;
-    runtime.start_plugins().await?;
-    let old = runtime.generation().await?;
-    runtime.dispatch(id_event(60, ",patch")).await?;
-    runtime.dispatch(id_event(61, ",reload")).await?;
-    assert!(Arc::ptr_eq(&old, &runtime.generation().await?));
-    assert!(
-        !path.join("pre-ran").exists(),
-        "pre-hooks ran despite restart-required audit"
-    );
-    let language = runtime.builtins.services().language()?;
-    assert_eq!(
-        rpc.0.lock().unwrap().last().unwrap().text,
-        language.text(
-            "reload_restart_required",
-            "Plugin reload could not be safely completed. Use restart."
-        )
-    );
-    runtime.close_plugins().await?;
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires rebuilt legacy host and both pinned Python SDKs"]
-async fn rejected_manual_candidate_polluting_shared_state_keeps_restart_available() -> Result<()> {
+async fn reload_clears_tasks_before_import_even_after_shared_module_changes() -> Result<()> {
     let host = std::env::var_os("PAGERMAID_LEGACY_HOST").context("set PAGERMAID_LEGACY_HOST")?;
     let root = tempfile::tempdir()?;
     let path = root.path();
@@ -272,53 +228,159 @@ async fn rejected_manual_candidate_polluting_shared_state_keeps_restart_availabl
     fs::write(
         &file,
         r#"
-import math
+import asyncio, math
+from pathlib import Path
+from pagermaid import scheduler
 from pagermaid.listener import listener
-@listener(command='probe')
-async def probe(message): pass
+from pagermaid.hook import Hook
+
+async def work(label):
+    Path(label + '-started').touch()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        Path(label + '-cancelled').touch()
+
+@Hook.load_success()
+async def start():
+    asyncio.create_task(work('background'))
+    scheduler.add_job(work, 'date', args=['job'])
+
+@listener(command='patch')
+async def patch(message):
+    math.sqrt = lambda value: value
 "#,
     )?;
-    let rpc = Arc::new(Mock::default());
-    let runtime = Runtime::open(instance, Some(Path::new(&host)), rpc.clone())?;
+    let runtime = Runtime::open(instance, Some(Path::new(&host)), Arc::new(Mock::default()))?;
     runtime.start_plugins().await?;
     let old = runtime.generation().await?;
+    runtime.dispatch(id_event(60, ",patch")).await?;
+    wait_for(path, |_| {
+        path.join("job-started").exists() && path.join("background-started").exists()
+    })
+    .await?;
     fs::write(
-        &file,
+        file,
         r#"
 import math
+from pathlib import Path
+assert Path('job-cancelled').exists() and Path('background-cancelled').exists()
 math.sqrt = lambda value: value
-from pagermaid.hook import Hook
-@Hook.on_shutdown()
-async def must_not_run():
-    with open('invalid-candidate-shutdown','w') as f: f.write('unexpected')
 from pagermaid.listener import listener
-@listener(command='probe')
-async def probe(message): pass
+@listener(command='fresh')
+async def fresh(message): pass
 "#,
     )?;
-    runtime.dispatch(id_event(71, ",reload")).await?;
-    let degraded = runtime.generation().await?;
-    assert!(old.extensions.shares_worker(&degraded.extensions));
-    assert!(degraded.registrations.iter().all(|r| r["dialect"] == "pm"));
-    assert!(!path.join("invalid-candidate-shutdown").exists());
-    assert!(degraded
-        .registrations
-        .iter()
-        .any(|r| r["command"] == "restart"));
+    runtime.dispatch(id_event(61, ",reload")).await?;
+    let new = runtime.generation().await?;
+    assert!(old.extensions.shares_worker(&new.extensions));
+    assert!(new.issues.is_empty(), "{:?}", new.issues);
+    assert!(!new.registrations.iter().any(|r| r["command"] == "patch"));
     assert_eq!(
-        runtime.health_details().await["plugin_reload_requires_restart"],
-        true
+        new.registrations
+            .iter()
+            .filter(|r| r["command"] == "fresh" && r["kind"] == "message")
+            .count(),
+        1
     );
-    runtime.dispatch(id_event(72, ",apt status")).await?;
-    let language = runtime.builtins.services().language()?;
-    assert!(rpc
-        .0
-        .lock()
-        .unwrap()
-        .last()
-        .unwrap()
-        .text
-        .contains(language.text("reload_restart_required", "")));
-    runtime.close_plugins().await?;
+    runtime.close_plugins().await
+}
+
+#[tokio::test]
+#[ignore = "requires rebuilt legacy host and pinned SDKs"]
+async fn batch_install_keeps_good_plugins_and_restores_only_failed_targets() -> Result<()> {
+    let host = std::env::var_os("PAGERMAID_LEGACY_HOST").context("select rebuilt worker")?;
+    for replace in [false, true] {
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        let instance = Instance::open(path)?;
+        let (base, server) = serve(|url| match url {
+            "/modify/list.json" => {
+                let rows = ["first", "bad", "second"].map(|name| json!({
+                    "name": name, "version": 2, "supported": true, "section": "fixture",
+                    "maintainer": "fixture", "size": "tiny"
+                }));
+                Some(serde_json::to_vec(&json!({"list":rows})).unwrap())
+            }
+            "/modify/bad/main.py" => Some(b"raise RuntimeError('bad plugin')\n".to_vec()),
+            "/modify/first/main.py" | "/modify/second/main.py" => {
+                let name = url.split('/').nth(2).unwrap();
+                Some(format!(
+                    "from pagermaid.listener import listener\n@listener(command='{name}')\nasync def cmd(message):\n    with open('calls', 'a') as f: print('{name}', file=f)\n"
+                ).into_bytes())
+            }
+            _ => None,
+        }).await?;
+        configure(path, &base, "en")?;
+        let bad = path.join("plugins/bad.py");
+        let versions = path.join("plugins/version.json");
+        let origins = path.join("data/plugin_catalog_sources.json");
+        let prior = "from pagermaid.listener import listener\n@listener(command='prior')\nasync def prior(message): pass\n";
+        if replace {
+            fs::write(&bad, prior)?;
+            fs::write(&versions, br#"{"bad":1}"#)?;
+            fs::write(
+                &origins,
+                serde_json::to_vec(
+                    &json!({"bad":{"dialect":"modify","url":format!("{base}/modify/")}}),
+                )?,
+            )?;
+        }
+        let rpc = Arc::new(Mock::default());
+        let runtime = Runtime::open(instance, Some(Path::new(&host)), rpc.clone())?;
+        runtime.start_plugins().await?;
+        runtime
+            .dispatch(id_event(81, ",apt install first bad second"))
+            .await?;
+        let receipt = rpc.0.lock().unwrap().last().unwrap().text.clone();
+        let lang = runtime.builtins.services().language()?;
+        assert!(
+            receipt.contains(&format!(
+                "{}: first, second",
+                lang.text("apt_install_success", "Installed")
+            )),
+            "{receipt}"
+        );
+        assert!(
+            receipt.contains(&format!(
+                "{}: bad",
+                lang.text("apt_plugin_failed", "Failed")
+            )),
+            "{receipt}"
+        );
+        let versions: Value = serde_json::from_slice(&fs::read(versions)?)?;
+        let origins: Value = serde_json::from_slice(&fs::read(origins)?)?;
+        for name in ["first", "second"] {
+            assert_eq!(versions[name], 2.0);
+            assert_eq!(origins[name]["dialect"], "modify");
+        }
+        assert_eq!(bad.exists(), replace);
+        assert_eq!(origins.get("bad").is_some(), replace);
+        if replace {
+            assert_eq!(fs::read_to_string(&bad)?, prior);
+            assert_eq!(versions["bad"].as_f64(), Some(1.0));
+        } else {
+            assert!(versions.get("bad").is_none());
+        }
+        assert_eq!(
+            runtime
+                .registered()
+                .await
+                .iter()
+                .any(|r| r["command"] == "prior"),
+            replace
+        );
+        runtime.dispatch(id_event(82, ",first")).await?;
+        runtime.dispatch(id_event(83, ",second")).await?;
+        assert_eq!(
+            fs::read_to_string(path.join("calls"))?
+                .lines()
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert!(runtime.issues().await.is_empty());
+        runtime.close_plugins().await?;
+        server.abort();
+    }
     Ok(())
 }

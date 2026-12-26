@@ -152,6 +152,11 @@ async fn read_document(
     );
     cmd.check_forward(&selected)?;
     cmd.check_media_source(&dialog, &selected).await?;
+    let bytes = download_document(&cmd, doc).await?;
+    Ok(Some((name.to_owned(), bytes)))
+}
+
+async fn download_document(cmd: &Command<'_>, doc: &t::Document) -> Result<Vec<u8>> {
     let location: e::InputFileLocation = t::InputDocumentFileLocation {
         id: doc.id,
         access_hash: doc.access_hash,
@@ -185,7 +190,64 @@ async fn read_document(
         );
         bytes.extend(data.bytes);
     }
-    Ok(Some((name.to_owned(), bytes)))
+    Ok(bytes)
+}
+
+/// A backup is an owner-selected document, never a path supplied to the worker.
+pub async fn read_backup_document(
+    event: &Event,
+    host: &dyn Host,
+    filename: &str,
+) -> Result<Vec<u8>> {
+    let cmd = Command {
+        event,
+        host,
+        lang: Default::default(),
+    };
+    let owner = cmd.self_id().context("missing account")?;
+    ensure!(
+        cmd.owner() && crate::original_saved_text(event, owner),
+        "reply in Saved Messages"
+    );
+    let id = cmd.reply_id()?.context("reply to the backup document")?;
+    ensure!(i64::from(id) < event.id, "invalid backup selection");
+    let reply = cmd.reply(&cmd.self_dialog().await?, id).await?;
+    ensure!(
+        pagermaid_model::direct_saved_message(&reply.message, owner),
+        "select a backup uploaded directly by this account"
+    );
+    cmd.check_forward(&reply)?;
+    let (doc, name) = document(&reply.message, false).context("missing backup file")?;
+    ensure!(
+        name == filename && (1..=LIMIT as i64).contains(&doc.size) && doc.dc_id > 0,
+        "invalid backup document"
+    );
+    download_document(&cmd, doc).await
+}
+
+pub async fn send_backup_document(
+    event: &Event,
+    host: &dyn Host,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    ensure!(
+        crate::original_saved_text(event, event.sender_id),
+        "backup export requires Saved Messages"
+    );
+    let document = prepare_document(
+        event,
+        host,
+        filename,
+        "application/gzip",
+        bytes,
+        "",
+        "backup",
+    )
+    .await?;
+    // Keep the command as the local receipt, even if the subsequent upload fails.
+    document.cmd.rpc(&document.request).await?;
+    Ok(())
 }
 
 pub async fn send_plugin_document(

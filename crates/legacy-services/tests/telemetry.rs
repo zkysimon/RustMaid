@@ -185,7 +185,7 @@ for config, env, order, path in [
         assert (cfg.ALLOW_ANALYTIC, cfg.ERROR_REPORT) == (False, False)
         assert (cfg.MIXPANEL_API, cfg.SENTRY_API) == ('', '')
         assert cfg.LOG is bool(config or env)
-        assert cfg.LOG_ID == settings['log_chatid'] == 'me'
+        assert cfg.LOG_ID == settings['log_chatid'] == (env.get('PGM_LOG_ID') or (-100123 if config else 'me'))
         if config:
             assert not settings['error_report'] and not settings['allow_analytic']
             assert settings['mixpanel_api'] == settings['sentry_api'] == ''

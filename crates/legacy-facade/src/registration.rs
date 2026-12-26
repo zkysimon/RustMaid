@@ -57,7 +57,7 @@ impl Facade {
         let glue = slf.borrow().glue.bind(py).clone();
         let hooks: &[&str] = match phase {
             "reload_pre" => &["reload_pre_exec"],
-            "reload_resume" | "reload_retire" => &[],
+            "reload_retire" => &[],
             "startup" | "load_all" => &["load_success_exec", "startup"],
             "reloaded" => &["load_success_exec"],
             _ => unreachable!("unknown lifecycle phase"),
@@ -279,10 +279,6 @@ impl Facade {
         Self::lifecycle(slf, "reload_pre")
     }
 
-    fn reload_resume<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        Self::lifecycle(slf, "reload_resume")
-    }
-
     fn reload_retire<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         Self::lifecycle(slf, "reload_retire")
     }
@@ -354,6 +350,12 @@ impl Facade {
         glue.call_method1("shutdown", (slf,))
     }
 
+    fn clear_listeners(&self, py: Python<'_>) -> PyResult<()> {
+        self.callbacks.bind(py).clear();
+        self.entries.bind(py).call_method0("clear")?;
+        self.detach_dispatcher(py)
+    }
+
     fn detach(&mut self, py: Python<'_>) -> PyResult<()> {
         // Shutdown and failed startup share this path. Release SDK bindings even
         // when closing the database fails.
@@ -369,9 +371,7 @@ impl Facade {
         }
         self.scopes.bind(py).clear();
         self.loader = None;
-        self.callbacks.bind(py).clear();
-        self.entries.bind(py).call_method0("clear")?;
-        self.detach_dispatcher(py)?;
+        self.clear_listeners(py)?;
         if let Some(dialogs) = self.shared.bind(py).get_item("_dialogs")? {
             dialogs.call_method0("detach")?;
         }

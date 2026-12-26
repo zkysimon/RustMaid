@@ -21,7 +21,8 @@ impl WorkerEndpoint {
     fn check_current(&self, generation: &Generation) -> Result<()> {
         ensure!(
             Arc::ptr_eq(&self.worker_updates, &generation.worker_updates)
-                && generation.extensions.has_live_worker(),
+                && generation.extensions.has_live_worker()
+                && generation.extensions.admitting(),
             "registration report is not from the current legacy worker"
         );
         Ok(())

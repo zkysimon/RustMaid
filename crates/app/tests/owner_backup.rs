@@ -165,3 +165,56 @@ fn replay_recovery_requires_a_live_supervisor() -> Result<()> {
     assert!(!root.join(FILENAME).exists());
     Ok(())
 }
+
+#[test]
+fn backup_file_sends_the_local_bytes_to_the_owner_only() -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use grammers_tl_types::{functions as f, Deserializable};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    init(root);
+    fs::write(root.join("data/asset"), b"backup test")?;
+    let (event, message) = fixture::packet(31, ",backup file", None);
+    fs::write(root.join("events"), serde_json::to_string(&event)?)?;
+    let edit = json!({"expect":{"op":"edit", "chat_id":42,"message_id":31}});
+    let steps = [
+        fixture::read(message),
+        edit.clone(),
+        json!({"expect":{"op":"raw","chat_id":42},"value":{"tl":"tXVymQ=="}}),
+        json!({"expect":{"op":"raw","chat_id":42},"value":{"tl":"fq8X4w=="}}),
+        edit,
+    ];
+    fs::write(
+        root.join("rpc"),
+        steps
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )?;
+    let output = app(
+        root,
+        &[
+            "replay",
+            root.join("events").to_str().unwrap(),
+            "--responses",
+            root.join("rpc").to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actions = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<Value>, _>>()?;
+    let body = |i: usize| STANDARD.decode(actions[i]["action"]["extra"]["tl"].as_str().unwrap());
+    let upload = f::upload::SaveFilePart::from_boxed_bytes(&body(2)?)?;
+    assert_eq!(upload.bytes, fs::read(root.join(FILENAME))?);
+    let send = f::messages::SendMedia::from_boxed_bytes(&body(3)?)?;
+    assert_eq!(send.peer, grammers_tl_types::enums::InputPeer::PeerSelf);
+    Ok(())
+}

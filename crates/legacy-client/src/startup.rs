@@ -39,8 +39,6 @@ pub(crate) struct Startup {
     #[serde(default)]
     pub reload_hooks: bool,
     #[serde(default)]
-    pub reload_transaction_v2: bool,
-    #[serde(default)]
     pub generation_host_v1: bool,
     #[serde(default)]
     pub plugin_unload_v1: bool,

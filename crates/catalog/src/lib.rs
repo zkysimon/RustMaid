@@ -8,7 +8,6 @@
 //! feed indexes for 15 minutes; [`Catalog::refresh`] forces a new read. Feed status and
 //! installed flags are separate: a disabled file is installed with `status == false`.
 
-mod attachment;
 mod feed;
 mod legacy;
 mod settings;
@@ -27,7 +26,6 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
-pub use attachment::CheckedAttachment;
 pub use feed::{CatalogSource, MODIFY_SOURCE, PYRO_SOURCE};
 use feed::{Entry, Index, Selection};
 pub use store::local_versions;
@@ -582,22 +580,20 @@ impl Catalog {
 
     /// Stage a newly selected Telegram file as a manual install, without giving
     /// an unrelated catalog permission to update it later.
-    pub async fn install_attachment(
-        &self,
-        name: &str,
-        attachment: CheckedAttachment,
-    ) -> Result<Applied> {
+    pub async fn install_attachment(&self, name: &str, bytes: Vec<u8>) -> Result<Applied> {
         ensure!(
             valid_name(name) && !name.ends_with("__init__") && !name.ends_with(".disabled"),
             "invalid standalone plugin name"
         );
+        ensure!(
+            (1..=16 * 1024 * 1024).contains(&bytes.len()),
+            "invalid attachment size"
+        );
         let name = name.to_owned();
         let catalog = self.clone();
         self.disk(move |files| {
-            let derived = legacy::verified_source_dialect(attachment.bytes())
-                .unwrap_or(catalog.sources()[0].dialect);
-            let (plugin, restore) =
-                files.save_attachment(&name, attachment.into_bytes(), derived, None)?;
+            // Keep the bytes untouched. The worker chooses the SDK during normal import.
+            let (plugin, restore) = files.save_attachment(&name, bytes, None, None)?;
             Ok(Applied {
                 plugin,
                 qualified_name: name,

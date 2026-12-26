@@ -33,8 +33,12 @@ struct Contents {
 /// open file even if the operator replaces the named backup in the meantime.
 pub struct Verified {
     root: PathBuf,
-    file: File,
-    contents: Contents,
+    input: Input,
+}
+
+enum Input {
+    Local(File, Contents),
+    Download(tempfile::TempDir, archive::Tree),
 }
 
 fn selected(name: &str) -> bool {
@@ -150,6 +154,24 @@ pub fn create(root: &Path, native_executable: &Path) -> Result<Receipt> {
 }
 
 impl Receipt {
+    pub fn document(&self) -> Result<Vec<u8>> {
+        ensure!(
+            self.contents.length <= 16 * 1024 * 1024,
+            "backup too large for chat export"
+        );
+        let mut file = File::open(paths::archive_path(&self.root, &self.root.join(FILENAME))?)?;
+        let mut bytes = Vec::new();
+        Read::by_ref(&mut file)
+            .take(self.contents.length + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 == self.contents.length
+                && Sha256::digest(&bytes)[..] == self.contents.digest,
+            "the local backup changed"
+        );
+        Ok(bytes)
+    }
+
     pub fn verify(&self) -> Result<Verified> {
         let root = &self.root;
         require_clean(root)?;
@@ -167,8 +189,7 @@ impl Receipt {
         scratch.rewind()?;
         Ok(Verified {
             root: root.clone(),
-            file: scratch,
-            contents: found,
+            input: Input::Local(scratch, found),
         })
     }
 }
@@ -184,6 +205,30 @@ pub fn require_clean(root: &Path) -> Result<()> {
 }
 
 impl Verified {
+    /// Extract once outside the live data trees. Only a validated archive
+    /// can request shutdown. The supervisor publishes it after writers stop.
+    pub fn from_document(root: &Path, bytes: &[u8]) -> Result<Self> {
+        let root = paths::root(root)?;
+        require_clean(&root)?;
+        let stage = tempfile::tempdir_in(&root)?;
+        let payload = stage.path().join("payload");
+        legacy::private_dir(&payload)?;
+        let tree = archive::extract(bytes, &payload)?;
+        ensure!(
+            !tree.files.is_empty()
+                && tree
+                    .files
+                    .keys()
+                    .chain(&tree.dirs)
+                    .all(|name| { name != "config.yml" && selected(name) }),
+            "not a chat backup"
+        );
+        Ok(Self {
+            root,
+            input: Input::Download(stage, tree),
+        })
+    }
+
     /// The caller holds the instance and Telegram leases and has drained all writers.
     pub fn restore(self) -> Result<()> {
         let root = self.root;
@@ -192,10 +237,19 @@ impl Verified {
         // Hash exactly what the tar reader consumed, before it can publish a plan.
         // Even an outstanding OS handle to staging cannot swap in different bytes.
         crate::restore_from(&root, |payload| {
-            let mut stream = DigestReader::new(self.file.take(self.contents.length + 1));
+            let (file, contents) = match self.input {
+                Input::Local(file, contents) => (file, contents),
+                Input::Download(stage, tree) => {
+                    // The transaction creates this empty directory in its own workspace.
+                    std::fs::remove_dir(payload)?;
+                    paths::rename(&stage.path().join("payload"), payload)?;
+                    return Ok(tree);
+                }
+            };
+            let mut stream = DigestReader::new(file.take(contents.length + 1));
             let tree = archive::extract(&mut stream, payload)?;
             ensure!(
-                stream.finish() == self.contents,
+                stream.finish() == contents,
                 "verified recovery input changed"
             );
             Ok(tree)

@@ -12,7 +12,6 @@ pub(super) struct Generation {
     pub id: u64,
     pub startup: startup::Startup,
     pub(super) lifecycle: Lifecycle,
-    shutdown_timeout: Duration,
     pub stop: watch::Sender<bool>,
     finished: watch::Receiver<Option<Result<(), ClientError>>>,
 }
@@ -40,19 +39,7 @@ impl LegacyClient {
         F: Fn(Action) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Value, String>> + Send + 'static,
     {
-        // A zero grace period asks for process-level forced retirement.
-        if self.pending_retirements() {
-            return Err(ClientError::Remote(
-                "a previous generation is still retiring; wait or use restart".into(),
-            ));
-        }
-        if shutdown_timeout.is_zero()
-            || self
-                .generation
-                .as_ref()
-                .is_none_or(|old| old.shutdown_timeout.is_zero())
-            || self.is_closed()
-        {
+        if !self.resident() || self.is_closed() {
             return Ok(None);
         }
         let host = Self {
@@ -139,7 +126,7 @@ impl LegacyClient {
                     endpoints.remove(&id);
                 } else if !timed_out {
                     // A refused close can leave live Python work. Do not
-                    // forget its (disabled) endpoint or stage another reload.
+                    // forget its disabled endpoint before the process exits.
                     pending.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 }
                 let reap = endpoints.is_empty();
@@ -184,7 +171,6 @@ impl LegacyClient {
                 id,
                 startup,
                 lifecycle: Default::default(),
-                shutdown_timeout,
                 stop,
                 finished: retired,
             })),

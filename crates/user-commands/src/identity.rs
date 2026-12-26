@@ -158,7 +158,6 @@ impl Command<'_> {
             self.topic_title(&mut out, Some(&dialog)).await;
             // Do not reveal additional metadata for protected or ephemeral messages.
             if self.check_forward(&reply).is_err()
-                || self.check_media_source(&dialog, &reply).await.is_err()
                 || chats
                     .iter()
                     .any(|c| chat_matches(c, dialog.id) && chat_protected(c))

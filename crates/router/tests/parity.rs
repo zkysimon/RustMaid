@@ -536,3 +536,23 @@ fn builtin_commands_precede_observers_and_ordinary_events_keep_their_order() {
     stopped.complete(Propagation::Stop);
     assert!(stopped.next().is_none());
 }
+
+#[test]
+fn multiline_owner_code_preserves_payload_and_legacy_boundaries() {
+    for name in ["sh", "eval"] {
+        let mut builtin = command(Dialect::Pm, "@pagermaid", name);
+        builtin.builtin = true;
+        builtin.sudo = false;
+        let router = Router::new(
+            config(),
+            vec![builtin, command(Dialect::Pyro, "ordinary", "probe")],
+        )
+        .unwrap();
+        let code = "\nfor i in range(3):\n    print(i)";
+        let routed = calls(&router, &format!("-{name}{code}"), true);
+        assert_eq!(routed.len(), 1);
+        assert_eq!(routed[0].arguments, code);
+        assert!(calls(&router, &format!("-probe{code}"), true).is_empty());
+        assert!(calls(&router, &format!("/{name}{code}"), false).is_empty());
+    }
+}

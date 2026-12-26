@@ -119,11 +119,11 @@ async fn verified_owner_receipt_stages_one_restore_and_never_writes_live_files()
     std::fs::write(&asset, b"live")?;
     let generation = runtime.generation().await?;
     let (wrong, wrong_msg) = fixture::packet(20, ",recovery", Some(18));
-    account
-        .0
-        .lock()
-        .unwrap()
-        .extend([fixture::read(wrong_msg), json!({"edit":20})]);
+    account.0.lock().unwrap().extend([
+        fixture::read(wrong_msg),
+        fixture::read(fixture::packet(18, "unrelated", None).1),
+        json!({"edit":20}),
+    ]);
     assert!(runtime.dispatch(wrong).await.is_err());
     assert!(runtime.take_restore().await.is_none());
     // Even a matching message ID and text cannot substitute a foreign sender

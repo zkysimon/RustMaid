@@ -20,7 +20,9 @@ Launch `pagermaid-legacy-host --root <instance-path>` with pipes for stdin and s
 
 `observe` and `dispatch` accept an optional unsigned 64-bit `packet_id`. Give all frames for one incoming update the same packet ID and allocate a fresh one for the next update, even when the update bytes repeat. The worker shares SDK views and observes waiters once per packet in a 32-entry cache. Older callers use a separate contents-hash key space.
 
-Workers advertising `"reload_hooks":true` in their ready frame accept `{"type":"lifecycle","id":14,"phase":"reload_pre"}` on the old worker and `"phase":"reloaded"` on the staged replacement. Each replies with a correlated empty result after its hooks complete. The parent sets `PAGERMAID_LEGACY_STAGED_RELOAD=1` only when launching a replacement. That worker waits for activation before serving updates.
+The parent sends `reload_pre` and `reload_retire` lifecycle frames to the old generation before importing replacements. After cleanup it opens a staged generation and sends `reloaded` to run load-success hooks. The first batch install uses `startup` to run startup hooks as well. Staged imports that are discarded never run activation hooks.
+
+The parent sends `evaluate` with the matched Python code, packet ID and original event after authorizing an owner command in Saved Messages. The reply contains the text field `evaluation`. Ordinary dispatch requests only select registered callbacks.
 
 For command dispatch, optional top-level `matched_prefix` and `matched_command` strings carry the router's matched spellings, including aliases. Supply both together. The facade uses them for the SDK match object and plugin arguments. For calls without match metadata, it recognizes the longest configured owner prefix or the sudo prefix `/`.
 

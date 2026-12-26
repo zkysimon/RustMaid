@@ -3,17 +3,19 @@
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, ensure, Context, Result};
-use async_trait::async_trait;
-use pagermaid_model::Action;
 use pagermaid_services::update_receipt::UpdateReceipt;
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, Notify};
+#[cfg(test)]
+use {crate::transport::Transport, async_trait::async_trait, pagermaid_model::Action};
 
-use super::{system, Runtime};
+use super::{
+    system::{self, Owner},
+    Runtime,
+};
 use crate::{
     contract::MANAGEMENT,
     self_update::{self, Plan, Update},
-    transport::Transport,
 };
 
 pub(super) fn registration(language: &pagermaid_services::i18n::Catalog) -> Value {
@@ -40,18 +42,6 @@ impl Drop for Packet {
         if let Some(notify) = self.restart.get() {
             notify.notify_one();
         }
-    }
-}
-
-struct Owner<'a> {
-    id: i64,
-    account: &'a dyn Transport,
-}
-
-#[async_trait]
-impl pagermaid_user_commands::Host for Owner<'_> {
-    async fn invoke(&self, action: Action) -> Result<Value> {
-        self.account.invoke_as_owner(self.id, action).await
     }
 }
 
@@ -151,7 +141,7 @@ impl Runtime {
         let ((original, generation), packet) = self.deliveries.update(id)?;
         let owner = Owner {
             id: system::owner(&original)?,
-            account: self.transport.as_ref(),
+            transport: self.transport.as_ref(),
         };
         ensure!(
             original.kind == "message",
@@ -312,7 +302,7 @@ impl Runtime {
     ) -> Result<()> {
         let host = Owner {
             id: owner,
-            account: self.transport.as_ref(),
+            transport: self.transport.as_ref(),
         };
         pagermaid_user_commands::complete_update_receipt(
             owner,

@@ -46,6 +46,11 @@ fn catalog<'py>(py: Python<'py>, root: &Path, language: &str) -> PyResult<Bound<
     if let Some(text) = read(&file)? {
         return mapping(py, &text, language);
     }
+    if language == "custom" {
+        if let Some(text) = read(&root.join("languages/custom.yml"))? {
+            return mapping(py, &text, language);
+        }
+    }
     let defaults = match language {
         "en" => include_str!("../../../languages/built-in/en.yml"),
         "zh-cn" => include_str!("../../../languages/built-in/zh-cn.yml"),
@@ -126,6 +131,16 @@ fn settings<'py>(
     defaults: &Bound<'py, PyDict>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let effective = defaults.copy()?;
+    // Historical SDK attributes stay available without exposing unused options in new instances.
+    for (key, value) in [
+        ("application_region", "China"),
+        ("application_tts", "zh-CN"),
+        ("start_form", "%m/%d %H:%M"),
+        ("http_addr", ""),
+        ("http_port", ""),
+    ] {
+        effective.call_method1("setdefault", (key, value))?;
+    }
     effective.call_method1("update", (raw,))?;
     let env = py.import("os")?.getattr("environ")?;
     let values = PyDict::new(py);
@@ -179,7 +194,14 @@ fn settings<'py>(
     ] {
         values.set_item(attr, option(var, key)?)?;
     }
-    values.set_item("LOG_ID", "me")?;
+    let log_id = option("PGM_LOG_ID", "log_chatid")?;
+    if !log_id.is_truthy()? {
+        values.set_item("LOG_ID", "me")?;
+    } else if let Ok(id) = log_id.str()?.to_str()?.trim().parse::<i64>() {
+        values.set_item("LOG_ID", id)?;
+    } else {
+        values.set_item("LOG_ID", log_id)?;
+    }
     values.set_item("ALLOW_ANALYTIC", false)?;
     values.set_item("ERROR_REPORT", false)?;
     values.set_item("MIXPANEL_API", "")?;
@@ -282,6 +304,13 @@ fn settings<'py>(
     let health = item(defaults, "health")?
         .downcast_into::<PyDict>()?
         .copy()?;
+    for (key, value) in [
+        ("probe_interval", 60),
+        ("probe_timeout", 15),
+        ("probe_failures", 3),
+    ] {
+        health.set_item(key, value)?;
+    }
     if let Some(custom) = effective.get_item("health")?.filter(|v| !v.is_none()) {
         health.call_method1("update", (custom.downcast::<PyDict>()?,))?;
     }
@@ -331,6 +360,24 @@ fn settings<'py>(
     };
     values.set_item("alias_dict", aliases.unwrap_or_else(|| PyDict::new(py)))?;
     Ok(values)
+}
+
+/// Update the shared Config object in place so imported references remain valid.
+pub fn set_language(shared: &Bound<'_, PyDict>, root: &Path, name: &str) -> PyResult<()> {
+    let Some(modules) = shared.get_item("_legacy_service_modules")? else {
+        return Ok(());
+    };
+    let module = modules.get_item("pagermaid.config")?;
+    let cfg = module.getattr("Config")?;
+    let py = shared.py();
+    let table = catalog(py, root, name).or_else(|_| catalog(py, root, "en"))?;
+    let active = cfg.getattr("lang_dict")?.downcast_into::<PyDict>()?;
+    active.clear();
+    active.call_method1("update", (table,))?;
+    cfg.setattr("LANGUAGE", name)?;
+    module
+        .getattr("config")?
+        .set_item("application_language", name)
 }
 
 pub(crate) fn build<'py>(py: Python<'py>, root: &Path) -> PyResult<Bound<'py, PyModule>> {

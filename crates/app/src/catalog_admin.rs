@@ -54,7 +54,7 @@ fn committed_cleanup(errors: Vec<String>) -> Result<()> {
 
 enum Change {
     Legacy(Applied),
-    Local(LocalChange),
+    Local(String, LocalChange),
     State(crate::packages::StateChange),
     Removal(crate::packages::Removal),
 }
@@ -63,7 +63,7 @@ impl Change {
     fn changed(&self) -> bool {
         match self {
             Self::Legacy(change) => change.changed(),
-            Self::Local(change) => change.changed(),
+            Self::Local(_, change) => change.changed(),
             Self::State(_) | Self::Removal(_) => true,
         }
     }
@@ -73,7 +73,7 @@ impl Change {
             Self::Legacy(change) => {
                 change.accept();
             }
-            Self::Local(change) => change.accept(),
+            Self::Local(_, change) => change.accept(),
             Self::State(change) => change.commit(),
             Self::Removal(change) => change.commit()?,
         }
@@ -83,7 +83,7 @@ impl Change {
     async fn rollback(self) -> Result<()> {
         match self {
             Self::Legacy(change) => change.rollback().await,
-            Self::Local(change) => change.rollback(),
+            Self::Local(_, change) => change.rollback(),
             Self::State(change) => change.rollback(),
             Self::Removal(change) => change.rollback(),
         }
@@ -125,14 +125,14 @@ impl Changes {
 
     #[cfg(test)]
     pub fn push_local(&mut self, change: LocalChange) {
-        self.entries.push(Change::Local(change));
+        self.entries.push(Change::Local(String::new(), change));
     }
 
     pub fn push_local_for(&mut self, change: LocalChange, name: String) {
         if change.changed() {
-            self.record_update(Family::Legacy, name);
+            self.record_update(Family::Legacy, name.clone());
         }
-        self.entries.push(Change::Local(change));
+        self.entries.push(Change::Local(name, change));
     }
 
     pub fn push_state(
@@ -150,7 +150,7 @@ impl Changes {
         self.entries.push(Change::Removal(change));
     }
 
-    pub fn record_update(&mut self, family: Family, name: String) {
+    fn record_update(&mut self, family: Family, name: String) {
         self.updated.insert((family, name));
     }
 
@@ -158,27 +158,55 @@ impl Changes {
         &self.updated
     }
 
-    pub async fn activate<F, Fut>(mut self, reload: F) -> Result<()>
+    pub fn changed(&self) -> bool {
+        self.entries.iter().any(Change::changed)
+    }
+
+    // One selector can publish multiple changes. Undo those in reverse order,
+    // keeping all other files and their per-plugin manifest records intact.
+    pub async fn rollback_installs(&mut self, names: &BTreeSet<String>) -> Result<()> {
+        for i in (0..self.entries.len()).rev() {
+            let name = match &self.entries[i] {
+                Change::Legacy(token) => &token.plugin.name,
+                Change::Local(name, _) => name,
+                _ => continue,
+            };
+            if names.contains(name) {
+                self.entries.remove(i).rollback().await?;
+            }
+        }
+        self.updated.retain(|(_, name)| !names.contains(name));
+        Ok(())
+    }
+
+    pub async fn activate<F, Fut>(self, reload: F) -> Result<()>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<()>>,
     {
-        if self.entries.iter().any(Change::changed) {
-            if let Err(error) = reload().await {
-                let mut failures = Vec::new();
-                while let Some(change) = self.entries.pop() {
-                    if let Err(rollback) = change.rollback().await {
-                        failures.push(format!("{rollback:#}"));
-                    }
+        let result = if self.changed() {
+            reload().await
+        } else {
+            Ok(())
+        };
+        self.finish(result).await
+    }
+
+    pub async fn finish(mut self, result: Result<()>) -> Result<()> {
+        if let Err(error) = result {
+            let mut failures = Vec::new();
+            while let Some(change) = self.entries.pop() {
+                if let Err(rollback) = change.rollback().await {
+                    failures.push(format!("{rollback:#}"));
                 }
-                if !failures.is_empty() {
-                    return Err(anyhow!(
-                        "plugin reload failed ({error:#}); restoring plugin files also failed ({})",
-                        failures.join(", ")
-                    ));
-                }
-                return Err(error).context(ActivationRestored);
             }
+            if !failures.is_empty() {
+                return Err(anyhow!(
+                    "plugin reload failed ({error:#}); restoring plugin files also failed ({})",
+                    failures.join(", ")
+                ));
+            }
+            return Err(error).context(ActivationRestored);
         }
         // Publication has committed; accept every undo token even if cleaning
         // a staged removal directory fails. Never roll back half of a live batch.

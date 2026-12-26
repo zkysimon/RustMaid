@@ -14,7 +14,6 @@ mod helpers;
 mod plugin;
 mod profile_status;
 mod system;
-pub(crate) use system::DiagnosticInput;
 #[cfg(test)]
 mod tests;
 mod update;

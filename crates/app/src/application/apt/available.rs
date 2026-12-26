@@ -11,7 +11,7 @@ use pagermaid_catalog::{Catalog, CatalogSource, Dialect, RemotePlugin};
 use crate::{
     catalog_admin::Changes,
     local_apt,
-    packages::{self, Family, Package},
+    packages::{self, Package},
 };
 
 pub(crate) enum Offer {
@@ -91,9 +91,6 @@ impl Offer {
             }
             Self::Local(p) => bail!("no configured source for {:?}", p.name),
         };
-        if changed {
-            changes.record_update(Family::Legacy, name);
-        }
         Ok(changed)
     }
 }

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use pagermaid_model::{Action, Event, FormattedText, TextStyle};
-use pagermaid_router::{Dialect, Registration, Router, RouterConfig};
+use pagermaid_router::{Dialect, Registration};
 use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::{
@@ -1037,35 +1037,32 @@ impl Services {
         }
         let mut admitted = false;
         let run = |db: &Connection| -> Result<Reply> {
-            if permissions::ignored(db, event.chat_id)? {
+            // Recheck inside this transaction, reusing the same settings, policy
+            // and built-in command index until the database revision changes.
+            let Some((mut dispatch, prefixes, aliases, grants)) =
+                self.with_routing(db, |state| {
+                    if state.ignored(event.chat_id) {
+                        return Ok(None);
+                    }
+                    let grants = state.grants(db, event.into())?;
+                    let router = state.builtins()?;
+                    let dispatch = router.route_resolved(
+                        event,
+                        |_| true,
+                        |row| permissions::permission_for(row).is_some_and(|p| grants.permits(&p)),
+                    );
+                    Ok(Some((
+                        dispatch,
+                        router.config().prefixes.clone(),
+                        router.config().aliases.clone(),
+                        grants,
+                    )))
+                })?
+            else {
                 return Ok(Reply::Unmatched);
-            }
-            let prefixes = legacy::prefixes(db)?;
-            let aliases = config::aliases(db)?;
-            let disabled = self.disabled(true)?;
-            let entries = builtin_registrations();
-            let grants = permissions::grants(db, event)?;
-            let mut sudo = BTreeMap::new();
-            if !event.outgoing && event.sender_id != 0 {
-                let names = entries
-                    .iter()
-                    .filter(|r| r.sudo)
-                    .filter_map(|r| {
-                        let p = permissions::permission_for(r)?;
-                        grants.permits(&p).then_some(p)
-                    })
-                    .collect();
-                sudo.insert(event.sender_id, names);
-            }
-            let cfg = RouterConfig {
-                prefixes: prefixes.clone(),
-                aliases: aliases.clone(),
-                owner_id: None,
-                sudo_enabled: !sudo.is_empty(),
-                sudo,
             };
-            let router = Router::new(cfg, entries)?;
-            let Some(call) = router.route(event).find(|call| {
+            let disabled = self.disabled(true)?;
+            let Some(call) = dispatch.find(|call| {
                 let row = &call.registration;
                 let name = row.command.as_deref().unwrap_or_default();
                 if row.handler == "sudo"

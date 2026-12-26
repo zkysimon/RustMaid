@@ -272,3 +272,14 @@ async fn slow_identity_and_profile_have_one_owner_progress_before_final() -> Res
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn id_does_not_fetch_media_permissions_for_a_text_reply() {
+    let ev = event(-7, Some(190), None);
+    let result = id(
+        &ev,
+        vec![reply_read(190, msg(190, peer_chat(), 77, None), vec![])],
+    )
+    .await;
+    assert!(result[0].text.contains("Reply sender: 77"));
+}

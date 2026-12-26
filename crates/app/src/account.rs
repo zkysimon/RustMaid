@@ -742,6 +742,14 @@ impl Account {
 
 #[async_trait]
 impl Transport for Account {
+    fn verify_command_owner(&self, owner: i64) -> Result<()> {
+        ensure!(
+            self.active_owner()? == owner,
+            "command owner is no longer active"
+        );
+        Ok(())
+    }
+
     async fn invoke_as_owner(&self, owner: i64, action: Action) -> Result<Value> {
         let flow = self.flow.read().await;
         ensure!(

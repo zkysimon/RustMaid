@@ -165,7 +165,7 @@ impl CommandIndex {
             let end = offset + ch.len_utf8();
             let tail = &body[end..];
             let rows = &self.nodes[node].rows;
-            if !rows.is_empty() && (tail.is_empty() || tail.starts_with(' ') || tail == "\n") {
+            if !rows.is_empty() && (tail.is_empty() || tail.starts_with([' ', '\n', '\r'])) {
                 matches.entry(end).or_default().extend(rows);
             }
         }
@@ -359,7 +359,16 @@ impl Index {
         // Multiple aliases of one registration may match the same message.
         // Deliver one invocation, using its longest complete matching spelling.
         for (end, mut ids) in matches.into_iter().rev() {
-            ids.retain(|id| enabled(&self.registrations[*id]));
+            let tail = &text.body[end..];
+            // Code blocks may start on the line after the command. Preserve
+            // the legacy one-space boundary for ordinary plugin expressions.
+            let multiline = tail != "\n" && (tail.starts_with('\n') || tail.starts_with('\r'));
+            ids.retain(|id| {
+                let row = &self.registrations[*id];
+                enabled(row)
+                    && (!multiline
+                        || (row.builtin && matches!(row.handler.as_str(), "sh" | "eval")))
+            });
             // Choose the source before checking a handler's kind or permission.
             // Keep every row from that source available to its normal dispatcher.
             let Some(precedence) = ids
@@ -369,7 +378,6 @@ impl Index {
             else {
                 continue;
             };
-            let tail = &text.body[end..];
             let raw = tail.strip_prefix(' ').unwrap_or(tail);
             for id in ids {
                 let row = &self.registrations[id];

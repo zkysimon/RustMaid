@@ -141,8 +141,8 @@ async fn original_archive_requires_matching_message_id_and_valid_unprotected_med
 }
 
 #[tokio::test]
-async fn system_log_document_sends_only_public_records_to_saved_messages() {
-    let public = b"[7] Restart confirmation is pending\n";
+async fn system_log_document_includes_plugin_errors_in_saved_messages() {
+    let public = b"[7] Restart confirmation is pending\n[8] plugin error: token=[redacted]\n";
     let host = Offline {
         steps: Mutex::new(
             vec![
@@ -190,7 +190,12 @@ async fn system_log_document_sends_only_public_records_to_saved_messages() {
     }
     let source = event(42, Some(120), Some(17));
     let chat = pagermaid_user_commands::LogChat::from_command(&source, &host).unwrap();
-    chat.send("[7] Restart confirmation is pending\n[8] synthetic_private_data\n[9] Restart confirmation is pending: secret\n[token] Restart confirmation is pending\n", &Catalog::default()).await.unwrap();
+    chat.send(
+        "[7] Restart confirmation is pending\n[8] plugin error: token=notpublic\n",
+        &Catalog::default(),
+    )
+    .await
+    .unwrap();
     assert!(host.steps.lock().unwrap().is_empty());
 }
 
@@ -345,4 +350,99 @@ async fn package_transport_rejects_paths_unsupported_formats_and_nonowner_comman
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn backup_download_accepts_only_original_saved_document() {
+    let name = "pagermaid_backup.tar.gz";
+    let bytes = b"archive";
+    let mut ev = event(42, Some(111), None);
+    ev.text = "-recovery".to_owned();
+    let mut source = msg(213, peer_user(42), 42, None);
+    source.message = ev.text.clone();
+    let mut header = t::MessageReplyHeader::from_bytes(&[0; 4]).unwrap();
+    header.reply_to_msg_id = Some(111);
+    source.reply_to = Some(header.into());
+    let update = e::Update::from(t::UpdateNewMessage {
+        message: source.into(),
+        pts: 1,
+        pts_count: 1,
+    });
+    ev.raw.as_mut().unwrap()["tl"] = STANDARD.encode(update.to_bytes()).into();
+    for valid in [true, false] {
+        let mut file = msg(111, peer_user(42), 42, None);
+        file.media = Some(package_media(name, bytes.len() as i64));
+        if !valid {
+            file.via_bot_id = Some(77);
+        }
+        let mut steps = vec![reply_read(111, file, vec![])];
+        if valid {
+            steps.push(download_part(bytes));
+        }
+        let host = Offline {
+            language: Catalog::default(),
+            steps: Mutex::new(steps.into()),
+        };
+        let result = pagermaid_user_commands::read_backup_document(&ev, &host, name).await;
+        if valid {
+            assert_eq!(result.unwrap(), bytes);
+        } else {
+            assert!(result.is_err());
+        }
+        assert!(host.steps.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn pfp_streams_large_image_documents_as_big_files() {
+    const PART: i32 = 512 * 1024;
+    let ev = event(-7, Some(14), None);
+    let mut reply = msg(14, peer_chat(), 77, None);
+    let mut media = package_media("photo.bmp", i64::from(20 * PART + 1));
+    let e::MessageMedia::Document(document) = &mut media else {
+        unreachable!()
+    };
+    let Some(e::Document::Document(file)) = &mut document.document else {
+        unreachable!()
+    };
+    file.mime_type = "image/bmp".into();
+    reply.media = Some(media);
+    let mut steps = vec![
+        reply_read(14, reply, vec![group(true, false)]),
+        original(&ev, &ev.text),
+        mark_command(&ev, "Updating the profile photo…"),
+    ];
+    for index in 0..21 {
+        let len = if index == 20 { 1 } else { PART as usize };
+        steps.push(raw::<f::upload::GetFile>(
+            t::upload::File {
+                r#type: e::storage::FileType::FileUnknown,
+                mtime: 0,
+                bytes: vec![7; len],
+            }
+            .into(),
+            move |r| assert_eq!(r.offset, i64::from(index * PART)),
+        ));
+        steps.push(raw::<f::upload::SaveBigFilePart>(true, move |r| {
+            assert_eq!(
+                (r.file_part, r.file_total_parts, r.bytes.len()),
+                (index, 21, len)
+            );
+        }));
+    }
+    steps.push(raw::<f::photos::UploadProfilePhoto>(
+        t::photos::Photo {
+            photo: photo(24, 4),
+            users: vec![],
+        }
+        .into(),
+        |r| {
+            let Some(e::InputFile::Big(file)) = r.file else {
+                panic!("expected big file")
+            };
+            assert_eq!((file.parts, file.name.as_str()), (21, "profile.bmp"));
+        },
+    ));
+    let result = run("pfp", &ev, "", steps).await;
+    assert_eq!(result, vec![ev.response("Profile photo updated.")]);
 }

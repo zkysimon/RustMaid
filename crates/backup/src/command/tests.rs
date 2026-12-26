@@ -20,11 +20,33 @@ fn changed_staging_stream_cannot_publish_a_restore_plan() -> Result<()> {
     fs::write(&asset, b"other")?;
     let mut different = vec![];
     write_snapshot(&root, &mut different)?;
-    verified.file.set_len(0)?;
-    verified.file.write_all(&different)?;
-    verified.file.rewind()?;
+    let Input::Local(file, _) = &mut verified.input else {
+        unreachable!()
+    };
+    file.set_len(0)?;
+    file.write_all(&different)?;
+    file.rewind()?;
     fs::write(&asset, b"live")?;
     assert!(verified.restore().is_err());
     assert_eq!(fs::read(asset)?, b"live");
     require_clean(&root)
+}
+
+#[test]
+fn downloaded_backup_is_validated_before_publication() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::create_dir(root.join("data"))?;
+    fs::create_dir(root.join("plugins"))?;
+    let file = root.join("data/value");
+    fs::write(&file, "old")?;
+    let mut bytes = vec![];
+    write_snapshot(root, &mut bytes)?;
+    fs::write(&file, "current")?;
+    assert!(Verified::from_document(root, b"invalid").is_err());
+    let staged = Verified::from_document(root, &bytes)?;
+    assert_eq!(fs::read_to_string(&file)?, "current");
+    staged.restore()?;
+    assert_eq!(fs::read_to_string(file)?, "old");
+    Ok(())
 }

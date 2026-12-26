@@ -6,18 +6,22 @@ mod tests;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
+#[cfg(test)]
 use async_trait::async_trait;
-use pagermaid_backup::command::{Receipt, Verified};
+use pagermaid_backup::command::{Receipt, Verified, FILENAME};
 use pagermaid_model::{Action, Event};
 use pagermaid_services::i18n::Catalog;
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, Notify};
 
-use super::Runtime;
-use crate::{contract::MANAGEMENT, transport::Transport};
+use super::{system::Owner, Runtime};
+use crate::contract::MANAGEMENT;
+#[cfg(test)]
+use crate::transport::Transport;
 
 const SUCCESS: &str = "Local backup saved as pagermaid_backup.tar.gz. Reply to this receipt with the recovery command during this service run to restore it.";
-const OFFLINE: &str = "Recovery requires this instance's latest verified local backup and its original receipt in this conversation. For another archive, stop the service and use rustmaid --root <instance> restore <archive>.";
+const OFFLINE: &str =
+    "Reply to the local receipt or to your own pagermaid_backup.tar.gz in Saved Messages.";
 
 pub(super) fn handles(name: &str) -> bool {
     matches!(name, "backup" | "recovery")
@@ -27,11 +31,11 @@ pub(super) fn registrations(language: &Catalog) -> [Value; 2] {
     [
         (
             "backup",
-            "Save this instance's data and plugins to a private local archive.",
+            "Save a local backup. Use backup file in Saved Messages to receive a copy.",
         ),
         (
             "recovery",
-            "Reply to this instance's local backup receipt to restore and restart.",
+            "Reply to the latest local backup receipt or your own backup file in Saved Messages.",
         ),
     ]
     .map(|(name, description)| {
@@ -60,23 +64,13 @@ struct Origin {
 
 impl Origin {
     fn from_event(event: &Event) -> Result<Self> {
-        let origin = Self {
-            owner: event.sender_id,
+        ensure!(event.kind == "message", "expected a new backup command");
+        Ok(Self {
+            owner: super::system::owner(event)?,
             chat: event.chat_id,
             topic: event.topic_id,
             message: event.id,
-        };
-        ensure!(
-            event.outgoing
-                && origin.owner > 0
-                && origin.chat != 0
-                && origin.message > 0
-                && event.kind == "message"
-                && pagermaid_services::accepts_builtin_event(event)
-                && event.raw.as_ref().and_then(|r| r["self_id"].as_i64()) == Some(origin.owner),
-            "only an original account owner command can manage backups"
-        );
-        Ok(origin)
+        })
     }
 
     fn same_conversation(&self, other: &Self) -> bool {
@@ -109,28 +103,13 @@ impl Drop for Packet {
     }
 }
 
-struct Owner<'a> {
-    transport: &'a dyn Transport,
-    id: i64,
-}
-
-#[async_trait]
-impl pagermaid_user_commands::Host for Owner<'_> {
-    async fn invoke(&self, action: Action) -> Result<Value> {
-        self.transport.invoke_as_owner(self.id, action).await
-    }
-}
-
 impl Owner<'_> {
-    async fn edit(&self, event: &Event, text: &str) -> Result<()> {
-        self.transport
-            .invoke_as_owner(self.id, event.response(text))
-            .await?;
-        Ok(())
+    async fn edit_receipt(&self, event: &Event, text: &str) -> Result<()> {
+        self.edit(event.response(text)).await
     }
 
     async fn reject(&self, event: &Event, explanation: &str) -> Result<()> {
-        self.edit(event, explanation).await?;
+        self.edit_receipt(event, explanation).await?;
         bail!("{explanation}")
     }
 }
@@ -198,13 +177,16 @@ impl Runtime {
             .map(|(old, _, text)| (old.message, text.as_str()));
         let confirmed =
             pagermaid_user_commands::confirm_backup_command(event, &owner, receipt).await?;
-        if !args.trim().is_empty() {
+        let export = handler == "backup"
+            && args.trim() == "file"
+            && pagermaid_user_commands::original_saved_text(event, owner.id);
+        if !args.trim().is_empty() && !export {
             return owner
                 .reject(
                     event,
                     language.text(
                         "backup_no_args",
-                        "Backup commands take no path, destination or arguments.",
+                        "Use backup or recovery. In Saved Messages, backup file also sends the archive.",
                     ),
                 )
                 .await;
@@ -226,7 +208,7 @@ impl Runtime {
                     .await;
             };
             owner
-                .edit(
+                .edit_receipt(
                     event,
                     language.text("backup_process", "Creating a local backup."),
                 )
@@ -240,7 +222,7 @@ impl Runtime {
                 Ok(receipt) => receipt,
                 Err(error) => {
                     owner
-                        .edit(
+                        .edit_receipt(
                             event,
                             language.text(
                                 "backup_failed",
@@ -251,27 +233,56 @@ impl Runtime {
                     return Err(error.context("create owner backup"));
                 }
             };
+            drop(_packages);
             state.latest = None;
-            let text = language.text("backup_receipt", SUCCESS);
-            owner.edit(event, text).await?;
-            state.latest = Some((origin, receipt, text.to_owned()));
+            let mut text = language.text("backup_receipt", SUCCESS).to_owned();
+            if export {
+                let snapshot = receipt.clone();
+                let upload = async {
+                    let bytes = tokio::task::spawn_blocking(move || snapshot.document()).await??;
+                    pagermaid_user_commands::send_backup_document(event, &owner, FILENAME, &bytes)
+                        .await
+                }
+                .await;
+                if let Err(error) = upload {
+                    self.record(format!("backup upload: {error:#}"));
+                    text.push(' ');
+                    text.push_str(language.text(
+                        "backup_upload_failed",
+                        "Could not send the file. The local copy is available.",
+                    ));
+                }
+            }
+            owner.edit_receipt(event, &text).await?;
+            state.latest = Some((origin, receipt, text));
             return Ok(());
         }
         ensure!(handler == "recovery", "unknown backup operation");
         if self.journal.is_none() {
             return owner.reject(event, language.text("recovery_supervisor", "Live recovery requires the running account supervisor. Stop the service and use rustmaid --root <instance> restore <archive>.")).await;
         }
-        let Some((_, receipt, _)) = latest.filter(|_| confirmed) else {
-            return owner
-                .reject(event, language.text("recovery_offline", OFFLINE))
-                .await;
-        };
-        let receipt = receipt.clone();
-        // The original receipt and owner checks have already succeeded.
-        let archive = verify_recovery(self, event, &owner, &language, async {
-            tokio::task::spawn_blocking(move || receipt.verify()).await?
-        })
-        .await?;
+        let archive =
+            if pagermaid_user_commands::backup_file_reply(event, &owner, receipt.map(|r| r.0))? {
+                let root = self.root().to_owned();
+                verify_recovery(self, event, &owner, &language, async {
+                    let bytes =
+                        pagermaid_user_commands::read_backup_document(event, &owner, FILENAME)
+                            .await?;
+                    tokio::task::spawn_blocking(move || Verified::from_document(&root, &bytes))
+                        .await?
+                })
+                .await?
+            } else if let Some((_, receipt, _)) = latest.filter(|_| confirmed) {
+                let receipt = receipt.clone();
+                verify_recovery(self, event, &owner, &language, async {
+                    tokio::task::spawn_blocking(move || receipt.verify()).await?
+                })
+                .await?
+            } else {
+                return owner
+                    .reject(event, language.text("recovery_offline", OFFLINE))
+                    .await;
+            };
         state.pending = Some(Restore {
             owner: origin.owner,
             archive,
@@ -310,14 +321,14 @@ async fn verify_recovery(
     .await;
     match verified {
         Ok(archive) => {
-            owner.edit(event,
+            owner.edit_receipt(event,
                 language.text("recovery_verified", "Backup verified. Stopping the account, plugins and Web console before recovery.")
             ).await?;
             Ok(archive)
         }
         Err(error) => {
             owner
-                .edit(event, language.text("recovery_offline", OFFLINE))
+                .edit_receipt(event, language.text("recovery_offline", OFFLINE))
                 .await?;
             Err(error.context("verify the original local backup"))
         }

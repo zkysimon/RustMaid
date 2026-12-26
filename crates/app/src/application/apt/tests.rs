@@ -327,8 +327,8 @@ async fn configured_feeds_drive_catalog_reads_source_changes_batch_install_updat
         client.change_local("tie", "apt.remove").await?;
     }
     let rejected = apt.install_locked(&["modify:same", "extra"], false).await?;
-    assert!(rejected.as_str().contains("install <name>"));
-    assert!(!root.path().join("plugins/extra.py").exists());
+    assert!(rejected.as_str().contains("modify:same"));
+    assert!(root.path().join("plugins/extra.py").exists());
     let result = ev.formatted_response(
         apt.install_locked(&["same", "__missing__", "extra"], false)
             .await?,
@@ -954,18 +954,7 @@ async fn global_reload_receipt_keeps_the_localized_completion_without_handler_co
         ("zh-tw", "已重新載入所有插件。"),
         ("ja", "すべてのプラグインを再読み込みしました。"),
     ] {
-        let apt = Apt {
-            runtime: &runtime,
-            catalog: Catalog::new(root.path())?,
-            lang: Language::load(root.path(), Some(code)),
-            event: &ev,
-            prefix: ",",
-            spelling: "reload",
-        };
-        let receipt = apt
-            .command("reload", &[], false)
-            .await?
-            .expect("reload response");
+        let receipt = reload_receipt(&Language::load(root.path(), Some(code)), &[]);
         assert_eq!(receipt.as_str(), expected, "{code}");
     }
     runtime.dispatch(ev).await?;
@@ -984,3 +973,29 @@ async fn global_reload_receipt_keeps_the_localized_completion_without_handler_co
 }
 
 mod lifecycle;
+
+#[tokio::test]
+async fn batch_install_rollback_preserves_other_catalog_entries() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let _instance = Instance::open(root.path())?;
+    let catalog = Catalog::new(root.path())?;
+    let mut changes = Changes::default();
+    for name in ["one", "bad", "two"] {
+        changes.push(
+            catalog
+                .install_attachment(name, format!("# {name}\n").into_bytes())
+                .await?,
+        );
+    }
+    changes.rollback_installs(&["bad".into()].into()).await?;
+    assert_eq!(changes.updated_packages().len(), 2);
+    changes.finish(Ok(())).await?;
+    assert!(!root.path().join("plugins/bad.py").exists());
+    for name in ["one", "two"] {
+        assert_eq!(
+            fs::read_to_string(root.path().join(format!("plugins/{name}.py")))?,
+            format!("# {name}\n")
+        );
+    }
+    Ok(())
+}

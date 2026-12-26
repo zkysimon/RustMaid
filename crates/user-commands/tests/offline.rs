@@ -823,32 +823,31 @@ async fn yourprune_limits_the_explicit_sender_and_keeps_the_topic() {
 }
 
 #[tokio::test]
-async fn logging_commands_honor_the_enabled_flag_and_send_only_to_saved_messages() {
+async fn logging_commands_honor_enabled_flag_and_configured_destination() {
     let ev = event(-7, None, None);
     let disabled = run(
         "uslog",
         &ev,
         "hello",
         vec![Box::new(|a| {
-            assert_eq!(a.op, "account.log_enabled");
+            assert_eq!(a.op, "account.log_target");
             Ok(json!(false))
         })],
     )
     .await;
     assert!(disabled[0].text.contains("disabled"));
 
-    // An old external log chat must never become a peer lookup or a destination.
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(
         temp.path().join("config.yml"),
-        "log: true\nlog_chatid: '@former_log_chat'\n",
+        "log: true\nlog_chatid: -8\n",
     )
     .unwrap();
     let store = Services::open(temp.path()).unwrap();
     let enabled = || -> Step {
         let store = store.clone();
         Box::new(move |a| {
-            assert_eq!(a.op, "account.log_enabled");
+            assert_eq!(a.op, "account.log_target");
             local_operation(&store, &a)
         })
     };
@@ -878,7 +877,11 @@ async fn logging_commands_honor_the_enabled_flag_and_send_only_to_saved_messages
             raw::<f::messages::SendMessage>(e::Updates::TooLong, |r| {
                 assert_eq!(
                     (r.peer, r.reply_to, r.message.as_str()),
-                    (e::InputPeer::PeerSelf, None, "multi  line\nlog")
+                    (
+                        t::InputPeerChat { chat_id: 8 }.into(),
+                        None,
+                        "multi  line\nlog"
+                    )
                 );
                 assert!(r.entities.is_none());
             }),
@@ -899,7 +902,12 @@ async fn logging_commands_honor_the_enabled_flag_and_send_only_to_saved_messages
             raw::<f::messages::ForwardMessages>(e::Updates::TooLong, |r| {
                 assert_eq!(
                     (r.from_peer, r.to_peer, r.id, r.top_msg_id),
-                    (input_forum(), e::InputPeer::PeerSelf, vec![11], None)
+                    (
+                        input_forum(),
+                        t::InputPeerChat { chat_id: 8 }.into(),
+                        vec![11],
+                        None
+                    )
                 );
             }),
         ],
@@ -1420,4 +1428,48 @@ async fn profile_caption_localizes_labels_and_flags_without_translating_user_dat
         }
         assert!(replies[0].text.contains("A biography"));
     }
+}
+
+#[tokio::test]
+async fn prune_handles_sparse_ids_in_one_chat() {
+    let mut ev = event(-7, Some(10), None);
+    ev.id = 90_000;
+    let first = msg(10, peer_chat(), 42, None);
+    let actions = run(
+        "prune",
+        &ev,
+        "",
+        vec![
+            reply_read(10, first.clone(), vec![]),
+            raw::<f::messages::GetHistory>(
+                page(vec![msg(89999, peer_chat(), 42, None), first], vec![]),
+                |r| assert_eq!((r.min_id, r.max_id), (9, 90_000)),
+            ),
+            delete(vec![89999, 10]),
+            delete(vec![90_000]),
+            notice(-7, None, "Deleted 3 / 3 messages.", None),
+        ],
+    )
+    .await;
+    assert!(actions.is_empty());
+}
+
+#[tokio::test]
+async fn failed_ghost_does_not_prevent_deny() {
+    let mut ev = event(-7, None, None);
+    ev.outgoing = false;
+    ev.sender_id = 77;
+    let steps: Vec<Step> = vec![
+        Box::new(|_| Ok(json!({"ghost": true, "deny": true}))),
+        Box::new(|_| anyhow::bail!("read failed")),
+        raw::<f::messages::GetChats>(chats(vec![group(true, false)]), |_| {}),
+        delete(vec![213]),
+    ];
+    let host = Offline {
+        language: Catalog::default(),
+        steps: Mutex::new(steps.into()),
+    };
+    let reg = json!({"plugin":pagermaid_user_commands::PLUGIN,"handler":"chat_rules"});
+    assert!(invoke(&reg, &ev, "", &host).await.is_err());
+    assert!(host.steps.lock().unwrap().is_empty());
 }

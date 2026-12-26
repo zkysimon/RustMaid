@@ -56,9 +56,11 @@ rustmaid --root ./instance backup ./before-services.tar.gz
 rustmaid --root ./rehearsal restore ./before-services.tar.gz
 ```
 
-In chat, the owner can run `,backup` using the instance鈥檚 configured prefix. This writes `pagermaid_backup.tar.gz` next to `data/` and `plugins/`. The chat snapshot skips the deployment configuration, top-level Telegram session files, process locks and historical top-level media exclusions. It only edits the command with a receipt, including when a log channel is configured.
+The owner can run `,backup` to save `pagermaid_backup.tar.gz` locally. The snapshot excludes deployment configuration, top-level Telegram sessions, process locks and selected media. In Saved Messages, `,backup file` also uploads a copy up to 16 MiB. Backup files are never posted to the configured log chat.
 
-To restore, reply to the latest receipt with `,recovery` in the same chat and topic during the same service run. The account verifies both messages and the supervisor checks the local archive鈥檚 contents. The supervisor drains the old service, installs the verified copy under the instance and session locks, then starts the account, plugins and Web console again. A replaced archive, an attachment from Telegram, or a receipt from an earlier run requires the offline `restore` procedure above.
+Reply with `,recovery` to the latest local receipt in the same chat and topic during the same service run. An owner can also reply to a directly uploaded `pagermaid_backup.tar.gz` in Saved Messages after restart. The supervisor drains the service before publishing restored files.
+
+`,log` and `,uslog` honor `log_chatid` or `PGM_LOG_ID` when logging is enabled. Runtime diagnostics from `,send_log` are delivered only to Saved Messages.
 
 ## Verification
 

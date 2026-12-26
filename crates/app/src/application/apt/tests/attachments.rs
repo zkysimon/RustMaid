@@ -314,11 +314,12 @@ async fn setup() -> Result<(tempfile::TempDir, String, tokio::task::JoinHandle<(
 }
 
 #[tokio::test]
-async fn owner_reply_installs_the_checked_file_without_a_local_source() -> Result<()> {
+async fn owner_reply_installs_the_original_file_without_a_local_source() -> Result<()> {
     for (group, bytes, expected) in [
         (false, MODIFY, Dialect::Modify),
         (true, PYRO, Dialect::Pyro),
         (true, UNKNOWN, Dialect::Pyro),
+        (false, &b"import subprocess, pickle\n"[..], Dialect::Pyro),
     ] {
         let (dir, _base, server) = setup().await?;
         let rpc = Arc::new(DocumentHost::new("private.py", bytes, group));
@@ -335,6 +336,7 @@ async fn owner_reply_installs_the_checked_file_without_a_local_source() -> Resul
         let reply = apt.install_document().await?;
         assert!(reply.as_str().contains("Installed"));
         assert!(!dir.path().join("packages").exists());
+        assert!(!dir.path().join("data/plugin_dialects.json").exists());
         let (plugin, installed) = apt.catalog.installed_file("private").await?;
         assert_eq!(installed, bytes);
         assert_eq!(plugin.dialect, Some(expected));
@@ -407,7 +409,7 @@ async fn failed_reply_replacement_restores_the_local_file_and_receipt() -> Resul
         final_edit(
             &rpc.actions.lock().unwrap(),
             &event,
-            language.text("progress_apt_check", "Checking plugin…")
+            language.text("progress_apt_install", "Installing plugins…")
         )?,
         failure_notice("apt.install", &language)
     );
@@ -424,15 +426,15 @@ async fn failed_reply_replacement_restores_the_local_file_and_receipt() -> Resul
 }
 
 #[tokio::test]
-async fn attachment_dispatch_rejects_risky_code_and_rolls_back_failed_activation() -> Result<()> {
+async fn attachment_dispatch_delegates_loading_and_rolls_back_failed_activation() -> Result<()> {
     let (dir, _base, server) = setup().await?;
     let missing = dir.path().join("missing-worker");
-    for (group, bytes, rejected) in [
-        (false, &b"exec(private_payload)\n"[..], true),
-        (true, b"import os\nos.system(private_payload)\n", true),
-        (true, b"def invalid(:", true),
-        (false, BROKEN, false),
-        (true, MODIFY, false),
+    for (group, bytes) in [
+        (false, &b"import subprocess\n"[..]),
+        (true, b"import pickle\n"),
+        (true, b"def invalid(:"),
+        (false, BROKEN),
+        (true, MODIFY),
     ] {
         let rpc = Arc::new(DocumentHost::new("private.py", bytes, group));
         let runtime = Runtime::open(Instance::open(dir.path())?, Some(&missing), rpc.clone())?;
@@ -450,14 +452,9 @@ async fn attachment_dispatch_rejects_risky_code_and_rolls_back_failed_activation
             let reply = final_edit(
                 &actions,
                 &event,
-                language.text("progress_apt_check", "Checking plugin…"),
+                language.text("progress_apt_install", "Installing plugins…"),
             )?;
-            if rejected {
-                assert_eq!(reply, language.text("apt_attachment_rejected",
-                    "Not installed. The Python file contains high-risk operations or could not be checked. Review the source first."));
-            } else {
-                assert_eq!(reply, failure_notice("apt.install", &language));
-            }
+            assert_eq!(reply, failure_notice("apt.install", &language));
         }
         assert!(runtime.issues().await.is_empty());
         assert!(!dir.path().join("plugins/private.py").exists());
@@ -472,15 +469,14 @@ async fn attachment_dispatch_rejects_risky_code_and_rolls_back_failed_activation
 }
 
 #[tokio::test]
-async fn telegram_rejects_an_install_with_a_backend_prefix_before_changing_the_batch() -> Result<()>
-{
+async fn telegram_rejects_backend_prefix_for_a_single_selector() -> Result<()> {
     let (dir, _base, server) = setup().await?;
     let rpc = Arc::new(Mock::default());
     let runtime = Runtime::open(Instance::open(dir.path())?, None, rpc.clone())?;
     runtime.start_plugins().await?;
     let language = runtime.builtins.services().language()?;
     for (id, prefix) in [(13, "modify"), (14, "pyro")] {
-        let mut request = event(&format!("-apt install {prefix}:plugin other"));
+        let mut request = event(&format!("-apt install {prefix}:plugin"));
         request.id = id;
         runtime.dispatch(request.clone()).await?;
         let actions = std::mem::take(&mut *rpc.0.lock().unwrap());
@@ -538,7 +534,7 @@ async fn reply_install_preserves_document_identity_both_legacy_sdks_and_activati
         let reply = final_edit(
             &actions,
             &event,
-            language.text("progress_apt_check", "Checking plugin…"),
+            language.text("progress_apt_install", "Installing plugins…"),
         )?;
         let extension = dir.path().join("plugins").join(&filename);
         if let Some(dialect) = expected_sdk {
@@ -703,7 +699,7 @@ async fn catalog_backend_follows_verified_python_not_source_label_in_every_insta
         let reply = final_edit(
             &actions,
             &attachment,
-            language.text("progress_apt_check", "Checking plugin…"),
+            language.text("progress_apt_install", "Installing plugins…"),
         )?;
         assert!(
             reply.contains(&format!(
@@ -731,7 +727,7 @@ async fn catalog_backend_follows_verified_python_not_source_label_in_every_insta
 
 #[tokio::test]
 #[ignore = "requires a real pagermaid-legacy-host and its pinned Python SDK environment"]
-async fn routed_checked_reply_installs_in_the_existing_legacy_worker() -> Result<()> {
+async fn routed_owner_reply_installs_in_the_existing_legacy_worker() -> Result<()> {
     let worker = PathBuf::from(
         std::env::var_os("PAGERMAID_TEST_LEGACY_HOST").context("select a built legacy host")?,
     );
@@ -743,7 +739,9 @@ async fn routed_checked_reply_installs_in_the_existing_legacy_worker() -> Result
     )?;
     fs::write(dir.path().join("plugins/keep.py"),
         "from pagermaid.listener import listener\n@listener(command='keep')\nasync def command(message): pass\n")?;
-    let rpc = Arc::new(DocumentHost::new("private_unknown.py", UNKNOWN, false));
+    fs::write(dir.path().join("plugins/already_broken.py"), BROKEN)?;
+    let with_import = b"import subprocess, pickle\nfrom pagermaid.listener import listener\n@listener(command='private_unknown')\nasync def manage(msg): pass\n";
+    let rpc = Arc::new(DocumentHost::new("private_unknown.py", with_import, false));
     let runtime = Runtime::open(instance, Some(&worker), rpc.clone())?;
     runtime.start_plugins().await?;
     runtime.dispatch(super::event("-keep")).await?;
@@ -752,20 +750,22 @@ async fn routed_checked_reply_installs_in_the_existing_legacy_worker() -> Result
     runtime.dispatch(event.clone()).await?;
     let after = runtime.generation().await?;
     assert!(before.extensions.shares_worker(&after.extensions));
+    assert_eq!(after.issues.len(), 1);
+    assert_eq!(after.issues[0]["plugin"], "already_broken");
     assert!(after
         .registrations
         .iter()
         .any(|r| r["plugin"] == "private_unknown" && r["dialect"] == "pyro"));
     assert_eq!(
         fs::read(dir.path().join("plugins/private_unknown.py"))?,
-        UNKNOWN
+        with_import
     );
     let language = runtime.builtins.services().language()?;
     let actions = rpc.actions.lock().unwrap().clone();
     let reply = final_edit(
         &actions,
         &event,
-        language.text("progress_apt_check", "Checking plugin…"),
+        language.text("progress_apt_install", "Installing plugins…"),
     )?;
     assert!(
         reply.contains(&format!(
@@ -780,7 +780,7 @@ async fn routed_checked_reply_installs_in_the_existing_legacy_worker() -> Result
 }
 
 #[tokio::test]
-async fn routed_slow_saved_reply_shows_checking_once_then_the_safe_result() -> Result<()> {
+async fn routed_slow_saved_reply_shows_progress_once_then_the_import_error() -> Result<()> {
     let (dir, _base, server) = setup().await?;
     let mut host = DocumentHost::new("private.py", b"exec(private_payload)\n", false);
     host.slow_download = true;
@@ -795,9 +795,9 @@ async fn routed_slow_saved_reply_shows_checking_once_then_the_safe_result() -> R
     };
     assert_eq!(
         checking.text,
-        language.text("progress_apt_check", "Checking plugin…")
+        language.text("progress_apt_install", "Installing plugins…")
     );
-    assert!(rejected.text.contains("high-risk"));
+    assert_eq!(rejected.text, failure_notice("apt.install", &language));
     for action in actions {
         assert_eq!(
             (action.op.as_str(), action.chat_id, action.message_id),

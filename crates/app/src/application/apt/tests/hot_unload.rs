@@ -33,7 +33,7 @@ for line in sys.stdin:
         if mode=='invalid' and opens==2:
             issues=[{'family':'legacy','plugin':'keep','error':'fixture candidate failed'}]
         base['generation_ready']={'type':'ready','registrations':rows,
-            'issues':issues,'reload_hooks':True,'reload_transaction_v2':True}
+            'issues':issues,'reload_hooks':True}
     elif typ=='close_generation':
         trace('close')
     elif typ=='lifecycle':
@@ -82,7 +82,7 @@ async fn routed_remove_reloads_all_and_fences_old_route_snapshots() -> Result<()
             .is_err());
         let trace = fs::read_to_string(root.path().join("worker.trace"))?;
         assert!(
-            trace.starts_with("open\nreload_check\nreload_pre\nopen\nreload_retire\nreloaded\n"),
+            trace.starts_with("open\nreload_pre\nreload_retire\nopen\nreloaded\n"),
             "{trace}"
         );
         assert_eq!(
@@ -325,7 +325,7 @@ async fn routed_reconcile_install_update_enable_and_named_reload() -> Result<()>
             .any(|r| r["command"] == "renamed_keep"));
         let before_unknown = runtime.generation().await?;
         runtime.dispatch(event("-reload nonexistent")).await?;
-        assert!(Arc::ptr_eq(&before_unknown, &runtime.generation().await?));
+        assert!(!Arc::ptr_eq(&before_unknown, &runtime.generation().await?));
         runtime.dispatch(event("-apt disable target")).await?;
         assert!(initial
             .extensions
@@ -381,10 +381,7 @@ async fn standalone_reload_help_prefix_alias_and_unknown_name() -> Result<()> {
             "{help}"
         );
         assert!(
-            help.contains(lang.text(
-                "reload_des",
-                "Reload all plugins, or reload one installed plugin."
-            )),
+            help.contains(lang.text("reload_des", "Reload all enabled plugins.")),
             "{help}"
         );
         let old = runtime.generation().await?;
@@ -396,7 +393,8 @@ async fn standalone_reload_help_prefix_alias_and_unknown_name() -> Result<()> {
             .iter()
             .any(|r| r["parent"] == "apt" && r["command"] == "reload"));
         runtime.dispatch(event("-reload unknown_fixture")).await?;
-        assert!(Arc::ptr_eq(&old, &runtime.generation().await?));
+        let named = runtime.generation().await?;
+        assert!(!Arc::ptr_eq(&old, &named));
         runtime.dispatch(event("-reload")).await?;
         assert!(!Arc::ptr_eq(&old, &runtime.generation().await?));
         runtime

@@ -5,11 +5,11 @@ mod deadlines;
 mod tests;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc,
     },
 };
 
@@ -30,9 +30,6 @@ use deadlines::WorkerDeadlines;
 struct Legacy {
     client: LegacyClient,
     deadlines: WorkerDeadlines,
-    // One admission fence per legacy owner, shared by every route snapshot that
-    // references this worker. Retired owners remain tombstoned until a new worker.
-    owners: Mutex<BTreeMap<String, Arc<tokio::sync::RwLock<BTreeSet<String>>>>>,
 }
 
 pub(crate) struct LegacyReport {
@@ -45,8 +42,6 @@ pub struct Extensions {
     registrations: Vec<Value>,
     issues: Vec<Value>,
     stopping: AtomicBool,
-    // Freeze admission to old route snapshots only when a validated replacement
-    // is ready to take over. Already-running callbacks may finish.
     retiring: AtomicBool,
 }
 
@@ -65,6 +60,8 @@ fn legacy_rpc_error(error: anyhow::Error) -> String {
 #[derive(Clone, Copy)]
 pub(crate) enum LoadMode {
     Strict,
+    // Skip broken plugins while still surfacing a worker-wide failure.
+    Available,
     Initial,
 }
 
@@ -78,7 +75,7 @@ impl LoadMode {
     ) -> Result<Option<T>> {
         match (self, result) {
             (_, Ok(value)) => Ok(Some(value)),
-            (Self::Strict, Err(error)) => Err(error),
+            (Self::Strict | Self::Available, Err(error)) => Err(error),
             (Self::Initial, Err(error)) => {
                 issues.push(
                     json!({"family": family, "plugin": plugin, "error": format!("{error:#}")}),
@@ -189,14 +186,7 @@ impl Legacy {
         .context("legacy registration task failed")
         .and_then(|result| result);
         match report {
-            Ok(report) => Ok((
-                Self {
-                    client,
-                    deadlines,
-                    owners: Default::default(),
-                },
-                report,
-            )),
+            Ok(report) => Ok((Self { client, deadlines }, report)),
             Err(error) => {
                 client
                     .shutdown()
@@ -209,6 +199,7 @@ impl Legacy {
 }
 
 impl Extensions {
+    #[cfg(test)]
     pub async fn load(
         root: &Path,
         worker: Option<&Path>,
@@ -219,6 +210,7 @@ impl Extensions {
     }
 
     /// Build the first live generation with every available extension.
+    #[cfg(test)]
     pub async fn load_initial(
         root: &Path,
         worker: Option<&Path>,
@@ -228,25 +220,7 @@ impl Extensions {
         Self::build(root, worker, transport, LoadMode::Initial, startup, None).await
     }
 
-    pub(super) async fn reload(
-        &self,
-        root: &Path,
-        worker: Option<&Path>,
-        transport: Arc<dyn Transport>,
-        mode: LoadMode,
-    ) -> Result<Self> {
-        Self::build(
-            root,
-            worker,
-            transport,
-            mode,
-            WorkerStartup::StagedReload,
-            self.legacy.as_ref().map(|legacy| &legacy.client),
-        )
-        .await
-    }
-
-    async fn build(
+    pub(super) async fn build(
         root: &Path,
         worker: Option<&Path>,
         transport: Arc<dyn Transport>,
@@ -322,22 +296,8 @@ impl Extensions {
             .is_some_and(|(a, b)| a.client.shares_process(&b.client))
     }
 
-    pub(super) fn supports_transactional_reload(&self) -> bool {
-        self.legacy
-            .as_ref()
-            .is_none_or(|worker| worker.client.supports_reload_transaction())
-    }
-    pub(super) fn pending_retirements(&self) -> bool {
-        self.legacy
-            .as_ref()
-            .is_some_and(|worker| worker.client.pending_retirements())
-    }
     pub(super) fn admitting(&self) -> bool {
         !self.retiring.load(Ordering::Acquire)
-    }
-
-    pub(super) fn has_worker(&self) -> bool {
-        self.legacy.is_some()
     }
 
     pub(super) fn retire_admission(&self) {
@@ -355,20 +315,6 @@ impl Extensions {
             worker.client.reload_phase(phase).await?;
         }
         Ok(())
-    }
-
-    pub(crate) fn legacy_owner_gate(
-        &self,
-        owner: &str,
-    ) -> Result<Arc<tokio::sync::RwLock<BTreeSet<String>>>> {
-        let worker = self.legacy.as_ref().context("legacy worker is inactive")?;
-        Ok(worker
-            .owners
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(owner.to_owned())
-            .or_default()
-            .clone())
     }
 
     pub fn needs_restart(&self) -> bool {
@@ -394,6 +340,10 @@ impl Extensions {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn python(&self) -> Option<&LegacyClient> {
+        self.legacy.as_ref().map(|worker| &worker.client)
     }
 
     /// Stop admission and reap the optional Python worker.

@@ -1,17 +1,8 @@
-//! Global reload uses the same full logical generation transition as apt.
-use super::Runtime;
-use anyhow::Result;
-impl Runtime {
-    pub(super) async fn reload_all_command_locked(&self) -> Result<()> {
-        self.publish_locked(super::Loading::HotReload).await
-    }
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use super::*;
+    use super::super::Runtime;
     use crate::{instance::Instance, transport::Transport};
-    use anyhow::Context;
+    use anyhow::{Context, Result};
     use async_trait::async_trait;
     use pagermaid_model::{Action, Event};
     use serde_json::{json, Value};

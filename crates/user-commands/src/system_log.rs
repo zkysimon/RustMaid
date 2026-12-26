@@ -41,12 +41,12 @@ impl<'a> LogChat<'a> {
     /// document or delete/edit the triggering command until finish().
     pub async fn prepare(self, records: &str, language: &Catalog) -> Result<PreparedLog<'a>> {
         let public = public_log(records);
-        if public.is_empty() {
+        if public.trim().is_empty() {
             return Ok(PreparedLog {
                 chat: self,
                 document: None,
                 missing: language
-                    .text("send_log_not_found", "The log file does not exist.")
+                    .text("send_log_not_found", "No log entries found.")
                     .to_owned(),
             });
         }
@@ -89,27 +89,25 @@ impl PreparedLog<'_> {
     }
 }
 
-// Arbitrary plugin, SDK and exception text may contain credentials even without a
-// recognizable prefix. Only complete, fixed lifecycle records are fit for export.
+// Keep tracebacks and plugin diagnostics. Mask common credential assignments
+// without assuming that log messages follow one particular timestamp format.
 fn public_log(entries: &str) -> String {
-    let mut text = String::new();
-    for line in entries.lines() {
-        let Some((time, message)) = line.strip_prefix('[').and_then(|s| s.split_once("] ")) else {
-            continue;
-        };
-        if time.is_empty() || time.len() > 10 || !time.bytes().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        if matches!(
-            message,
-            "Account authorized; plugin dispatcher ready"
-                | "Restarting account, plugins and Web interface"
-                | "Legacy worker restarted; previous requests were not replayed"
-                | "Restart confirmation is pending"
-        ) {
-            text.push_str(line);
-            text.push('\n');
-        }
+    static SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?im)(\b(?:api_hash|string_session|session_string|auth_key|password|passwd|authorization|(?:bot_|access_|web_)?token|api_key|web_secret|secret_key|secret)\b["']?[ \t]*[:=][ \t]*)[^\r\n]+"#).unwrap()
+    });
+    SECRET.replace_all(entries, "$1[redacted]").into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn errors_and_tracebacks_survive_export() {
+        let text = super::public_log(
+            "[2] plugin failed: token=synthetic\n  File p.py\nValueError: wrong value\n",
+        );
+        assert_eq!(
+            text,
+            "[2] plugin failed: token=[redacted]\n  File p.py\nValueError: wrong value\n"
+        );
     }
-    text
 }

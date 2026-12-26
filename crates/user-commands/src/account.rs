@@ -126,8 +126,8 @@ impl Command<'_> {
             word => Some(
                 word.parse::<i32>()
                     .ok()
-                    .filter(|n| (0..=1000).contains(n))
-                    .ok_or_else(|| profile_error("arg_error", "Usage: rmpfp [0..1000 | all]"))?,
+                    .filter(|n| *n >= 0)
+                    .ok_or_else(|| profile_error("arg_error", "Usage: rmpfp [count | all]"))?,
             ),
         };
         if limit == Some(0) {

@@ -305,6 +305,7 @@ impl From<&Event> for RuleQuery {
 }
 
 pub(crate) struct RoutingSnapshot {
+    builtins: Option<pagermaid_router::Router>,
     revision: (i64, i64),
     aliases: BTreeMap<String, String>,
     prefixes: Vec<String>,
@@ -316,6 +317,7 @@ impl RoutingSnapshot {
     fn load(db: &Connection, revision: (i64, i64)) -> Result<Self> {
         Ok(Self {
             revision,
+            builtins: None,
             aliases: aliases(db)?,
             prefixes: legacy::prefixes(db)?,
             ignored: ignored_rows(db)?
@@ -326,14 +328,27 @@ impl RoutingSnapshot {
         })
     }
 
-    fn permissions(
-        &mut self,
-        db: &Connection,
-        query: RuleQuery,
-        registered: &[Registration],
-    ) -> Result<BTreeSet<String>> {
+    pub(crate) fn ignored(&self, chat: i64) -> bool {
+        self.ignored.contains(&chat) || bare_id(chat).is_some_and(|id| self.ignored.contains(&id))
+    }
+
+    pub(crate) fn builtins(&mut self) -> Result<&pagermaid_router::Router> {
+        if self.builtins.is_none() {
+            self.builtins = Some(pagermaid_router::Router::new(
+                RouterConfig {
+                    aliases: self.aliases.clone(),
+                    prefixes: self.prefixes.clone(),
+                    ..Default::default()
+                },
+                crate::builtin_registrations(),
+            )?);
+        }
+        Ok(self.builtins.as_ref().unwrap())
+    }
+
+    pub(crate) fn grants(&mut self, db: &Connection, query: RuleQuery) -> Result<Grants> {
         let Some(sender) = query.sudo_sender else {
-            return Ok(BTreeSet::new());
+            return Ok(Grants::default());
         };
         if self.sudo.is_none() {
             self.sudo = Some(if sudo_enabled(db)? {
@@ -347,9 +362,21 @@ impl RoutingSnapshot {
             .into_iter()
             .find(|id| *id != 0 && members.contains(id))
         else {
-            return Ok(BTreeSet::new());
+            return Ok(Grants::default());
         };
-        let grants = policy.for_peer(peer);
+        Ok(policy.for_peer(peer))
+    }
+
+    fn permissions(
+        &mut self,
+        db: &Connection,
+        query: RuleQuery,
+        registered: &[Registration],
+    ) -> Result<BTreeSet<String>> {
+        if query.sudo_sender.is_none() {
+            return Ok(BTreeSet::new());
+        }
+        let grants = self.grants(db, query)?;
         Ok(registered
             .iter()
             .filter(|r| r.sudo)
@@ -469,6 +496,31 @@ impl Services {
         })
     }
 
+    pub(crate) fn with_routing<T>(
+        &self,
+        db: &Connection,
+        run: impl FnOnce(&mut RoutingSnapshot) -> Result<T>,
+    ) -> Result<T> {
+        let revision = db.query_row(
+            "SELECT data_version, total_changes() FROM pragma_data_version",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut cache = self
+            .0
+            .routing
+            .lock()
+            .map_err(|_| anyhow::anyhow!("routing cache lock poisoned"))?;
+        if cache
+            .as_ref()
+            .is_none_or(|state| state.revision != revision)
+        {
+            *cache = Some(RoutingSnapshot::load(db, revision)?);
+        }
+        let state = cache.as_mut().expect("routing settings were loaded");
+        run(state)
+    }
+
     /// Immutable permission snapshot for the app's per-event dispatcher.
     pub fn rules_for(&self, event: &Event, registered: &[Registration]) -> Result<CommandRules> {
         self.rules_for_query(RuleQuery::from(event), registered)
@@ -485,36 +537,20 @@ impl Services {
             TransactionBehavior::Deferred,
             Some(query.check_files),
             |db| {
-                let revision = db.query_row(
-                    "SELECT data_version, total_changes() FROM pragma_data_version",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                let mut cache = self
-                    .0
-                    .routing
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("routing cache lock poisoned"))?;
-                if cache
-                    .as_ref()
-                    .is_none_or(|state| state.revision != revision)
-                {
-                    *cache = Some(RoutingSnapshot::load(db, revision)?);
-                }
-                let state = cache.as_mut().expect("routing settings were loaded");
-                let ignored = state.ignored.contains(&query.chat)
-                    || bare_id(query.chat).is_some_and(|bare| state.ignored.contains(&bare));
-                let sudo = if ignored {
-                    BTreeSet::new()
-                } else {
-                    state.permissions(db, query, registered)?
-                };
-                Ok(CommandRules {
-                    prefixes: state.prefixes.clone(),
-                    aliases: state.aliases.clone(),
-                    sudo,
-                    disabled: self.disabled(query.check_files)?,
-                    ignored,
+                self.with_routing(db, |state| {
+                    let ignored = state.ignored(query.chat);
+                    let sudo = if ignored {
+                        BTreeSet::new()
+                    } else {
+                        state.permissions(db, query, registered)?
+                    };
+                    Ok(CommandRules {
+                        prefixes: state.prefixes.clone(),
+                        aliases: state.aliases.clone(),
+                        sudo,
+                        disabled: self.disabled(query.check_files)?,
+                        ignored,
+                    })
                 })
             },
         )

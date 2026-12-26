@@ -158,27 +158,17 @@ async def exercise():
                 raise AssertionError("coerced an SDK string")
 
         assert await common.run_eval(SDKText("print(8)")) == "8\n"
-        assert (await common.run_eval(SDKText("测" * 512))).startswith("ValueError: ")
+        assert await common.run_eval("print(" + repr("测" * 512) + ")") == "测" * 512 + "\n"
         assert await common.run_eval("return 35") == "Success"
         assert await common.aexec(code="return 6 * 7", event=opaque, client=opaque) == 42
         assert await common.aexec("return False", opaque, opaque) is False
         assert await common.aexec("6 * 7", opaque, opaque) is None
-        reason = await common.run_eval("print(message.chat)")
-        assert reason.startswith("PermissionError: ") and "message.chat" not in reason
-        try:
-            await common.aexec("return client.get_me()", opaque, opaque)
-        except PermissionError:
-            pass
-        else:
-            raise AssertionError("a client method was accepted")
+        message = NS(chat=NS(id=42), reply_to_message="reply")
+        assert await common.run_eval("print(message.chat.id, reply)", message) == "42 reply\n"
+        assert await common.aexec("return await client.get_me()", message, NS(get_me=AsyncMock(return_value=42))) == 42
+        assert "ZeroDivisionError" in await common.run_eval("1/0")
         with redirect_stdout(StringIO()) as other_plugin:
             assert await common.run_eval("print('private')") == "private\n"
-            try:
-                await common.aexec("print('private')", opaque, opaque)
-            except PermissionError:
-                pass
-            else:
-                raise AssertionError("diagnostic accepted a shared output sink")
             assert other_plugin.getvalue() == ""
         if hasattr(common, "paste_pb"):
             assert system.paste_pb is common.paste_pb

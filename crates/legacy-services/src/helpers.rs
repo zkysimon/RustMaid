@@ -108,8 +108,9 @@ fn execute<'py>(
     pass_error: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = module.py();
-    let parts = if command.is_instance_of::<pyo3::types::PyString>() {
-        py.import("shlex")?.call_method1("split", (command,))?
+    let shell = command.is_instance_of::<pyo3::types::PyString>();
+    let parts = if shell {
+        PyTuple::new(py, [command])?.into_any()
     } else {
         command.clone()
     };
@@ -126,7 +127,12 @@ fn execute<'py>(
     for stream in ["stdout", "stderr", "stdin"] {
         kwargs.set_item(stream, &pipe)?;
     }
-    let pending = asyncio.call_method("create_subprocess_exec", args, Some(&kwargs))?;
+    let method = if shell {
+        "create_subprocess_shell"
+    } else {
+        "create_subprocess_exec"
+    };
+    let pending = asyncio.call_method(method, args, Some(&kwargs))?;
     let glue = module.getattr("_async")?;
     let communicate = py
         .import("operator")?

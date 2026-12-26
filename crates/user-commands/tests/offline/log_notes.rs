@@ -2,8 +2,8 @@ use super::*;
 
 fn enabled() -> Step {
     Box::new(|action| {
-        assert_eq!(action.op, "account.log_enabled");
-        Ok(json!(true))
+        assert_eq!(action.op, "account.log_target");
+        Ok(json!("me"))
     })
 }
 

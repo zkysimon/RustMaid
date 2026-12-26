@@ -11,7 +11,7 @@ use pyo3::{
     types::{PyDict, PyList, PyString},
 };
 
-use crate::{annotate, commands::DiagnosticInput, insert_module, item, new_module};
+use crate::{annotate, insert_module, item, new_module};
 use pagermaid_services::diagnostics;
 
 mod account_login;
@@ -134,16 +134,13 @@ fn group_failure(error: &Bound<'_, PyAny>) -> PyResult<Py<PyDict>> {
 /// These are in-process plugin imports. routes::install has its own explicit route list.
 fn diagnostic_stream<'py>(
     py: Python<'py>,
-    input: DiagnosticInput,
+    input: &str,
     read: fn(&str) -> Result<String, diagnostics::Error>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    if input.0.as_deref() == Ok("") {
+    if input.is_empty() {
         return Ok(PyString::new(py, "无效命令").into_any());
     }
-    let output = input
-        .0
-        .and_then(|s| read(&s))
-        .unwrap_or_else(diagnostics::Error::report);
+    let output = read(input).unwrap_or_else(diagnostics::Error::report);
     // split (rather than lines) also yields the historical final blank chunk after print.
     let chunks = PyList::empty(py);
     for line in output.split('\n') {
@@ -186,13 +183,13 @@ impl Views {
         visit.call(&self.glue)
     }
 
-    #[pyo3(signature=(cmd=DiagnosticInput::default()), text_signature="($self, cmd='')")]
-    fn run_cmd<'py>(&self, py: Python<'py>, cmd: DiagnosticInput) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature=(cmd=""), text_signature="($self, cmd='')")]
+    fn run_cmd<'py>(&self, py: Python<'py>, cmd: &str) -> PyResult<Bound<'py, PyAny>> {
         diagnostic_stream(py, cmd, diagnostics::capture)
     }
 
-    #[pyo3(signature=(cmd=DiagnosticInput::default()), text_signature="($self, cmd='')")]
-    fn run_sh<'py>(&self, py: Python<'py>, cmd: DiagnosticInput) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature=(cmd=""), text_signature="($self, cmd='')")]
+    fn run_sh<'py>(&self, py: Python<'py>, cmd: &str) -> PyResult<Bound<'py, PyAny>> {
         diagnostic_stream(py, cmd, diagnostics::shell)
     }
 

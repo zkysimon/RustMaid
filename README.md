@@ -40,6 +40,19 @@ bash <(curl -fsSL https://raw.githubusercontent.com/zkysimon/RustMaid/main/utils
 
 **从旧 Core 或 Legacy 升级**：alpha.3 的更新器不识别新的单包格式。使用原 Compose 项目和实例挂载，先把固定标签改为新版本或 `latest`，再执行 `docker compose pull && docker compose up -d --no-build`。之后账号本人可用 `-update` 同时更新主程序和 Python worker。旧组件不再执行，磁盘文件和业务数据不会被转换成 Python 插件。[更新与回退](utils/docker.md#在容器内更新应用)
 
-手动改了插件？在 Telegram 发送 `-reload`，会在原 Python 进程中清理并重新加载全部已启用插件。`-apt install`、`-apt update` 和 `-apt remove` 更改插件后都会自动执行同样的重载，无需再次发送命令。`-reload 插件名` 兼容旧用法，会先检查该插件是否已启用，再重载全部插件。只有需要重启 RustMaid 主程序时，才用 `-restart`。这里的 `-` 可换成你配置的命令前缀。
+在 Telegram 发送 `-reload`，RustMaid 会先清理旧监听器、定时任务和后台协程，再在原 Python 进程中加载全部已启用插件。单个插件导入失败时，其余插件仍会加载。旧写法 `-reload 插件名` 也会重载全部插件，忽略名字。
+
+`-apt install 插件甲 插件乙` 支持批量安装。某个插件加载失败时，只撤销该插件的安装或恢复其旧版本，回执会分别列出成功和失败的插件。安装、更新和移除后自动重载。需要重启主程序时用 `-restart`。
+
+回复可信的 `.py` 附件发送 `-apt install` 可直接安装，插件将以 RustMaid 进程的权限运行。升级前请核对 `log_chatid`，启用日志后 `-log` 和 `-uslog` 会向该目标发送消息。[配置、日志和聊天备份](INSTALL.md#配置与日志)
+
+### 在收藏夹执行命令
+
+只接受当前账号本人直接发送的新消息。`-` 可换成你配置的命令前缀。
+
+- `-sh ls -la | head` 在实例目录执行系统 Shell 命令，返回标准输出和错误输出。没有输出时显示退出状态。长输出作为 `output.log` 发送，最多保留 16 MiB。Docker 部署时命令在容器内运行。
+- `-eval sum(range(10))` 返回 `45`。也支持多行 Python、`import`、`await` 和 `print`，例如 `-eval print(message.id, chat.id)`。`client` 和 `bot` 指向当前账号的 Pyrogram 客户端。
+
+这两条命令拥有 RustMaid 进程的权限。只执行你理解的代码，输出会发到 Telegram 收藏夹。
 
 [Linux x64 / ARM64 安装包](https://github.com/zkysimon/RustMaid/releases) · [二进制安装与源码编译](INSTALL.md) · [Docker 完整指南](utils/docker.md)

@@ -163,7 +163,7 @@ impl Command<'_> {
         Ok(vec![])
     }
 
-    async fn send_saved_note(&self, owner: i64, text: &str) -> Result<()> {
+    async fn send_log_note(&self, dest: &Dialog, text: &str) -> Result<()> {
         let entities = self
             .original_message()?
             .filter(|message| message.message == self.event.text)
@@ -178,10 +178,10 @@ impl Command<'_> {
             entities::prepare_mentions(&mut entities, &source.input, self.command_id()?);
         }
         self.rpc(&f::messages::SendMessage {
-            peer: e::InputPeer::PeerSelf,
+            peer: dest.input.clone(),
             message,
-            random_id: self.send_id("log", owner, 0),
-            reply_to: self.destination_reply(owner, None)?,
+            random_id: self.send_id("log", dest.id, 0),
+            reply_to: self.destination_reply(dest.id, None)?,
             no_webpage: false,
             silent: false,
             background: false,
@@ -206,23 +206,23 @@ impl Command<'_> {
     }
 
     pub(super) async fn log_command(&self, remove: bool, args: &str) -> Result<Vec<Action>> {
-        let enabled = self
-            .op("account.log_enabled", self.event.chat_id, Value::Null)
+        let target = self
+            .op("account.log_target", self.event.chat_id, Value::Null)
             .await?;
-        if enabled != true {
+        let Some(target) = target.as_str() else {
             return Err(translated_error(
                 "uslog_log_disable",
                 "Logging is disabled.",
             ));
-        }
-        let dest = self.self_dialog().await?;
+        };
+        let dest = self.target(target).await?;
         if let Some(id) = self.reply_id()? {
             let source = self.dialog(self.event.chat_id).await?;
             let reply = self.reply(&source, id).await?;
             self.check_forward(&reply)?;
             self.forward(&source, &dest, id, 0).await?;
         } else if !args.trim().is_empty() {
-            self.send_saved_note(dest.id, args).await?;
+            self.send_log_note(&dest, args).await?;
         } else {
             return Err(translated_error(
                 "arg_error",

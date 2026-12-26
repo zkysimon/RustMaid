@@ -1,5 +1,5 @@
-//! Bounded literal diagnostics for Saved Messages and in-process legacy plugin APIs.
-//! No names are resolved and no command, Python source or object is invoked.
+//! Read-only compatibility helpers for legacy Web views.
+//! Telegram owner commands execute separately in the app and Python host.
 use std::fmt;
 
 pub const MAX_BYTES: usize = 512;
@@ -179,19 +179,6 @@ pub fn capture(input: &str) -> Result<String, Error> {
     evaluate(input).map(Evaluation::captured)
 }
 
-/// Text for the Saved Messages calculator. A bare expression displays its value,
-/// while the legacy Python APIs retain their separate return and stdout semantics.
-pub fn calculate(input: &str) -> Result<String, Error> {
-    let result = evaluate(input)?;
-    if input.trim_matches(' ').is_empty() {
-        return Err(Error::Expression);
-    }
-    Ok(match result {
-        Evaluation::Print(text) => text.trim_end_matches('\n').to_owned(),
-        Evaluation::Return(value) | Evaluation::Expression(value) => value.printed(),
-    })
-}
-
 /// One statement. Bare expressions and explicit returns produce no captured stdout.
 pub fn evaluate(input: &str) -> Result<Evaluation, Error> {
     let code = line(input, Error::Expression)?;
@@ -361,10 +348,6 @@ mod tests {
         assert_eq!(capture("print('hello')").unwrap(), "hello\n");
         assert_eq!(capture("print()").unwrap(), "\n");
         assert_eq!(capture("1 + 2").unwrap(), "Success");
-        assert_eq!(calculate("1 + 2").unwrap(), "3");
-        assert_eq!(calculate("print(1 + 2)").unwrap(), "3");
-        assert_eq!(calculate("return 7 / 2").unwrap(), "3.5");
-        assert_eq!(calculate(""), Err(Error::Expression));
         assert_eq!(capture("return True").unwrap(), "Success");
         for (src, value) in [
             ("return -(2 + 4) * 3", Value::Integer(-18)),

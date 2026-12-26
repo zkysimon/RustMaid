@@ -3,19 +3,11 @@ import asyncio
 import contextvars
 import concurrent.futures
 import threading
-import sys
-import types
 import weakref
 from functools import wraps
 from inspect import iscoroutinefunction
 from pyrogram import Client
 from telethon import TelegramClient, errors, helpers, utils
-
-# The supervisor imports this module once per Python process. If a staged
-# candidate demonstrably mutates a shared binding, subsequent generations
-# cannot promise a clean in-process rollback.
-_process_reload_taint = False
-
 
 # wire.configure binds the native result handlers for these SDK coroutines.
 async def hydrate_message(parser, args, options, marked, bare):
@@ -148,7 +140,6 @@ class GenerationTasks:
     Protocol dispatch tasks and descendants inherit a request ID. A detached
     task from a completed request is background work, not a live callback.
     """
-    instances = weakref.WeakSet()
 
     def __init__(self):
         self.loop = asyncio.get_running_loop()
@@ -157,73 +148,12 @@ class GenerationTasks:
         self.executor = GenerationExecutor(self.scope)
         self.loop.set_default_executor(self.executor)
         self.scopes = weakref.WeakKeyDictionary()
-        self.watched = {}
-        self.thread_ids = {id(thread) for thread in threading.enumerate()}
-        self.sdk_executor = None
-        self.owned_threads = set()
-        self.instances.add(self)
         self.importing = False
         self.import_gate = asyncio.Event()
         self.previous_factory = self.loop.get_task_factory()
         self.loop.set_task_factory(self.factory)
 
-    def watch_import(self, module, absolute, members):
-        def watch(obj):
-            if id(obj) in self.watched:
-                return
-            # Scope-private facade and plugin modules are deliberately
-            # rebuilt or detached. Only externally shared objects matter.
-            if isinstance(obj, types.ModuleType):
-                name = obj.__name__
-            elif isinstance(obj, type):
-                name = obj.__module__ + "." + obj.__qualname__
-            else:
-                return
-            if name.startswith(("_pagermaid", "pagermaid.", "pyromod.", "plugins.")):
-                return
-            self.watched[id(obj)] = (obj, {
-                key: value for key, value in vars(obj).items()
-                if not key.startswith("__")
-            })
-
-        external = sys.modules.get(absolute, module)
-        watch(external)
-        watch(module)
-        for name in members:
-            if name != "*":
-                obj = vars(external).get(name) if hasattr(external, "__dict__") else None
-                watch(obj)
-
-    def changed_shared_bindings(self):
-        # Existing binding replacement/deletion is a real observed mutation.
-        # New submodule attributes and lazy package caches are not treated as
-        # proof of a monkeypatch. Deep object contents are not audited.
-        changes = []
-        for obj, previous in self.watched.values():
-            current = vars(obj)
-            for key, value in previous.items():
-                if current.get(key, self) is not value:
-                    changes.append(getattr(obj, "__name__", type(obj).__name__) + "." + key)
-                    if len(changes) >= 8:
-                        return changes
-        return changes
-
-    def unmanaged_threads(self):
-        # Both old and staged generations can own legitimate SDK/default
-        # executor threads at once. Identify actual executor membership, not
-        # names or a broad exemption for all Python threads.
-        managed = set()
-        for generation in list(self.instances):
-            managed.update(generation.executor._threads)
-            managed.update(generation.owned_threads)
-            if generation.sdk_executor is not None:
-                managed.update(getattr(generation.sdk_executor, "_threads", ()))
-        return [thread.name for thread in threading.enumerate()
-                if id(thread) not in self.thread_ids and thread not in managed
-                and thread.is_alive()
-                and not isinstance(thread, threading._DummyThread)]
-
-    def factory(self, loop, coro):
+    def factory(self, loop, coro, **kwargs):
         original = coro
         started = False
 
@@ -237,9 +167,9 @@ class GenerationTasks:
         if gated:
             coro = staged()
         if self.previous_factory is None:
-            task = asyncio.Task(coro, loop=loop)
+            task = asyncio.Task(coro, loop=loop, **kwargs)
         else:
-            task = self.previous_factory(loop, coro)
+            task = self.previous_factory(loop, coro, **kwargs)
         self.scopes[task] = self.scope.get()
         if gated:
             # Cancellation before the wrapper ever runs must not leak the
@@ -263,33 +193,13 @@ class GenerationTasks:
 
     def close(self):
         self.loop.set_task_factory(self.previous_factory)
-        self.watched.clear()
         self.scopes.clear()
-        self.owned_threads.clear()
-        self.instances.discard(self)
 
 
 class Bridge:
-    async def check_reload(self):
-        if _process_reload_taint:
-            raise RuntimeError("rejected candidate altered shared interpreter state; restart required")
-        if changes := self.generation_tasks.changed_shared_bindings():
-            raise RuntimeError("shared Python module bindings changed; restart required: " + ", ".join(changes))
-
-    def check_staged_import(self):
-        global _process_reload_taint
-        changes = self.generation_tasks.changed_shared_bindings()
-        threads = self.generation_tasks.unmanaged_threads()
-        if changes or threads:
-            _process_reload_taint = True
-            raise RuntimeError("staged plugin import changed shared interpreter state; restart required: " +
-                               ", ".join(changes + threads))
-
     async def retire(self, runtime):
         await runtime.reload_retire()
         await self.generation_tasks.drain_background(set(self.wire.live_task_scopes()))
-        if threads := self.generation_tasks.unmanaged_threads():
-            raise RuntimeError("unmanaged Python thread still active; restart required: " + ", ".join(threads))
 
     async def load(self, dialect, event):
         packet, operations, identity = self.wire.load(getattr(self, dialect), dialect, event)
@@ -315,6 +225,12 @@ class Bridge:
             built = await self.packet("modify", event)
             await asyncio.gather(*self.wire.notify(built, conversations))
 
+    async def owner_eval(self, event, code):
+        if self.starting is not None:
+            await asyncio.shield(self.starting)
+        message = await self.event("pyro", event)
+        return {"evaluation": await evaluate(code, message, self.pyro)}
+
     async def dispatch(self, runtime, dialect, kind, plugin, handler, event):
         if self.starting is not None:
             await asyncio.shield(self.starting)
@@ -328,7 +244,6 @@ async def serve(wire):
     bridge = Bridge()
     bridge.generation_tasks = GenerationTasks()
     wire.configure(bridge, Pyro, Modify)
-    bridge.generation_tasks.sdk_executor = bridge.pyro.executor
     await bridge.pyro.storage.open()
     # The SDK seeds DC 2. Zero denotes the Rust account's home DC until metadata arrives.
     await bridge.pyro.storage.dc_id(0)

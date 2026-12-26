@@ -41,9 +41,6 @@ async fn self_peer_marker_may_differ_on_reread_but_cannot_hide_a_different_origi
     marked.media = Some(e::MessageMedia::Empty);
     let saved = packet(&marked);
     assert!(pagermaid_user_commands::original_saved_text(&saved, 42));
-    assert!(!pagermaid_user_commands::original_saved_diagnostic(
-        &saved, 42
-    ));
     for (original, current) in [(&command, &marked), (&marked, &command)] {
         let api = host(vec![reply_read(213, current.clone(), vec![])]);
         confirm_update_command(&packet(original), &api).await?;

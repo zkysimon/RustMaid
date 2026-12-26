@@ -13,6 +13,11 @@ struct Account {
 
 #[async_trait]
 impl Transport for Account {
+    fn verify_command_owner(&self, owner: i64) -> Result<()> {
+        ensure!(owner == 42, "switched account");
+        Ok(())
+    }
+
     async fn invoke(&self, action: Action) -> Result<Value> {
         self.calls.lock().unwrap().push(action.clone());
         anyhow::bail!("unbound system action {}", action.op)
@@ -305,7 +310,7 @@ async fn existing_native_receipt_uses_the_fetched_caption_limit() -> Result<()> 
 #[path = "../../../tests/support/backup.rs"]
 mod telegram_fixture;
 
-fn diagnostic_request(packet: u64, name: &str) -> Action {
+fn execution_request(packet: u64, name: &str) -> Action {
     let mut action = command(packet, name);
     action.chat_id = 0;
     action.message_id = None;
@@ -326,7 +331,7 @@ fn with_telegram_message(event: &Event, message: grammers_tl_types::types::Messa
 }
 
 #[tokio::test]
-async fn saved_diagnostics_edit_from_the_original_route_once_even_after_a_lost_ack() -> Result<()> {
+async fn saved_commands_execute_from_the_original_route_once_even_after_a_lost_ack() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let account = Arc::new(Account::default());
     let app = open(dir.path(), account.clone())?;
@@ -344,47 +349,54 @@ async fn saved_diagnostics_edit_from_the_original_route_once_even_after_a_lost_a
             ",sh version",
             format!("RustMaid {}", pagermaid_model::VERSION),
         ),
-        (11, ",sh echo 'hello  world'", "hello  world".into()),
-        (12, ",eval (6 + 2) * 3", "24".into()),
+        (11, ",sh echo hello | sort", "hello".into()),
+        (12, ",sh echo error >&2", "error".into()),
     ] {
         let (event, mut message) = telegram_fixture::packet(id, text, None);
         message.out = false;
+        message.saved_peer_id = Some(grammers_tl_types::types::PeerUser { user_id: 42 }.into());
         app.dispatch(with_telegram_message(&event, message)).await?;
         assert_eq!(
             account.edits.lock().unwrap()[&(42, i64::from(id))],
             expected
         );
     }
-    app.builtins.services().set_alias("eval", "calc")?;
-    let (event, _) = telegram_fixture::packet(13, ",calc print(7 / 2)", None);
+    app.builtins.services().set_alias("sh", "run")?;
+    let (event, _) = telegram_fixture::packet(13, ",run echo 3.5", None);
     let delivery = app.deliveries.pin(Arc::new(event), generation.clone())?;
     let (worker, native) = tokio::join!(
-        endpoint.invoke(diagnostic_request(delivery.id, "eval")),
-        app.run_system(delivery.id, "eval", None)
+        endpoint.invoke(execution_request(delivery.id, "sh")),
+        app.run_system(delivery.id, "sh", None)
     );
     worker?;
     native?;
     assert_eq!(account.edits.lock().unwrap()[&(42, 13)], "3.5");
 
-    let (event, _) = telegram_fixture::packet(14, ",sh echo once", None);
+    let (event, _) = telegram_fixture::packet(14, ",run echo ran>>counter && echo once", None);
     let lost = app.deliveries.pin(Arc::new(event), generation)?;
     account
         .lose_next
         .store(true, std::sync::atomic::Ordering::SeqCst);
     for _ in 0..2 {
         assert!(endpoint
-            .invoke(diagnostic_request(lost.id, "sh"))
+            .invoke(execution_request(lost.id, "sh"))
             .await
             .is_err());
     }
     assert_eq!(account.edits.lock().unwrap()[&(42, 14)], "once");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("counter"))?
+            .lines()
+            .count(),
+        1
+    );
     let calls = account.calls.lock().unwrap();
     assert_eq!(calls.len(), 5);
     for edit in calls.iter() {
         assert_eq!((edit.op.as_str(), edit.chat_id), ("edit", 42));
         let spans = edit.extra["entities"]
             .as_array()
-            .expect("literal diagnostic output");
+            .expect("literal command output");
         assert_eq!(
             spans.as_slice(),
             &[json!({
@@ -397,7 +409,7 @@ async fn saved_diagnostics_edit_from_the_original_route_once_even_after_a_lost_a
 }
 
 #[tokio::test]
-async fn refused_diagnostics_issue_no_outbound_actions() -> Result<()> {
+async fn refused_commands_issue_no_outbound_actions() -> Result<()> {
     use grammers_tl_types::{types as t, Deserializable};
 
     let dir = tempfile::tempdir()?;
@@ -473,23 +485,11 @@ async fn refused_diagnostics_issue_no_outbound_actions() -> Result<()> {
     delegated.via_business_bot_id = Some(77);
     let mut subdialog = original.clone();
     subdialog.saved_peer_id = Some(t::PeerUser { user_id: 77 }.into());
-    let mut saved_subdialog = original.clone();
-    saved_subdialog.saved_peer_id = Some(t::PeerUser { user_id: 42 }.into());
     let mut foreign = original.clone();
     foreign.from_id = Some(t::PeerUser { user_id: 77 }.into());
     let mut edited = original.clone();
     edited.edit_date = Some(1);
-    let mut media = original.clone();
-    media.media = Some(grammers_tl_types::enums::MessageMedia::Empty);
-    for mut msg in [
-        forwarded,
-        delegated,
-        subdialog,
-        saved_subdialog,
-        foreign,
-        edited,
-        media,
-    ] {
+    for mut msg in [forwarded, delegated, subdialog, foreign, edited] {
         rejected.push(with_telegram_message(&source, msg.clone()));
         msg.out = false;
         rejected.push(with_telegram_message(&source, msg));
@@ -505,7 +505,7 @@ async fn refused_diagnostics_issue_no_outbound_actions() -> Result<()> {
     for denied in rejected {
         let delivery = app.deliveries.pin(Arc::new(denied), generation.clone())?;
         assert!(endpoint
-            .invoke(diagnostic_request(delivery.id, "sh"))
+            .invoke(execution_request(delivery.id, "sh"))
             .await
             .is_err());
     }
@@ -513,26 +513,23 @@ async fn refused_diagnostics_issue_no_outbound_actions() -> Result<()> {
     for (text, method) in [
         ("unrelated callback", "sh"),
         (",sh version", "eval"),
-        (",sh echo hello | sort", "sh"),
-        (",sh", "sh"),
-        (",eval return client.me", "eval"),
-        (",eval 1 / 0", "eval"),
+        (",eval print(1)", "sh"),
     ] {
         let (event, _) = telegram_fixture::packet(18, text, None);
         let delivery = app.deliveries.pin(Arc::new(event), generation.clone())?;
         assert!(endpoint
-            .invoke(diagnostic_request(delivery.id, method))
+            .invoke(execution_request(delivery.id, method))
             .await
             .is_err());
     }
     let delivery = app.deliveries.pin(Arc::new(source), generation.clone())?;
-    let mut args = diagnostic_request(delivery.id, "sh");
+    let mut args = execution_request(delivery.id, "sh");
     args.extra["params"]["arguments"] = "echo forged".into();
-    let mut destination = diagnostic_request(delivery.id, "sh");
+    let mut destination = execution_request(delivery.id, "sh");
     destination.extra["params"]["chat_id"] = 77.into();
-    let mut envelope = diagnostic_request(delivery.id, "sh");
+    let mut envelope = execution_request(delivery.id, "sh");
     envelope.extra["owner"] = 42.into();
-    let mut body = diagnostic_request(delivery.id, "sh");
+    let mut body = execution_request(delivery.id, "sh");
     body.text = "echo forged".into();
     for action in [
         args,
@@ -550,20 +547,20 @@ async fn refused_diagnostics_issue_no_outbound_actions() -> Result<()> {
         account: account.clone(),
     };
     assert!(foreign
-        .invoke(diagnostic_request(delivery.id, "sh"))
+        .invoke(execution_request(delivery.id, "sh"))
         .await
         .is_err());
     app.builtins
         .services()
         .set_config("disabled_cmd", &json!(["sh"]))?;
     assert!(endpoint
-        .invoke(diagnostic_request(delivery.id, "sh"))
+        .invoke(execution_request(delivery.id, "sh"))
         .await
         .is_err());
     let expired = delivery.id;
     drop(delivery);
     assert!(endpoint
-        .invoke(diagnostic_request(expired, "sh"))
+        .invoke(execution_request(expired, "sh"))
         .await
         .is_err());
     assert!(account.calls.lock().unwrap().is_empty());
@@ -629,10 +626,7 @@ async fn cold_start_without_a_worker_recovers_an_old_sqlitedict_receipt() -> Res
 #[tokio::test]
 async fn explicit_log_messages_use_the_triggering_account_session() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    fs::write(
-        dir.path().join("config.yml"),
-        "log: true\nlog_chatid: '@former_log_chat'\n",
-    )?;
+    fs::write(dir.path().join("config.yml"), "log: true\nlog_chatid: -8\n")?;
     let account = Arc::new(Account::default());
     let app = open(dir.path(), account.clone())?;
     app.start_plugins().await?;
@@ -703,7 +697,7 @@ async fn send_log_rejects_configured_external_chats_before_reading_and_sends_onl
     app.dispatch(event(",send_log", 42, 4)).await?;
     assert_eq!(
         account.edits.lock().unwrap()[&(42, 4)],
-        "The log file does not exist."
+        "No log entries found."
     );
     let input = "[1] Account authorized; plugin dispatcher ready\n[2] failed: token=synthetic\n[3] opaque private text\n[4] Restart confirmation is pending: secret\n[id] Restart confirmation is pending\n[5] Restarting account, plugins and Web interface\n";
     fs::write(log, input)?;
@@ -787,5 +781,52 @@ async fn slow_filtered_log_export_edits_once_then_preserves_the_document_receipt
     assert_eq!(calls[2].text, "Could not prepare the filtered log file.");
     assert_eq!(calls[2].message_id, Some(11));
 
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires rebuilt legacy host and pinned SDKs"]
+async fn owner_eval_works_without_plugins_and_with_the_resident_sdk() -> Result<()> {
+    let host = std::env::var_os("PAGERMAID_LEGACY_HOST").context("select worker")?;
+    let dir = tempfile::tempdir()?;
+    let account = Arc::new(Account::default());
+    let app = Runtime::open(
+        Instance::open(dir.path())?,
+        Some(std::path::Path::new(&host)),
+        account.clone(),
+    )?;
+    app.start_plugins().await?;
+    for (id, code, expected) in [
+        (51, "sum(i*i for i in range(5))", "30"),
+        (
+            52,
+            "import asyncio\nawait asyncio.sleep(0)\nprint(message.id, chat.id, client is bot)",
+            "52 42 True",
+        ),
+        (53, "1 / 0", "ZeroDivisionError: division by zero"),
+    ] {
+        if id == 52 {
+            fs::write(dir.path().join("plugins/sample.py"), "pass\n")?;
+            app.reload().await?;
+        }
+        let (mut ev, _) = telegram_fixture::packet(id, &format!(",eval\n{code}"), None);
+        ev.raw.as_mut().unwrap()["users"] =
+            json!(["g8y4sQMEAAAAAAAAKgAAAAAAAAAfAgAAAAAAAAVPd25lcgAA"]);
+        app.dispatch(ev).await?;
+        let text = account.edits.lock().unwrap()[&(42, i64::from(id))].clone();
+        assert!(text.ends_with(expected), "{text}");
+    }
+    app.close_plugins().await
+}
+
+#[tokio::test]
+async fn shell_reports_silent_exit_and_preserves_multiline_output() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for code in [0, 7] {
+        let output = shell(dir.path(), &format!("exit {code}")).await?;
+        assert!(output.ends_with(&code.to_string()), "{output}");
+    }
+    let text = shell(dir.path(), "echo first&& echo second").await?;
+    assert_eq!(text.lines().collect::<Vec<_>>(), ["first", "second"]);
     Ok(())
 }

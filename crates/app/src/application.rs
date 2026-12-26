@@ -53,17 +53,12 @@ pub trait Login: Send + Sync {
     async fn login(&self, operation: &str, params: Value) -> Result<Value>;
 }
 
-#[derive(Debug)]
-struct RestartRequired;
-impl std::fmt::Display for RestartRequired {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the previous Python generation could not be restored safely; use restart")
-    }
-}
-impl std::error::Error for RestartRequired {}
-
-enum Loading {
+enum Loading<'batch> {
     Initial,
+    Install {
+        changes: &'batch mut Changes,
+        failed: &'batch mut Vec<String>,
+    },
     HotReload,
     Strict,
     Repair {
@@ -139,10 +134,8 @@ pub struct Runtime {
     transport: Arc<dyn Transport>,
     builtins: Builtins,
     current: RwLock<Option<Arc<Generation>>>,
-    // Hold only during the final transition. Live ingestion already bounds
-    // queued and active packets; arrivals wait here for a complete new table.
+    // Queue new packets while replacing the plugin table.
     handoff: RwLock<()>,
-    reload_fault: std::sync::atomic::AtomicBool,
     reload_lock: Mutex<()>,
     closing: watch::Sender<bool>,
     retirements: std::sync::Mutex<tokio::task::JoinSet<Result<()>>>,
@@ -185,7 +178,6 @@ impl Runtime {
             builtins,
             current: RwLock::new(None),
             handoff: RwLock::new(()),
-            reload_fault: std::sync::atomic::AtomicBool::new(false),
             reload_lock: Mutex::new(()),
             closing: watch::channel(false).0,
             retirements: std::sync::Mutex::new(tokio::task::JoinSet::new()),
@@ -305,88 +297,32 @@ impl Runtime {
         self.publish_locked(mode).await
     }
 
-    async fn load_locked(&self) -> Result<()> {
-        let mut handoff = None;
-        let mut pre_started = false;
-        self.publish_candidate_locked(
-            Loading::Strict,
-            false,
-            false,
-            &mut pre_started,
-            &mut handoff,
-        )
-        .await
-    }
-
-    async fn reload_available_locked(&self) -> Result<()> {
-        self.reload_with_known_failures(UpdatedPackages::new())
-            .await
-    }
-
-    async fn reload_with_known_failures(&self, required: UpdatedPackages) -> Result<()> {
-        let old = self.issues().await;
-        let mode = if old.is_empty() {
-            Loading::Strict
-        } else {
-            Loading::Repair {
-                previous: old,
-                required,
-            }
-        };
-        self.publish_locked(mode).await
-    }
-
     /// Revalidate changed, enabled packages, without letting an unchanged,
     /// already-failed package block updates to the rest of the generation.
     async fn activate_package_update(&self, changes: Changes) -> Result<()> {
         self.activate_changes(changes, Activation::Update).await
     }
 
-    async fn publish_locked(&self, mode: Loading) -> Result<()> {
+    async fn publish_locked(&self, mode: Loading<'_>) -> Result<()> {
         let mut handoff = None;
-        let warm = !matches!(mode, Loading::Initial);
-        let mut pre_started = false;
-        let result = self
-            .publish_candidate_locked(mode, warm, false, &mut pre_started, &mut handoff)
-            .await;
-        if result.is_err() && pre_started {
-            // No package transaction owns this reload. Keep the old routes
-            // and resume admission to their managed scheduler, without
-            // rerunning unrelated startup/load-success hooks.
-            let predecessor = self.current.read().await.clone();
-            if let Some(old) = predecessor {
-                let compensated = async {
-                    old.extensions
-                        .reload_phase(ReloadPhase::ReloadCheck)
-                        .await?;
-                    old.extensions.reload_phase(ReloadPhase::ReloadResume).await
-                }
-                .await;
-                if let Err(error) = compensated {
-                    self.record(format!(
-                        "Could not resume prior plugin scheduler: {error:#}"
-                    ));
-                    if handoff.is_none() {
-                        handoff = Some(self.handoff.write().await);
-                    }
-                    self.publish_reload_fault().await?;
-                    return result.context(RestartRequired);
-                }
-            }
+        let result = self.publish_candidate_locked(mode, &mut handoff).await;
+        if result.is_err() && handoff.is_some() {
+            self.keep_builtins_locked().await?;
         }
         result
     }
 
-    async fn publish_reload_fault(&self) -> Result<()> {
-        self.reload_fault
-            .store(true, std::sync::atomic::Ordering::Release);
+    // A global import failure after cleanup must leave -reload available.
+    async fn keep_builtins_locked(&self) -> Result<()> {
         let old = self
             .current
             .read()
             .await
             .clone()
             .context("missing prior generation")?;
-        old.extensions.retire_admission();
+        if old.extensions.admitting() {
+            return Ok(());
+        }
         *old.effects.write().await = false;
         let registrations: Vec<_> = old
             .registrations
@@ -394,9 +330,7 @@ impl Runtime {
             .filter(|row| row["dialect"] == "pm")
             .cloned()
             .collect();
-        let mut issues = old.issues.clone();
-        issues.push(json!({"family":"legacy","plugin":null,
-            "error":"plugin reload could not restore the previous runtime; restart required"}));
+        let issues = vec![json!({"family":"legacy","plugin":null,"error":"plugin reload failed"})];
         let degraded = Arc::new(Generation {
             worker_updates: old.worker_updates.clone(),
             active_packets: old.active_packets.clone(),
@@ -411,112 +345,94 @@ impl Runtime {
         Ok(())
     }
 
-    // Execution strategy and registration validation are independent. A warm
-    // package generation must satisfy precisely the same validation policy as
-    // a newly started one. Rollback ordinarily restores within the same host.
     async fn publish_candidate_locked<'a>(
         &'a self,
-        mode: Loading,
-        warm: bool,
-        skip_pre: bool,
-        pre_started: &mut bool,
+        mut mode: Loading<'_>,
         handoff: &mut Option<tokio::sync::RwLockWriteGuard<'a, ()>>,
     ) -> Result<()> {
         ensure!(!*self.closing.borrow(), "plugin runtime is closing");
-        if warm && self.reload_fault.load(std::sync::atomic::Ordering::Acquire) {
-            bail!(RestartRequired);
+        let predecessor = self
+            .current
+            .read()
+            .await
+            .clone()
+            .filter(|g| g.extensions.has_live_worker());
+        if let Some(old) = predecessor.as_ref().filter(|g| g.extensions.admitting()) {
+            // A pre-hook may still need a reply delivered through the old routes.
+            old.extensions.reload_phase(ReloadPhase::ReloadPre).await?;
+            *handoff = Some(self.handoff.write().await);
+            old.extensions.retire_admission();
+            old.extensions
+                .reload_phase(ReloadPhase::ReloadRetire)
+                .await?;
+            *old.effects.write().await = false;
         }
-        // A pre-hook may flush state that the next process reads during import.
-        // Release the current-generation lock before calling into the old event loop.
-        let previous = self.current.read().await.clone();
-        if warm
-            && previous
-                .as_ref()
-                .is_some_and(|g| !g.extensions.supports_transactional_reload())
-        {
-            bail!(RestartRequired);
-        }
-        if warm
-            && previous
-                .as_ref()
-                .is_some_and(|g| g.extensions.pending_retirements())
-        {
-            bail!(RestartRequired);
-        }
-        if warm
-            && previous
-                .as_ref()
-                .is_some_and(|g| g.extensions.has_worker() && !g.extensions.has_live_worker())
-        {
-            bail!(RestartRequired);
-        }
-        let predecessor = previous.filter(|generation| generation.extensions.has_live_worker());
-        let startup = if let Some(predecessor) = &predecessor {
-            if warm {
-                predecessor
-                    .extensions
-                    .reload_phase(ReloadPhase::ReloadCheck)
-                    .await
-                    .context(RestartRequired)?;
-            }
-            if !skip_pre {
-                *pre_started = true;
-                predecessor
-                    .extensions
-                    .reload_phase(ReloadPhase::ReloadPre)
-                    .await
-                    .context("run legacy reload_pre hook")?;
-            }
+        let load = match mode {
+            Loading::Strict => crate::extensions::LoadMode::Strict,
+            Loading::Initial | Loading::Repair { .. } => crate::extensions::LoadMode::Initial,
+            _ => crate::extensions::LoadMode::Available,
+        };
+        let staged = predecessor.is_some() || matches!(mode, Loading::Install { .. });
+        let startup = if staged {
             WorkerStartup::StagedReload
         } else {
             WorkerStartup::Initial
         };
-        let partial = matches!(mode, Loading::Initial | Loading::Repair { .. });
-        let worker = if self.instance.has_legacy_plugins()? {
-            match self.instance.worker(self.explicit_worker.as_deref()) {
-                Ok(path) => Some(path),
-                Err(error) if partial => {
-                    self.record(format!("Legacy worker unavailable: {error:#}"));
-                    None
-                }
-                Err(error) => return Err(error),
-            }
+        let resident = predecessor
+            .as_ref()
+            .and_then(|g| g.extensions.python())
+            .filter(|worker| worker.resident());
+        let worker = if resident.is_none() {
+            self.instance.worker(self.explicit_worker.as_deref()).ok()
         } else {
             None
         };
-        let worker_updates = Arc::new(Mutex::new(()));
-        let effects = Arc::new(RwLock::new(true));
-        let endpoint = Arc::new(web_replies::Endpoint(framework::WorkerEndpoint {
-            worker_updates: worker_updates.clone(),
-            effects: effects.clone(),
-            runtime: self.identity.clone(),
-            account: self.transport.clone(),
-        }));
-        let extensions = if let Some(previous) = predecessor.as_ref().filter(|_| warm) {
-            previous
-                .extensions
-                .reload(
-                    self.root(),
-                    worker.as_deref(),
-                    endpoint,
-                    if partial {
-                        crate::extensions::LoadMode::Initial
-                    } else {
-                        crate::extensions::LoadMode::Strict
-                    },
-                )
-                .await?
-        } else if partial {
-            Extensions::load_initial(self.root(), worker.as_deref(), endpoint, startup).await?
-        } else {
-            Extensions::load(self.root(), worker.as_deref(), endpoint, startup).await?
+        let (extensions, worker_updates, effects, issues) = loop {
+            let worker_updates = Arc::new(Mutex::new(()));
+            let effects = Arc::new(RwLock::new(true));
+            let endpoint = Arc::new(web_replies::Endpoint(framework::WorkerEndpoint {
+                worker_updates: worker_updates.clone(),
+                effects: effects.clone(),
+                runtime: self.identity.clone(),
+                account: self.transport.clone(),
+            }));
+            let extensions = Extensions::build(
+                self.root(),
+                worker.as_deref(),
+                endpoint,
+                load,
+                startup,
+                resident,
+            )
+            .await?;
+            let issues = extensions.issues();
+            for issue in &issues {
+                self.record(format!("Plugin load: {issue}"));
+            }
+            if let Loading::Install { changes, failed } = &mut mode {
+                let rejected = issues
+                    .iter()
+                    .filter_map(|issue| issue["plugin"].as_str())
+                    .filter(|name| {
+                        changes
+                            .updated_packages()
+                            .contains(&(Family::Legacy, name.to_string()))
+                    })
+                    .map(str::to_owned)
+                    .collect::<std::collections::BTreeSet<_>>();
+                if !rejected.is_empty() {
+                    // Retire the unpublished candidate before restoring its files.
+                    // Each retry removes at least one target from this batch.
+                    extensions.shutdown().await?;
+                    changes.rollback_installs(&rejected).await?;
+                    failed.extend(rejected);
+                    continue;
+                }
+            }
+            break (extensions, worker_updates, effects, issues);
         };
-        let issues = extensions.issues();
         if let Loading::Repair { previous, required } = mode {
             check_repair_issues(&previous, &required, &issues)?;
-        }
-        for issue in &issues {
-            self.record(format!("Plugin load: {issue}"));
         }
         // Load one fresh catalog on every generation build. All built-in
         // modules see the same locale even when the on-disk catalog is edited
@@ -546,30 +462,16 @@ impl Runtime {
             registrations,
             routes,
         });
-        // The old scheduler has been paused/drained, and the candidate has
-        // passed complete route/issue validation. Clear old-generation hooks
-        // and stop admitting old routes before starting the candidate's hooks.
-        // Its requesting callback may remain suspended until reload returns.
-        // Old conversation waiters must be able to receive replies while
-        // pre-hooks drain or the candidate imports. Block new admission only
-        // at the final transition. Keep this guard through any rollback repair.
         if handoff.is_none() {
             *handoff = Some(self.handoff.write().await);
         }
-        if let Some(old) = predecessor.as_ref() {
-            old.extensions.retire_admission();
-            old.extensions
-                .reload_phase(ReloadPhase::ReloadRetire)
-                .await
-                .context("retire previous legacy plugin resources")?;
-            // Wait for account work already admitted from the previous
-            // generation, then fence future detached scheduler/timer RPCs.
-            // Authorized in-flight packet callbacks retain their old binding.
-            *old.effects.write().await = false;
-        }
-        if matches!(startup, WorkerStartup::StagedReload) {
+        if staged {
             next.extensions
-                .reload_phase(ReloadPhase::Reloaded)
+                .reload_phase(if predecessor.is_none() {
+                    ReloadPhase::Startup
+                } else {
+                    ReloadPhase::Reloaded
+                })
                 .await
                 .context("activate replacement legacy plugins")?;
         }
@@ -578,9 +480,45 @@ impl Runtime {
         if let Some(previous) = previous {
             self.retire(previous);
         }
-        self.reload_fault
-            .store(false, std::sync::atomic::Ordering::Release);
         self.health.reloaded();
+        Ok(())
+    }
+
+    /// Change help metadata and shared SDK translations without replacing listeners.
+    async fn refresh_language(&self, name: &str) -> Result<()> {
+        let generation = self.generation().await?;
+        let _update = generation.worker_updates.lock().await;
+        let current = self.generation().await?;
+        let root = self.root().to_owned();
+        let language = name.to_owned();
+        let mut rows = tokio::task::spawn_blocking(move || {
+            builtin_rows(&pagermaid_services::i18n::Catalog::load(
+                &root,
+                Some(&language),
+            ))
+        })
+        .await?;
+        rows.extend(
+            current
+                .registrations
+                .iter()
+                .filter(|row| row["dialect"] != "pm")
+                .cloned(),
+        );
+        let next = Generation {
+            commands: builtins::commands(&rows)?,
+            routes: Routes::new(rows.clone())?,
+            registrations: rows,
+            extensions: current.extensions.clone(),
+            issues: current.issues.clone(),
+            worker_updates: current.worker_updates.clone(),
+            effects: current.effects.clone(),
+            active_packets: current.active_packets.clone(),
+        };
+        if let Some(worker) = current.extensions.python() {
+            worker.set_language(name).await?;
+        }
+        *self.current.write().await = Some(Arc::new(next));
         Ok(())
     }
 
@@ -598,7 +536,7 @@ impl Runtime {
             Arc::ptr_eq(&current.worker_updates, &generation.worker_updates)
         });
         if still_current {
-            self.load_locked()
+            self.publish_locked(Loading::Initial)
                 .await
                 .context("restart optional legacy host")?;
             self.health.recovered_worker();
@@ -732,16 +670,6 @@ impl Runtime {
         let issues = self.issues().await;
         if !issues.is_empty() {
             status["plugin_load_errors"] = Value::Array(issues);
-        }
-        if self.reload_fault.load(std::sync::atomic::Ordering::Acquire)
-            || self
-                .current
-                .read()
-                .await
-                .as_ref()
-                .is_some_and(|g| g.extensions.pending_retirements())
-        {
-            status["plugin_reload_requires_restart"] = Value::Bool(true);
         }
         status
     }
@@ -948,39 +876,6 @@ impl Runtime {
             _ => self.builtins.admin(operation, params).await,
         }
     }
-
-    async fn manage(&self, handler: &str, event: &Event) -> Result<CallbackResult> {
-        ensure!(handler == "reload", "unknown management handler");
-        apt::owner(event)?;
-        let (result, attempted) = progress::run(
-            self,
-            event,
-            None,
-            Some(progress::Notice::delayed(
-                "progress_reload",
-                "Reloading plugins…",
-            )),
-            self.reload(),
-        )
-        .await;
-        if let Err(error) = result {
-            if attempted {
-                self.record(format!("reload: {error:#}"));
-                // Replace the transient notice on failure; retain the original
-                // error result for health accounting and SDK callers.
-                progress::failed(self, event, None).await;
-            }
-            return Err(error);
-        }
-        let services = self.builtins.services().clone();
-        let language = tokio::task::spawn_blocking(move || services.language().unwrap_or_default())
-            .await
-            .unwrap_or_default();
-        let reply = language.text("reload_all_success", "Reloaded all plugins.");
-        Ok(CallbackResult::handled(vec![
-            event.response(reply.to_owned())
-        ]))
-    }
 }
 
 struct ActiveCallbacks<'a> {
@@ -1079,26 +974,15 @@ impl Invoke for ActiveCallbacks<'_> {
             } else {
                 self.runtime.transport.as_ref()
             };
-        // Pin the target's admission through callback execution AND deferred
-        // Telegram actions. A stale packet can otherwise run old code after a
-        // successful targeted unload or send a reply computed before cutover.
-        let _legacy_admission =
-            if matches!(registration["dialect"].as_str(), Some("pyro" | "modify")) {
-                let guard = self
-                    .generation
-                    .extensions
-                    .legacy_owner_gate(plugin)?
-                    .read_owned()
-                    .await;
-                if guard.contains(handler) {
-                    return Ok(CallbackResult::default());
-                }
-                Some(guard)
-            } else {
-                None
-            };
+        // Already running callbacks may finish. Do not start another
+        // listener from a packet that still holds the retired route table.
+        if matches!(registration["dialect"].as_str(), Some("pyro" | "modify"))
+            && !self.generation.extensions.admitting()
+        {
+            return Ok(CallbackResult::default());
+        }
         let mut result = match plugin {
-            MANAGEMENT => self.runtime.manage(handler, event).await?,
+            MANAGEMENT => bail!("unknown management handler {handler}"),
             BUILTINS if handler == "status" => {
                 let snapshot = self.runtime.health.status_snapshot();
                 self.runtime
@@ -1112,40 +996,16 @@ impl Invoke for ActiveCallbacks<'_> {
                     && !arguments.trim().is_empty()
                     && std::env::var_os("PGM_LANGUAGE").is_none() =>
             {
-                let key = json!({"key":"application_language"});
-                let before = self
-                    .runtime
-                    .builtins
-                    .admin("config.get", key.clone())
-                    .await?;
+                let _guard = self.runtime.reload_lock.lock().await;
                 let outcome = self
                     .runtime
                     .builtins
                     .invoke(registration, event, arguments, &self.generation.commands)
                     .await?;
                 if outcome.handled
-                    && self.runtime.builtins.admin("config.get", key).await? != before
+                    && self.runtime.configured_language().await.as_deref() == Some(arguments.trim())
                 {
-                    let (result, attempted) = progress::run(
-                        self.runtime,
-                        event,
-                        None,
-                        Some(progress::Notice::delayed(
-                            "progress_reload",
-                            "Reloading plugins…",
-                        )),
-                        async {
-                            let _guard = self.runtime.reload_lock.lock().await;
-                            self.runtime.reload_available_locked().await
-                        },
-                    )
-                    .await;
-                    if let Err(error) = result {
-                        if attempted {
-                            progress::failed(self.runtime, event, None).await;
-                        }
-                        return Err(error.context("load the selected plugin language"));
-                    }
+                    self.runtime.refresh_language(arguments.trim()).await?;
                 }
                 outcome
             }
@@ -1504,7 +1364,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires PAGERMAID_LEGACY_HOST and the pinned Python SDKs"]
-    async fn rejected_reload_and_watchdog_recovery_preserve_lifecycle_order() -> Result<()> {
+    async fn reload_skips_broken_plugins_and_watchdog_recovers_crashes() -> Result<()> {
         use std::fs;
         let worker =
             std::env::var_os("PAGERMAID_LEGACY_HOST").context("set PAGERMAID_LEGACY_HOST")?;
@@ -1564,17 +1424,19 @@ async def observe(client, message):
                 "id":id,"chat_id":101,"sender_id":101,"outgoing":true,"text":text
             }))?)
         };
+        // Wait for the initial async startup hooks before breaking discovery.
+        runtime.dispatch(event(20, "ready")?).await?;
         let original = runtime.generation().await?;
         // A global discovery error can precede a candidate's ready frame.
         let dialects = root.path().join("data/plugin_dialects.json");
         fs::write(&dialects, "{")?;
-        assert!(runtime.reload().await.is_err());
+        let error = runtime.reload().await.unwrap_err();
         fs::remove_file(dialects)?;
-        assert!(Arc::ptr_eq(&original, &runtime.generation().await?));
+        assert!(!original.extensions.admitting(), "{error:#}");
         let broken = plugins.join("broken.py");
         fs::write(&broken, "raise RuntimeError('invalid candidate')")?;
-        assert!(runtime.reload().await.is_err());
-        assert!(Arc::ptr_eq(&original, &runtime.generation().await?));
+        runtime.reload().await?;
+        assert_eq!(runtime.issues().await[0]["plugin"], "broken");
         runtime.dispatch(event(1, "still active")?).await?;
         fs::remove_file(broken)?;
 
@@ -1595,8 +1457,9 @@ async def observe(client, message):
             [
                 "loaded",
                 "startup",
+                "ready",
                 "pre",
-                "pre",
+                "loaded",
                 "still active",
                 "pre",
                 "loaded",

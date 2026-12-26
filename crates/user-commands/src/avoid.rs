@@ -11,7 +11,7 @@ pub fn is_local_operation(op: &str) -> bool {
         op,
         "account.rules"
             | "account.rule_set"
-            | "account.log_enabled"
+            | "account.log_target"
             | "account.language"
             | "account.status_grant"
     )
@@ -64,19 +64,31 @@ pub fn local_operation(services: &Services, action: &Action) -> Result<Value> {
                 Ok(Value::Bool(services.legacy_delete(&key)?))
             }
         }
-        "account.log_enabled" => {
-            let config = services.config()?;
-            let flag = std::env::var("PGM_LOG").unwrap_or_else(|_| match &config["log"] {
-                Value::String(value) => value.clone(),
-                value => value.to_string(),
-            });
-            Ok(json!(matches!(
-                flag.to_ascii_lowercase().as_str(),
-                "true" | "t" | "yes" | "y" | "on" | "1"
-            )))
-        }
+        "account.log_target" => Ok(json!(log_target(services)?)),
         _ => bail!("unknown account service operation"),
     }
+}
+
+/// Resolve once per explicit log command. A missing destination means Saved Messages.
+fn log_target(services: &Services) -> Result<Option<String>> {
+    let config = services.config()?;
+    let flag = std::env::var("PGM_LOG").unwrap_or_else(|_| match &config["log"] {
+        Value::String(value) => value.clone(),
+        value => value.to_string(),
+    });
+    if !matches!(
+        flag.trim().to_ascii_lowercase().as_str(),
+        "true" | "t" | "yes" | "y" | "on" | "1"
+    ) {
+        return Ok(None);
+    }
+    let dest = std::env::var("PGM_LOG_ID").unwrap_or_else(|_| match &config["log_chatid"] {
+        Value::String(value) => value.clone(),
+        Value::Null => String::new(),
+        value => value.to_string(),
+    });
+    let dest = dest.trim();
+    Ok(Some(if dest.is_empty() { "me" } else { dest }.to_owned()))
 }
 
 impl Command<'_> {
@@ -155,12 +167,15 @@ impl Command<'_> {
         if dialog.input == e::InputPeer::PeerSelf {
             return Ok(None);
         }
-        if ghost {
+        let read = async {
+            if !ghost {
+                return Ok::<(), anyhow::Error>(());
+            }
             let mut topic = self.topic()?;
             if topic.is_none() && dialog.channel().is_some() {
                 if let e::Chat::Channel(channel) = self.chat(&dialog).await? {
                     if channel.monoforum {
-                        return Ok(None);
+                        return Ok(());
                     }
                     if channel.forum {
                         topic = Some(1);
@@ -187,10 +202,18 @@ impl Command<'_> {
                 })
                 .await?;
             }
-        }
-        if deny && self.can_delete_others(&dialog).await? {
-            self.delete_ids(&dialog, &[id]).await?;
-        }
+            Ok(())
+        };
+        let remove = async {
+            if deny && self.can_delete_others(&dialog).await? {
+                self.delete_ids(&dialog, &[id]).await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        // Both operations must get a chance to run even if the other RPC fails.
+        let (read, remove) = tokio::join!(biased; read, remove);
+        remove?;
+        read?;
         Ok(Some(vec![]))
     }
 }
