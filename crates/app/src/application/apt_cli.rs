@@ -375,7 +375,9 @@ async fn change_named(
                     if update { "update" } else { "install" }
                 )
             })?;
-        results.push((available::bare_name(name), changed));
+        if !update || changed {
+            results.push((available::bare_name(name), changed));
+        }
     }
     // The instance lock excludes a live generation. Keep the whole batch reversible until
     // every named package has been verified and staged, including its catalog metadata.

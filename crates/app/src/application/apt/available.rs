@@ -171,10 +171,19 @@ pub(crate) async fn lookup(
     catalog: &Catalog,
     selector: &str,
 ) -> Result<Option<Offer>> {
+    resolve(root, catalog, selector, false).await
+}
+
+async fn resolve(
+    root: &Path,
+    catalog: &Catalog,
+    selector: &str,
+    update: bool,
+) -> Result<Option<Offer>> {
     let (local_selector, python_selector) = super::local_selector(selector);
     let local = match packages::find(&root.join("plugins"), &local_selector) {
         Ok(p) => Some(p),
-        Err(e) if e.is::<packages::NotInstalled>() => None,
+        Err(e) if !update && e.is::<packages::NotInstalled>() => None,
         Err(e) => return Err(e),
     };
     let explicit_source = selector.starts_with("pyro:") || selector.starts_with("modify:");
@@ -187,13 +196,23 @@ pub(crate) async fn lookup(
             !(managed && (tracked || explicit_source)),
             "installed package belongs to a different or conflicting source"
         );
+        if update && tracked {
+            return Ok(catalog
+                .lookup_update(&python_selector)
+                .await?
+                .map(Offer::Python));
+        }
+        if update && !managed {
+            return Ok(None);
+        }
         if !explicit_source && !tracked {
             let directory = root.to_owned();
             let name = name.to_owned();
             let offer =
-                tokio::task::spawn_blocking(move || local_apt::lookup(&directory, &name)).await??;
-            if let Some(offer) = offer {
-                return Ok(Some(Offer::Distribution(offer)));
+                tokio::task::spawn_blocking(move || local_apt::resolve(&directory, &name, update))
+                    .await??;
+            if update || offer.is_some() {
+                return Ok(offer.map(Offer::Distribution));
             }
             if local.is_some() {
                 return Ok(local.map(Offer::Local));
@@ -236,27 +255,25 @@ pub(crate) async fn stage(
     update: bool,
     changes: &mut Changes,
 ) -> Result<bool> {
-    if update {
-        let (local_selector, _) = super::local_selector(selector);
-        packages::find(&root.join("plugins"), &local_selector)?;
-    } else {
+    if !update {
         pagermaid_catalog::check_install_selector(selector)?;
     }
-    let offer = lookup(root, catalog, selector)
+    let offer = resolve(root, catalog, selector, update)
         .await
-        .context(StageFailure::Source)?
         .context(StageFailure::Source)?;
-    if matches!(offer, Offer::Local(_)) {
-        return Err(anyhow::anyhow!(StageFailure::Source));
-    }
+    let offer = match offer {
+        None if update => return Ok(false),
+        None | Some(Offer::Local(_)) => return Err(anyhow::anyhow!(StageFailure::Source)),
+        Some(offer) => offer,
+    };
     offer
         .stage(root, catalog, update, changes)
         .await
         .context(StageFailure::Files)
 }
 
-/// Snapshot the installed winners before staging any update. In particular a
-/// missing source must produce a failed update instead of hiding its package.
+/// Snapshot installed winners before staging. Keep delisted packages in the
+/// batch so an entirely skipped batch gets the usual no-updates receipt.
 pub(crate) async fn update_candidates(root: &Path, _catalog: &Catalog) -> Result<Vec<String>> {
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || {

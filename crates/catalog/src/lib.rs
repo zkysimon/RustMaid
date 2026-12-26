@@ -72,6 +72,15 @@ pub struct Origin {
     pub url: Option<String>,
 }
 
+impl Origin {
+    fn source(&self) -> Result<Option<CatalogSource>> {
+        self.url
+            .as_deref()
+            .map(|url| CatalogSource::new(self.dialect, url))
+            .transpose()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LocalPlugin {
     pub name: String,
@@ -358,17 +367,19 @@ impl Catalog {
         else {
             return self.clone();
         };
-        if selectors.iter().any(|selector| {
-            split_selector(selector)
-                .ok()
-                .is_some_and(|(dialect, name)| {
-                    dialect.is_some_and(|dialect| {
-                        targets
-                            .get(name)
-                            .is_none_or(|target| target.source.dialect != dialect)
+        if targets.is_empty()
+            || selectors.iter().any(|selector| {
+                split_selector(selector)
+                    .ok()
+                    .is_some_and(|(dialect, name)| {
+                        dialect.is_some_and(|dialect| {
+                            targets
+                                .get(name)
+                                .is_none_or(|target| target.source.dialect != dialect)
+                        })
                     })
-                })
-        }) {
+            })
+        {
             return self.clone();
         }
         let sources = self
@@ -558,6 +569,60 @@ impl Catalog {
 
     pub fn sources(&self) -> &[CatalogSource] {
         &self.inner.sources
+    }
+
+    /// Resolve a tracked update without switching origins. A removed feed or
+    /// delisted package has no update. A failed fetch leaves the result unknown.
+    pub async fn lookup_update(&self, selector: &str) -> Result<Option<RemotePlugin>> {
+        let (dialect, name) = split_selector(selector)?;
+        let name = name.to_owned();
+        let scope = self.update_scope.clone();
+        let (local, preference) = self
+            .disk(move |files| {
+                let snapshot = files.snapshot(&name)?;
+                if let Some(scope) = scope.filter(|s| s.targets.contains_key(&name)) {
+                    scope.verify(&snapshot)?;
+                }
+                let local = snapshot.local.context("plugin is not installed")?;
+                ensure!(local.installed, "plugin has no catalog version record");
+                Ok((local, snapshot.preference))
+            })
+            .await?;
+        let origin = local.origin.as_ref();
+        let source = origin.map(Origin::source).transpose()?.flatten();
+        if let Some(source) = &source {
+            ensure!(
+                dialect.is_none_or(|d| d == source.dialect),
+                "installed source dialect mismatch"
+            );
+            if !self.sources().contains(source) {
+                return Ok(None);
+            }
+        }
+        let index = self.index(false).await?;
+        let selection = Selection::new(
+            Some(&local),
+            origin,
+            preference,
+            !index.unavailable.is_empty(),
+        );
+        let offer = index.describe(&local.name, None, Some(&local), selection);
+        if let Some(offer) = &offer {
+            ensure!(
+                dialect.is_none_or(|d| d == offer.dialect),
+                "installed source dialect mismatch"
+            );
+        }
+        if offer.is_none() {
+            ensure!(
+                !index
+                    .unavailable
+                    .iter()
+                    .any(|failed| source.as_ref().is_none_or(|s| s == failed)),
+                "could not read installed plugin source"
+            );
+        }
+        Ok(offer)
     }
 
     /// Use the same origin, loader preference and unavailable-feed rules as installation.

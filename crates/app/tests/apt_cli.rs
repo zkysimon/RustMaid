@@ -264,7 +264,10 @@ async fn sources_and_named_transactions_use_the_same_namespace() -> Result<()> {
     let local = plugins.join("alpha.py");
     assert_eq!(fs::read(&local)?, b"# from my local source\n");
     fs::remove_file(root.join("alpha.py"))?;
-    assert!(!run(root, &["update", "alpha"]).await?.status.success());
+    assert_eq!(
+        success(root, &["update", "alpha"]).await?.trim(),
+        "No packages to update."
+    );
     assert_eq!(fs::read(&local)?, b"# from my local source\n");
     server.abort();
     success(root, &["remove", "alpha"]).await?;
@@ -342,15 +345,17 @@ async fn local_files_and_directories_update_from_the_installed_source_and_round_
     assert_eq!(fs::read(&hello)?, b"value = 2\n");
     assert_eq!(fs::read(&member)?, b"text = 'updated'\n");
 
-    // Roll back a staged local file if another recorded source disappears.
+    // A missing source leaves that package untouched without blocking the rest.
     fs::write(&source, "value = 3\n")?;
     let unavailable = scratch.path().join("unavailable");
     fs::rename(&package, &unavailable)?;
-    assert!(!run(&root, &["update", "hello", "library"])
-        .await?
-        .status
-        .success());
-    assert_eq!(fs::read(&hello)?, b"value = 2\n");
+    assert_eq!(
+        success(&root, &["update", "hello", "library"])
+            .await?
+            .trim(),
+        "Updated hello"
+    );
+    assert_eq!(fs::read(&hello)?, b"value = 3\n");
     assert_eq!(fs::read(&member)?, b"text = 'updated'\n");
     fs::rename(unavailable, &package)?;
     success(&root, &["update", "hello"]).await?;
@@ -439,10 +444,18 @@ async fn preferred_source_controls_fresh_installs_but_keeps_update_origins() -> 
     version.store(2, Ordering::Relaxed);
     success(root, &["update", "services-test"]).await?;
     assert_eq!(fs::read_to_string(&file)?, "# preferred 2\n");
-    success(root, &["remove", "services-test"]).await?;
     success(root, &["source", "prefer", &extra]).await?;
     success(root, &["source", "del", &extra]).await?;
+    version.store(3, Ordering::Relaxed);
+    assert_eq!(
+        success(root, &["update"]).await?.trim(),
+        "No packages to update."
+    );
+    assert_eq!(fs::read_to_string(&file)?, "# preferred 2\n");
     success(root, &["source", "add", &extra]).await?;
+    success(root, &["update", "services-test"]).await?;
+    assert_eq!(fs::read_to_string(&file)?, "# preferred 3\n");
+    success(root, &["remove", "services-test"]).await?;
     let urls: Vec<String> = serde_json::from_str(&success(root, &["source", "list"]).await?)?;
     assert_eq!(urls, [original, extra]);
     server.abort();

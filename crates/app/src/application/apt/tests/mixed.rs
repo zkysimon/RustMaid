@@ -223,7 +223,11 @@ async fn local_distributions_round_trip_documents_update_in_place_and_keep_priva
     fs::rename(&library, root.join("unavailable"))?;
     assert_eq!(manager.export().await?, ",apt install script");
     let unavailable = manager.update_all().await?;
-    assert!(unavailable.as_str().contains("failed") && unavailable.as_str().contains("same"));
+    assert_eq!(
+        unavailable.as_str(),
+        manager.install_locked(&["script"], true).await?.as_str()
+    );
+    assert_eq!(fs::read(disabled.join("__init__.py"))?, b"version = 2\n");
     assert!(!root.join("plugins/same.py").exists());
     let private = disabled.join("user-state.txt");
     fs::write(&private, "keep this state")?;
@@ -236,8 +240,8 @@ async fn local_distributions_round_trip_documents_update_in_place_and_keep_priva
 }
 
 #[tokio::test]
-async fn manual_python_package_survives_ordinary_reinstall_and_its_own_source_is_required_for_update(
-) -> Result<()> {
+async fn manual_python_package_survives_reinstall_and_skips_updates_without_an_origin() -> Result<()>
+{
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let instance = Instance::open(root)?;
@@ -249,11 +253,13 @@ async fn manual_python_package_survives_ordinary_reinstall_and_its_own_source_is
     let runtime = Runtime::open(instance, None, Arc::new(Mock::default()))?;
     let ev = event(",apt install manual");
     let manager = apt(&runtime, &ev)?;
-    assert!(manager
-        .install_locked(&["manual"], true)
-        .await?
-        .as_str()
-        .contains("failed"));
+    let mut expected = manager.heading();
+    expected.push("\n");
+    manager.push_no_updates(&mut expected);
+    assert_eq!(
+        manager.install_locked(&["manual"], true).await?.as_str(),
+        expected.as_str()
+    );
     assert!(manager
         .install_locked(&["manual"], false)
         .await?

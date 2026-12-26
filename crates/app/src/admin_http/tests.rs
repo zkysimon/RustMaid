@@ -302,6 +302,21 @@ async fn browser_uses_one_python_catalog_and_ignores_retired_component_directori
         "# version 2"
     );
     assert!(console.apply(remote("pyro:solo", false)).await.is_err());
+    let sources = root.join("data/plugin_catalog_sources.json");
+    let original = fs::read(&sources)?;
+    let mut removed: Value = serde_json::from_slice(&original)?;
+    removed["solo"]["url"] = json!(format!("{base}/removed/"));
+    fs::write(&sources, serde_json::to_vec(&removed)?)?;
+    let skipped = runtime
+        .admin("catalog.update", json!({"name":"solo"}))
+        .await?;
+    assert_eq!(skipped["changed"], false);
+    assert_eq!(skipped["plugin"]["source_available"], false);
+    assert_eq!(
+        fs::read_to_string(plugins.join("solo.py.disabled"))?,
+        "# version 2"
+    );
+    fs::write(&sources, original)?;
     console.apply(remote("solo", false)).await.unwrap();
     assert!(!plugins.join("solo.py.disabled").exists());
 
@@ -344,7 +359,10 @@ async fn browser_uses_one_python_catalog_and_ignores_retired_component_directori
     fs::write(&state, "user data")?;
     assert_eq!(fs::read_to_string(&entry)?, "# updated");
     fs::rename(&calendar, root.join("calendar-offline"))?;
-    assert!(console.update_plugin("calendar").await.is_err());
+    console.update_plugin("calendar").await.unwrap();
+    assert_eq!(fs::read_to_string(&entry)?, "# updated");
+    assert_eq!(fs::read_to_string(&state)?, "user data");
+    assert!(crate::local_apt::managed_names(root)?.contains("calendar"));
     assert!(!plugins.join("calendar.py").exists());
     assert_eq!(
         console

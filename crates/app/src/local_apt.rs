@@ -135,17 +135,24 @@ fn source_boundary(root: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn lookup_in(root: &Path, plugins: &Dir, name: &str) -> Result<Option<Offer>> {
+fn lookup_in(root: &Path, plugins: &Dir, name: &str, update: bool) -> Result<Option<Offer>> {
     packages::valid_name(name)?;
     if let Some((record, _)) = Receipt::read(plugins, name)? {
         let path = record.origin.path(root);
-        source_boundary(root, &path).context("original Python package source is unavailable")?;
+        match source_boundary(root, &path) {
+            Err(error) if update && not_found(&error) => return Ok(None),
+            result => result.context("original Python package source is unavailable")?,
+        }
         let offer = Offer::load(&path, record.origin)?;
         ensure!(
             offer.name == name && offer.snapshot.directory() == record.snapshot.directory(),
             "original Python source changed package identity"
         );
         return Ok(Some(offer));
+    }
+    // An unmanaged file has no approved origin, even if packages/ has a homonym.
+    if update {
+        return Ok(None);
     }
     let base = root.join("packages");
     let dir = match open_directory(&base) {
@@ -206,6 +213,10 @@ fn slots(name: &str) -> [(String, bool); 4] {
 }
 
 pub(crate) fn lookup(root: &Path, name: &str) -> Result<Option<Offer>> {
+    resolve(root, name, false)
+}
+
+pub(crate) fn resolve(root: &Path, name: &str, update: bool) -> Result<Option<Offer>> {
     let name = match name.split_once(':') {
         Some(("legacy", name)) => name,
         Some(("pyro" | "modify", _)) => return Ok(None),
@@ -214,7 +225,7 @@ pub(crate) fn lookup(root: &Path, name: &str) -> Result<Option<Offer>> {
     };
     packages::valid_name(name)?;
     let _guard = PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
-    lookup_in(root, &open_directory(&root.join("plugins"))?, name)
+    lookup_in(root, &open_directory(&root.join("plugins"))?, name, update)
 }
 
 /// Status reads the approved revision without reopening the original distribution.
@@ -251,7 +262,7 @@ pub(crate) fn offers(root: &Path) -> Result<Vec<Offer>> {
     }
     let mut offers = Vec::new();
     for name in names {
-        match lookup_in(root, &plugins, &name) {
+        match lookup_in(root, &plugins, &name, false) {
             Ok(Some(offer)) => offers.push(offer),
             Ok(None) => (),
             Err(e) if not_found(&e) => (), // A missing pinned origin cannot be replaced by another offer.

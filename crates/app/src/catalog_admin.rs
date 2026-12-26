@@ -116,6 +116,10 @@ impl Drop for Changes {
 }
 
 impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub fn push(&mut self, change: Applied) {
         if change.changed() {
             self.record_update(Family::Legacy, change.plugin.name.clone());

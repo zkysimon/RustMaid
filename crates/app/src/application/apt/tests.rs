@@ -741,25 +741,30 @@ async fn routed_bulk_update_with_one_change_uses_only_the_installed_source() -> 
     let path = root.path();
     let instance = Instance::open(path)?;
     let names: Vec<_> = (0..28).map(|i| format!("probe{i}")).collect();
-    let names_for_server = names.clone();
+    // probe26 was delisted. probe27 is offered at a new source, but its
+    // recorded feed has been removed from the configuration.
+    let names_for_server: Vec<_> = names
+        .iter()
+        .filter(|name| *name != "probe26")
+        .cloned()
+        .collect();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let log = requests.clone();
-    let (base, server) =
-        serve(move |path| {
-            log.lock().unwrap().push(path.to_owned());
-            if path == "/modify/list.json" {
-                let rows: Vec<_> = names_for_server.iter().map(|name| json!({
-                "name":name, "version": if name == "probe0" {2} else {1},
+    let (base, server) = serve(move |path| {
+        log.lock().unwrap().push(path.to_owned());
+        if path == "/modify/list.json" {
+            let rows: Vec<_> = names_for_server.iter().map(|name| json!({
+                "name":name, "version": if name == "probe0" || name == "probe27" {2} else {1},
                 "supported":true, "section":"fixture", "maintainer":"fixture", "size":"tiny"
             })).collect();
-                Some(serde_json::to_vec(&json!({"list": rows})).unwrap())
-            } else if path == "/modify/probe0/main.py" {
-                Some(b"# updated\n".to_vec())
-            } else {
-                None
-            }
-        })
-        .await?;
+            Some(serde_json::to_vec(&json!({"list": rows})).unwrap())
+        } else if path == "/modify/probe0/main.py" {
+            Some(b"# updated\n".to_vec())
+        } else {
+            None
+        }
+    })
+    .await?;
     fs::write(path.join("data/config.yml"), format!(
         "application_language: en\ngit_source: '{base}/modify/'\nplugin_sources:\n  pyro: '{base}/pyro/'\n  modify: '{base}/modify/'\n"))?;
     let mut versions = serde_json::Map::new();
@@ -775,6 +780,7 @@ async fn routed_bulk_update_with_one_change_uses_only_the_installed_source() -> 
             b"# original\n",
         )?;
     }
+    origins["probe27"]["url"] = json!(format!("{base}/removed/"));
     fs::write(
         path.join("plugins/version.json"),
         serde_json::to_vec(&versions)?,
@@ -813,7 +819,7 @@ async fn routed_bulk_update_with_one_change_uses_only_the_installed_source() -> 
         receipt.lines().last().unwrap(),
         format!("{}: probe0", language.text("apt_updated", "Updated"))
     );
-    assert!(!receipt.contains("probe1")); // 27 current packages are not listed.
+    assert!(!receipt.contains("probe1"));
     assert_eq!(receipt.lines().count(), 2);
     requests.lock().unwrap().clear();
     runtime.dispatch(event(",apt update probe0")).await?;
@@ -822,7 +828,7 @@ async fn routed_bulk_update_with_one_change_uses_only_the_installed_source() -> 
     let no_updates = language
         .text(
             "apt_loading_from_online_but_nothing_need_to_update",
-            "**All plugins are current.**",
+            "**No plugin updates available.**",
         )
         .replace("**", "");
     assert_eq!(receipt.lines().last().unwrap(), no_updates);
@@ -833,6 +839,20 @@ async fn routed_bulk_update_with_one_change_uses_only_the_installed_source() -> 
     let receipt = rpc.0.lock().unwrap().last().unwrap().text.clone();
     assert_eq!(receipt.lines().last().unwrap(), no_updates);
     assert!(!names.iter().any(|name| receipt.contains(name)));
+    requests.lock().unwrap().clear();
+    runtime.dispatch(event(",apt update probe27")).await?;
+    assert!(requests.lock().unwrap().is_empty());
+    let receipt = rpc.0.lock().unwrap().last().unwrap().text.clone();
+    assert_eq!(receipt.lines().last().unwrap(), no_updates);
+    let saved: Value =
+        serde_json::from_slice(&fs::read(path.join("data/plugin_catalog_sources.json"))?)?;
+    assert_eq!(saved["probe27"], origins["probe27"]);
+    for name in ["probe26", "probe27"] {
+        assert_eq!(
+            fs::read(path.join(format!("plugins/{name}.py.disabled")))?,
+            b"# original\n"
+        );
+    }
     runtime.close_plugins().await?;
     server.abort();
     Ok(())

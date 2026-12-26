@@ -1200,7 +1200,7 @@ impl Apt<'_> {
         // and catalog descriptions are appended literally at their call sites.
         let mut rest = self.text(
             "apt_loading_from_online_but_nothing_need_to_update",
-            "**All plugins are current.**",
+            "**No plugin updates available.**",
         );
         while let Some((prefix, marked)) = rest.split_once("**") {
             let Some((bold, suffix)) = marked.split_once("**") else {

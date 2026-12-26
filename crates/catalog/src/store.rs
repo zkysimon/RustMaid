@@ -468,16 +468,18 @@ impl Files<'_> {
             if records.version.is_none() {
                 return Ok(None);
             }
-            let origin = records.origin()?;
-            let (source, exact) = if let Some(origin) = origin.filter(|o| o.url.is_some()) {
-                let Some(source) = origin
-                    .url
-                    .as_deref()
-                    .and_then(|url| CatalogSource::new(origin.dialect, url).ok())
-                    .filter(|source| configured.contains(source))
-                else {
-                    return Ok(None);
-                };
+            let source = records
+                .origin()?
+                .as_ref()
+                .map(Origin::source)
+                .transpose()?
+                .flatten();
+            let (source, exact) = if let Some(source) = source {
+                if !configured.contains(&source) {
+                    // Removing an origin does not require querying unrelated
+                    // feeds for the remaining packages in this batch.
+                    continue;
+                }
                 (source, true)
             } else {
                 let snapshot = self.inspect(name, &maps)?;

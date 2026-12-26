@@ -183,6 +183,18 @@ impl Runtime {
         )
         .await?;
         let package = self.catalog_package(selector)?;
+        // A skipped update has no origin to verify again for the Web receipt.
+        if operation == "catalog.update" && changes.is_empty() {
+            let version = match self.local_receipt_version(&package, selector)? {
+                Some(version) => json!(version),
+                None => json!(pagermaid_catalog::local_versions(self.root())?.get(&package.name)),
+            };
+            return Ok(json!({
+                "name":package.name, "qualified_name":selector, "changed":false,
+                "plugin":{"name":package.name,"installed":true,"status":package.enabled,
+                          "source_available":false,"version":version}
+            }));
+        }
         let revision = self
             .local_receipt_version(&package, selector)?
             .map(|v| ("legacy", v));
