@@ -102,6 +102,9 @@ enum Request {
         id: u64,
         phase: ReloadPhase,
     },
+    CancelCallback {
+        id: u64,
+    },
     Ping {
         id: u64,
     },
@@ -121,6 +124,8 @@ enum Request {
     },
     Dispatch {
         id: u64,
+        #[serde(default)]
+        observed: bool,
         plugin: String,
         handler: String,
         event: Event,
@@ -157,6 +162,7 @@ struct Incoming(Option<Request>);
 struct Update {
     model: Event,
     key: PacketKey,
+    observed: bool,
     #[pyo3(get)]
     matched: Option<(String, String)>,
 }
@@ -255,6 +261,7 @@ pub struct Wire {
     output: Output,
     sync_replies: SyncReplies,
     views: VecDeque<(PacketKey, Py<PyDict>)>,
+    view_capacity: usize,
     peers: crate::peers::Peers,
     running: Option<Running>,
 }
@@ -363,6 +370,11 @@ impl Wire {
             running: None,
             sync_replies: Default::default(),
             views: VecDeque::new(),
+            view_capacity: std::env::var("RUSTMAID_WORKER_CONCURRENCY")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(pagermaid_model::worker::DEFAULT_CONCURRENCY)
+                .clamp(1, pagermaid_model::worker::MAX_CONCURRENCY),
             peers: Default::default(),
         }
     }
@@ -404,9 +416,10 @@ impl Wire {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len();
-        if self.running()?.pending.len() + synchronous >= 16 {
+        if self.running()?.pending.len() + synchronous >= pagermaid_model::worker::MAX_PENDING_RPCS
+        {
             return Err(PyRuntimeError::new_err(
-                "account endpoint has 16 outstanding RPCs",
+                "account endpoint request queue full",
             ));
         }
         let future = self
@@ -415,15 +428,16 @@ impl Wire {
             .call_method0(py, "create_future")?;
         let id = self.output.rpc_id()?;
         let registration = action.op == "pagermaid.registrations";
+        let running = self.running()?;
+        let scope = running
+            .bridge
+            .bind(py)
+            .getattr("generation_tasks")?
+            .getattr("scope")?
+            .call_method0("get")?
+            .extract::<Option<u64>>()?
+            .filter(|id| running.tasks.contains_key(id));
         if !action.op.starts_with("pagermaid.") {
-            let running = self.running()?;
-            let scope = running
-                .bridge
-                .bind(py)
-                .getattr("generation_tasks")?
-                .getattr("scope")?
-                .call_method0("get")?
-                .extract::<Option<u64>>()?;
             let packet = scope.and_then(|id| running.packets.get(&id).copied());
             if let Some(extra) = action.extra.as_object_mut() {
                 extra.remove("_generation_packet");
@@ -432,8 +446,11 @@ impl Wire {
                 }
             }
         }
-        self.output
-            .emit(json!({"type":"rpc","id":id,"action":action}))?;
+        let mut frame = json!({"type":"rpc","id":id,"action":action});
+        if let Some(callback) = scope {
+            frame["callback_id"] = callback.into();
+        }
+        self.output.emit(frame)?;
         self.running()?.pending.insert(
             id,
             Pending {
@@ -528,7 +545,7 @@ impl Wire {
         code: Option<String>,
         event: Event,
         matched: Option<(String, String)>,
-        packet_id: Option<u64>,
+        (packet_id, observed): (Option<u64>, bool),
     ) -> PyResult<()> {
         let py = slf.py();
         let mut wire = slf.borrow_mut();
@@ -549,6 +566,7 @@ impl Wire {
             Update {
                 model: event,
                 key,
+                observed,
                 matched,
             },
         )?;
@@ -1057,6 +1075,7 @@ impl Wire {
         let event_loop = event_loop.unbind();
         ready["type"] = "ready".into();
         ready["reload_hooks"] = true.into();
+        ready["cancel_callback_v1"] = true.into();
         ready["plugin_unload_v1"] = true.into();
         ready["plugin_reconcile_v1"] = true.into();
         ready["plugin_reconcile_all_v1"] = true.into();
@@ -1099,6 +1118,20 @@ impl Wire {
             Request::PluginReconcileAll { id, token } => {
                 (id, Self::plugin_reconcile_all(slf, id, token))
             }
+            Request::CancelCallback { id } => {
+                // Completion may already be on the pipe. Never emit an
+                // additional response: completed() owns the terminal receipt.
+                let task = slf
+                    .borrow()
+                    .running
+                    .as_ref()
+                    .and_then(|running| running.tasks.get(&id))
+                    .map(|task| task.clone_ref(slf.py()));
+                if let Some(task) = task {
+                    task.call_method0(slf.py(), "cancel")?;
+                }
+                return Ok(());
+            }
             Request::Ping { id } => {
                 return slf
                     .borrow()
@@ -1107,6 +1140,7 @@ impl Wire {
             }
             Request::Dispatch {
                 id,
+                observed,
                 plugin,
                 handler,
                 event,
@@ -1126,7 +1160,7 @@ impl Wire {
                         None,
                         event,
                         matched_prefix.zip(matched_command),
-                        packet_id,
+                        (packet_id, observed),
                     )
                 };
                 (id, result)
@@ -1156,7 +1190,15 @@ impl Wire {
                 code,
             } => (
                 id,
-                Self::schedule(slf, id, None, Some(code), event, None, Some(packet_id)),
+                Self::schedule(
+                    slf,
+                    id,
+                    None,
+                    Some(code),
+                    event,
+                    None,
+                    (Some(packet_id), false),
+                ),
             ),
             Request::Observe {
                 id,
@@ -1164,7 +1206,7 @@ impl Wire {
                 packet_id,
             } => (
                 id,
-                Self::schedule(slf, id, None, None, event, None, packet_id),
+                Self::schedule(slf, id, None, None, event, None, (packet_id, false)),
             ),
             Request::RpcResult { id, body } => return slf.borrow_mut().reply(slf.py(), id, body),
         };
@@ -1184,7 +1226,14 @@ impl Wire {
         running.task_owners.remove(&id);
         running.scopes.remove(&id);
         running.packets.remove(&id);
-        // Always retrieve the exception, including while draining cancelled tasks.
+        if task.call_method0("cancelled")?.is_truthy()? {
+            if !running.shutting_down {
+                self.output
+                    .emit(json!({"type":"error","id":id,"error":"callback cancelled"}))?;
+            }
+            return Ok(());
+        }
+        // Retrieve exceptions even when the generation is shutting down.
         let result = task
             .call_method0("result")
             .and_then(|value| completion(&value));
@@ -1541,7 +1590,7 @@ impl Wire {
         let views = match self.views.iter().position(|item| item.0 == key) {
             Some(index) => self.views.remove(index).unwrap().1,
             None => {
-                if self.views.len() == 32 {
+                if self.views.len() == self.view_capacity {
                     self.views.pop_front();
                 }
                 PyDict::new(py).unbind()
@@ -1554,6 +1603,11 @@ impl Wire {
     /// Start at most one conversation notification for an incoming update,
     /// including when observe and multiple handler frames arrive together.
     fn observer(&mut self, py: Python<'_>, event: Py<Update>) -> PyResult<Option<Py<PyAny>>> {
+        // Queueing can outlive the SDK view cache. A second notification
+        // could otherwise satisfy a later waiter with the same reply.
+        if event.borrow(py).observed {
+            return Ok(None);
+        }
         let views = self.views(py, &event.borrow(py))?;
         if let Some(existing) = views.bind(py).get_item("observer")? {
             return Ok((!existing.is_none()).then(|| existing.unbind()));

@@ -50,6 +50,8 @@ export PYTHONHOME="$(python3.10 -I -c 'import sys; print(sys.base_prefix)')"
 
 新实例使用 `config.gen.yml` 生成 `data/config.yml`。首次启动以后直接编辑实例配置。升级保留现有文件，旧插件仍可读取原来的扩展字段。`-lang` 切换内置命令和 Python SDK 的语言，不会重新导入插件。插件在模块导入时生成的固定文本需要手动 `-reload` 才会更新。
 
+`data/config.yml` 中的 `health.worker_concurrency` 控制同时处理的消息数，取值为 1 到 256，默认 64，重启后生效。Pyro 和 Modify 插件共用回调名额。默认给自己发出的消息和以 `/` 开头的消息预留 8 个名额。主程序最多排队 256 条消息，排队期间仍可通知等待回复的会话。工作器的回调和会话通知各有独立的并发上限，健康信息中的 `legacy_worker` 分别显示占用和等待数量。
+
 启用 `log: true` 后，`-log` 和 `-uslog` 会将指定的文本或回复的消息发到 `log_chatid`。可填 `me`、数字会话 ID 或 `@用户名`。环境变量 `PGM_LOG`、`PGM_LOG_ID` 优先。升级前请核对旧配置中的日志目标。`-send_log` 只在本人收藏夹中使用，包含最近的运行日志和异常堆栈，最多 16 MiB。常见凭据赋值会被遮盖，转发前仍需检查日志中的敏感信息。
 
 ### 聊天备份与恢复

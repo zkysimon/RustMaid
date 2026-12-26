@@ -105,8 +105,8 @@ class Modify(Managed, TelegramClient):
 
 
 class GenerationExecutor(concurrent.futures.ThreadPoolExecutor):
-    def __init__(self, scope):
-        super().__init__(thread_name_prefix="pagermaid-generation")
+    def __init__(self, scope, workers=None):
+        super().__init__(max_workers=workers, thread_name_prefix="pagermaid-generation")
         self.scope = scope
         self.pending = {}
         self.pending_lock = threading.Lock()
@@ -123,10 +123,12 @@ class GenerationExecutor(concurrent.futures.ThreadPoolExecutor):
         task.add_done_callback(forget)
         return task
 
-    async def drain_background(self, live_scopes):
+    async def drain(self, selected):
         with self.pending_lock:
             pending = [future for future, scope in self.pending.items()
-                       if scope not in live_scopes]
+                       if selected(scope)]
+        for future in pending:
+            future.cancel()
         if pending:
             # Shield the actual concurrent future. A cancelled to_thread
             # wrapper has no authority to claim the underlying thread ended.
@@ -180,16 +182,26 @@ class GenerationTasks:
             task.add_done_callback(cleanup)
         return task
 
-    async def drain_background(self, live_scopes):
+    async def drain(self, selected):
         current = asyncio.current_task()
         tasks = [task for task in asyncio.all_tasks(self.loop)
                  if task is not current and task is not self.root_task
-                 and self.scopes.get(task) not in live_scopes]
+                 and selected(self.scopes.get(task))]
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        await self.executor.drain_background(live_scopes)
+        await asyncio.gather(self.executor.drain(selected), self.handlers.drain(selected))
+
+    async def run_callback(self, callback):
+        try:
+            return await callback
+        except asyncio.CancelledError:
+            # Keep the request active until its children and running threads
+            # have stopped. A stuck thread is handled by the parent's deadline.
+            request = self.scope.get()
+            await self.drain(lambda scope: scope == request)
+            raise
 
     def close(self):
         self.loop.set_task_factory(self.previous_factory)
@@ -199,7 +211,8 @@ class GenerationTasks:
 class Bridge:
     async def retire(self, runtime):
         await runtime.reload_retire()
-        await self.generation_tasks.drain_background(set(self.wire.live_task_scopes()))
+        live = set(self.wire.live_task_scopes())
+        await self.generation_tasks.drain(lambda scope: scope not in live)
 
     async def load(self, dialect, event):
         packet, operations, identity = self.wire.load(getattr(self, dialect), dialect, event)
@@ -229,7 +242,7 @@ class Bridge:
         if self.starting is not None:
             await asyncio.shield(self.starting)
         message = await self.event("pyro", event)
-        return {"evaluation": await evaluate(code, message, self.pyro)}
+        return {"evaluation": await self.generation_tasks.run_callback(evaluate(code, message, self.pyro))}
 
     async def dispatch(self, runtime, dialect, kind, plugin, handler, event):
         if self.starting is not None:
@@ -237,13 +250,19 @@ class Bridge:
         await self.observe(event)
         if (view := await self.event(dialect, event, kind)) is None:
             return "skipped"
-        return await self.wire.invoke(runtime, plugin, handler, view, event)
+        return await self.generation_tasks.run_callback(
+            self.wire.invoke(runtime, plugin, handler, view, event))
 
 
 async def serve(wire):
     bridge = Bridge()
     bridge.generation_tasks = GenerationTasks()
     wire.configure(bridge, Pyro, Modify)
+    # Pyrogram submits synchronous handlers to its own pool, independently of
+    # asyncio.to_thread. Track both pools without changing Pyrogram's size.
+    bridge.pyro.executor.shutdown(wait=False)
+    bridge.pyro.executor = bridge.generation_tasks.handlers = GenerationExecutor(
+        bridge.generation_tasks.scope, bridge.pyro.workers)
     await bridge.pyro.storage.open()
     # The SDK seeds DC 2. Zero denotes the Rust account's home DC until metadata arrives.
     await bridge.pyro.storage.dc_id(0)

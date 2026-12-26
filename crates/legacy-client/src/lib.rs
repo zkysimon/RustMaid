@@ -2,10 +2,9 @@
 //!
 //! Clones share one logical generation. Negotiated generations can share an
 //! interpreter process while retaining independent registries and RPC endpoints.
-//! A submitted handler can finish and make RPCs after its caller drops the
-//! dispatch future. Each connection writes a request at most
-//! once and never replays work. A timeout on a submitted dispatch retires the
-//! worker because the protocol cannot cancel or confirm its effects.
+//! Callbacks and observation have independent, bounded admission. A submitted
+//! handler is never replayed. New workers can cancel a single task and return
+//! its terminal receipt. Older or unresponsive workers retain process recovery.
 
 mod generations;
 mod session;
@@ -19,7 +18,10 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 
 use pagermaid_model::{Action, Event};
@@ -28,10 +30,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::process::Command;
-use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Notify, Semaphore};
 use tokio::time::Instant;
 
-const MAX_DISPATCHES: usize = 32;
+use pagermaid_model::worker::MAX_PENDING_RPCS;
+pub use pagermaid_model::worker::{DEFAULT_CONCURRENCY, MAX_CONCURRENCY};
 const MAX_HEARTBEATS: usize = 1;
 const MAX_LIFECYCLES: usize = 1;
 const MAX_RPCS: usize = 16;
@@ -139,9 +142,50 @@ pub struct LegacyClient {
     generation: Option<Arc<generations::Generation>>,
 }
 
+/// Identifies one update across observation and its routed callbacks.
+#[derive(Clone, Copy)]
+pub struct Packet {
+    pub id: u64,
+    /// The parent already completed notification while this update was queued.
+    pub observed: bool,
+}
+
+impl From<u64> for Packet {
+    fn from(id: u64) -> Self {
+        Self {
+            id,
+            observed: false,
+        }
+    }
+}
+
 struct Capacity {
     slots: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
+    waiting: AtomicUsize,
+}
+
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct CallbackWait<'a> {
+    response: oneshot::Receiver<Result<DispatchResult, ClientError>>,
+    wake: &'a Notify,
+}
+
+impl Drop for CallbackWait<'_> {
+    fn drop(&mut self) {
+        if !self.response.is_terminated() {
+            // Close first so the session can see which caller disappeared.
+            self.response.close();
+            self.wake.notify_one();
+        }
+    }
 }
 
 impl Capacity {
@@ -149,6 +193,7 @@ impl Capacity {
         Self {
             slots: Arc::new(Semaphore::new(slots)),
             bytes: Arc::new(Semaphore::new(bytes)),
+            waiting: AtomicUsize::new(0),
         }
     }
 }
@@ -156,6 +201,7 @@ impl Capacity {
 #[derive(Clone, Copy)]
 pub(crate) enum RequestTiming {
     Callback(Option<Instant>),
+    Observe(Option<Instant>),
     Heartbeat(Duration),
     Lifecycle,
     Generation { deadline: Instant, opening: bool },
@@ -190,7 +236,10 @@ struct Client {
     requests: mpsc::Sender<session::Request>,
     stop: watch::Sender<bool>,
     exit: watch::Receiver<Option<session::Exit>>,
+    concurrency: usize,
     callbacks: Capacity,
+    observers: Capacity,
+    cancelled: Arc<Notify>,
     heartbeats: Capacity,
     lifecycle: Lifecycle,
     next_id: Mutex<u64>,
@@ -250,7 +299,36 @@ impl LegacyClient {
         F: Fn(Action) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Value, String>> + Send + 'static,
     {
+        Self::start_with_concurrency(
+            program,
+            root,
+            timeouts,
+            startup,
+            DEFAULT_CONCURRENCY,
+            invoke,
+        )
+        .await
+    }
+
+    pub async fn start_with_concurrency<F, Fut>(
+        program: impl AsRef<OsStr>,
+        root: impl AsRef<Path>,
+        timeouts: Timeouts,
+        startup: WorkerStartup,
+        concurrency: usize,
+        invoke: F,
+    ) -> Result<Self, ClientError>
+    where
+        F: Fn(Action) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        if !(1..=MAX_CONCURRENCY).contains(&concurrency) {
+            return Err(ClientError::Launch(format!(
+                "worker concurrency must be 1..={MAX_CONCURRENCY}"
+            )));
+        }
         let mut command = Command::new(program);
+        command.env("RUSTMAID_WORKER_CONCURRENCY", concurrency.to_string());
         // Keep PROGRAM --root ROOT compatible with workers using the original handshake.
         const STAGED: &str = "PAGERMAID_LEGACY_STAGED_RELOAD";
         match startup {
@@ -272,14 +350,25 @@ impl LegacyClient {
             .spawn()
             .map_err(|error| ClientError::Launch(error.to_string()))?;
 
-        let (requests, receiver) = mpsc::channel(MAX_DISPATCHES + MAX_HEARTBEATS + MAX_LIFECYCLES);
+        // Include all independently reserved slots, even during overlapping
+        // generations. Normal traffic cannot consume the heartbeat's place.
+        let (requests, receiver) = mpsc::channel(
+            2 * concurrency + MAX_HEARTBEATS + generations::LIMIT * (MAX_LIFECYCLES + 2),
+        );
         let (stop, stopping) = watch::channel(false);
         let (finished, exit) = watch::channel(None);
         let staged = matches!(startup, WorkerStartup::StagedReload);
         let (ready, startup) = oneshot::channel();
         let invoke: Invoker = Arc::new(move |action| Box::pin(invoke(action)));
         let endpoints = Endpoints::default();
-        let worker = session::Worker::new(receiver, invoke.clone(), endpoints.clone(), timeouts);
+        let cancelled = Arc::new(Notify::new());
+        let worker = session::Worker::new(
+            receiver,
+            invoke.clone(),
+            endpoints.clone(),
+            timeouts,
+            cancelled.clone(),
+        );
 
         // Dropping the startup future also drops the last stop sender. The
         // supervisor owns the process until it has been stopped and reaped.
@@ -294,7 +383,10 @@ impl LegacyClient {
                 requests,
                 stop,
                 exit,
-                callbacks: Capacity::new(MAX_DISPATCHES, QUEUED_BYTES),
+                concurrency,
+                callbacks: Capacity::new(concurrency, QUEUED_BYTES),
+                observers: Capacity::new(concurrency, QUEUED_BYTES),
+                cancelled,
                 // Keep room for two generation-tagged pings during a flush.
                 heartbeats: Capacity::new(MAX_HEARTBEATS, 256),
                 lifecycle: Lifecycle::default(),
@@ -360,7 +452,23 @@ impl LegacyClient {
             || self.generation.as_ref().is_some_and(|g| *g.stop.borrow())
     }
 
-    /// Queue one invocation. Busy means the frame was never submitted.
+    /// Snapshot of process-wide handler and conversation pressure.
+    pub fn load(&self) -> Value {
+        let status = |capacity: &Capacity, limit: usize| {
+            serde_json::json!({
+                "limit": limit,
+                "in_flight": limit - capacity.slots.available_permits(),
+                "waiting": capacity.waiting.load(Ordering::Relaxed),
+                "queued_bytes": QUEUED_BYTES - capacity.bytes.available_permits(),
+            })
+        };
+        serde_json::json!({
+            "callbacks": status(&self.process.callbacks, self.process.concurrency),
+            "observations": status(&self.process.observers, self.process.concurrency),
+        })
+    }
+
+    /// Queue one invocation. The callback budget includes admission time.
     /// A transport failure or timeout can leave its remote outcome unknown.
     pub async fn dispatch(
         &self,
@@ -427,7 +535,7 @@ impl LegacyClient {
         event: &Event,
         matched_prefix: Option<&str>,
         matched_command: Option<&str>,
-        packet_id: u64,
+        packet: impl Into<Packet>,
         budget: Option<Duration>,
     ) -> Result<DispatchResult, ClientError> {
         self.dispatch_with_packet(
@@ -435,7 +543,7 @@ impl LegacyClient {
             handler,
             event,
             (matched_prefix, matched_command),
-            Some(packet_id),
+            Some(packet.into()),
             budget,
         )
         .await
@@ -447,7 +555,7 @@ impl LegacyClient {
         handler: &str,
         event: &Event,
         matched: (Option<&str>, Option<&str>),
-        packet_id: Option<u64>,
+        packet: Option<Packet>,
         budget: Option<Duration>,
     ) -> Result<DispatchResult, ClientError> {
         let (matched_prefix, matched_command) = matched;
@@ -459,7 +567,8 @@ impl LegacyClient {
         self.request(RequestTiming::callback(budget), |id| {
             wire::Outgoing::Dispatch {
                 id,
-                packet_id,
+                packet_id: packet.map(|p| p.id),
+                observed: packet.is_some_and(|p| p.observed),
                 plugin,
                 handler,
                 event,
@@ -522,7 +631,7 @@ impl LegacyClient {
         packet_id: Option<u64>,
     ) -> Result<DispatchResult, ClientError> {
         self.request(
-            RequestTiming::callback(Some(self.process.timeouts.dispatch)),
+            RequestTiming::Observe(Instant::now().checked_add(self.process.timeouts.dispatch)),
             |id| wire::Outgoing::Observe {
                 id,
                 packet_id,
@@ -807,12 +916,73 @@ impl LegacyClient {
         }
         let capacity = match timing {
             RequestTiming::Callback(_) => &client.callbacks,
+            RequestTiming::Observe(_) => &client.observers,
             RequestTiming::Heartbeat(_) => &client.heartbeats,
             RequestTiming::Generation { .. } => &client.control,
             RequestTiming::Lifecycle
             | RequestTiming::PluginUnload(_)
             | RequestTiming::PluginReconcile(_, _) => &self.lifecycle().capacity,
         };
+        if let RequestTiming::Callback(deadline) | RequestTiming::Observe(deadline) = timing {
+            let generation = self.generation.as_ref().map(|g| g.id);
+            let mut stop = self
+                .generation
+                .as_ref()
+                .map_or(&client.stop, |g| &g.stop)
+                .subscribe();
+            let (reply, response) = oneshot::channel();
+            let admit = async {
+                capacity.waiting.fetch_add(1, Ordering::Relaxed);
+                let waiting = Waiting(&capacity.waiting);
+                let slot = capacity
+                    .slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ClientError::Closed)?;
+                drop(waiting);
+                let id = self.next_id()?;
+                let frame = wire::Frame::queued(&message(id), generation, &capacity.bytes).await?;
+                let room = client
+                    .requests
+                    .reserve()
+                    .await
+                    .map_err(|_| ClientError::Closed)?;
+                if self.is_closed() {
+                    return Err(ClientError::Closed);
+                }
+                if deadline.is_some_and(|end| end <= Instant::now()) {
+                    return Err(ClientError::Timeout("dispatch queue"));
+                }
+                room.send(session::Request {
+                    generation,
+                    id,
+                    frame,
+                    reply,
+                    timing,
+                    slot,
+                    cancellable: self.startup().cancel_callback_v1,
+                });
+                Ok(())
+            };
+            // Admission is cancellable before any bytes reach the session.
+            // Never retry a frame which may already have performed a side effect.
+            tokio::select! {
+                biased;
+                _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => return Err(ClientError::Closed),
+                _ = client.requests.closed() => return Err(self.exit().await?.cause),
+                _ = session::wait_until(deadline) => return Err(ClientError::Timeout("dispatch queue")),
+                result = admit => result?,
+            }
+            let mut wait = CallbackWait {
+                response,
+                wake: &client.cancelled,
+            };
+            return match (&mut wait.response).await {
+                Ok(result) => result,
+                Err(_) => Err(self.exit().await?.cause),
+            };
+        }
         let slot = capacity
             .slots
             .clone()
@@ -829,6 +999,7 @@ impl LegacyClient {
             reply,
             timing,
             slot,
+            cancellable: false,
         };
         if let RequestTiming::Generation { deadline, .. } = timing {
             tokio::time::timeout_at(deadline, client.requests.send(request))

@@ -41,7 +41,7 @@ impl Wire {
             let replies = wire.sync_replies.clone();
             {
                 let mut pending = replies.lock().unwrap_or_else(|e| e.into_inner());
-                if pending.len() + count >= 16 {
+                if pending.len() + count >= pagermaid_model::worker::MAX_PENDING_RPCS {
                     return Err(PyRuntimeError::new_err("too many outstanding RPCs"));
                 }
                 pending.insert(id, send);

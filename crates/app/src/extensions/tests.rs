@@ -34,6 +34,7 @@ async fn old_component_directory_and_checkpoint_are_ignored_and_preserved() -> R
             mode,
             WorkerStartup::Initial,
             None,
+            pagermaid_legacy_client::DEFAULT_CONCURRENCY,
         )
         .await?;
         assert!(runtime.registrations().is_empty() && runtime.issues().is_empty());
@@ -117,7 +118,7 @@ bot.on_message(group=1)(record)
         extensions.observe_packet(&event, packet_id).await?;
         for handler in &handlers {
             extensions
-                .invoke_packet(handler, &event, "", packet_id)
+                .invoke_packet(handler, &event, false, packet_id)
                 .await?;
         }
     }
@@ -181,10 +182,10 @@ async def passive(client, message):
                 .context("missing test handler")
         };
         extensions
-            .invoke_packet(handler(unlimited_command)?, &event, "", 1)
+            .invoke_packet(handler(unlimited_command)?, &event, false, 1)
             .await?;
         let result = extensions
-            .invoke_packet(handler(!unlimited_command)?, &event, "", 2)
+            .invoke_packet(handler(!unlimited_command)?, &event, false, 2)
             .await;
         let error = result
             .err()
@@ -196,7 +197,15 @@ async def passive(client, message):
             ),
             "{error:#}"
         );
-        assert!(extensions.needs_restart());
+        assert!(!extensions.needs_restart());
+        extensions.check_health().await?;
+        extensions
+            .invoke_packet(handler(unlimited_command)?, &event, false, 3)
+            .await?;
+        assert_eq!(
+            extensions.python().unwrap().load()["callbacks"]["in_flight"],
+            0
+        );
         extensions.shutdown().await?;
     }
     Ok(())
@@ -324,7 +333,7 @@ async def last(context):
         let event = serde_json::from_value(json!({
             "id": id, "chat_id": -123, "sender_id": 42, "outgoing": true, "text": text
         }))?;
-        assert!(live.invoke_packet(row, &event, "", id).await?.stop);
+        assert!(live.invoke_packet(row, &event, false, id).await?.stop);
     }
     live.shutdown().await?;
     assert_eq!(
@@ -373,5 +382,17 @@ fn legacy_startup_issues_are_scoped_to_enabled_packages() -> Result<()> {
         .as_str()
         .unwrap()
         .contains("unknown or disabled plugin"));
+    Ok(())
+}
+
+#[test]
+fn process_concurrency_is_bounded_and_compatible_with_existing_configs() -> Result<()> {
+    assert_eq!(worker_concurrency(&json!({}))?, 64);
+    for value in [json!(1), json!(" 32 "), json!(96), json!(256)] {
+        assert!(worker_concurrency(&json!({"health":{"worker_concurrency":value}})).is_ok());
+    }
+    for value in [json!(0), json!(-1), json!(1.2), json!("bad"), json!(257)] {
+        assert!(worker_concurrency(&json!({"health":{"worker_concurrency":value}})).is_err());
+    }
     Ok(())
 }

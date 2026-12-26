@@ -9,15 +9,15 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 
 use crate::startup::Startup;
-use crate::wire::{Frame, Incoming, Reader};
+use crate::wire::{Frame, Incoming, Outgoing, Reader};
 use crate::{
     ClientError, DispatchResult, Endpoints, Invoker, ReconcileReceipt, RequestTiming, Timeouts,
-    MAX_DISPATCHES, MAX_RPCS, QUEUED_BYTES,
+    MAX_CONCURRENCY, MAX_PENDING_RPCS, MAX_RPCS, QUEUED_BYTES,
 };
 
 type Response = oneshot::Sender<Result<DispatchResult, ClientError>>;
 type Ready = oneshot::Sender<Result<Startup, ClientError>>;
-const MAX_WRITES: usize = MAX_DISPATCHES + 2 * MAX_RPCS;
+const MAX_RPC_WRITES: usize = 2 * MAX_PENDING_RPCS;
 const RPC_ID_WINDOW: usize = 1024;
 
 pub(crate) struct Request {
@@ -26,7 +26,15 @@ pub(crate) struct Request {
     pub frame: Frame,
     pub reply: Response,
     pub timing: RequestTiming,
+    pub cancellable: bool,
     pub slot: OwnedSemaphorePermit,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Cancellation {
+    Unsupported,
+    Available,
+    Requested,
 }
 
 struct Pending {
@@ -36,6 +44,8 @@ struct Pending {
     deadline: Option<Instant>,
     heartbeat_timeout: Option<Duration>,
     sent: bool,
+    cancellation: Cancellation,
+    rpc_cancel: Option<watch::Sender<bool>>,
     unload: bool,
     reconcile: Option<bool>,
     // Keep capacity charged until the child answers even if the caller goes away.
@@ -46,6 +56,7 @@ struct Pending {
 enum WriteKind {
     Callback(u64),
     Ping(u64),
+    Cancel,
     RpcReply,
 }
 
@@ -53,7 +64,7 @@ impl WriteKind {
     fn request_id(self) -> Option<u64> {
         match self {
             Self::Callback(id) | Self::Ping(id) => Some(id),
-            Self::RpcReply => None,
+            Self::RpcReply | Self::Cancel => None,
         }
     }
 }
@@ -75,6 +86,11 @@ pub(crate) struct Worker {
     requests: mpsc::Receiver<Request>,
     pending: HashMap<u64, Pending>,
     writes: VecDeque<Write>,
+    cancelled: Arc<tokio::sync::Notify>,
+    cancel_bytes: Arc<Semaphore>,
+    rpc_slots: Arc<Semaphore>,
+    framework_slots: Arc<Semaphore>,
+    rpc_bytes: Arc<Semaphore>,
     reply_bytes: Arc<Semaphore>,
     invoke: Invoker,
     endpoints: Endpoints,
@@ -93,6 +109,7 @@ impl Worker {
         invoke: Invoker,
         endpoints: Endpoints,
         timeouts: Timeouts,
+        cancelled: Arc<tokio::sync::Notify>,
     ) -> Self {
         Self {
             requests,
@@ -100,6 +117,11 @@ impl Worker {
             writes: VecDeque::new(),
             // Dispatch backpressure must leave room for replies to side effects
             // that the invoker has already performed.
+            cancelled,
+            cancel_bytes: Arc::new(Semaphore::new(MAX_CONCURRENCY * 2 * 128)),
+            rpc_slots: Arc::new(Semaphore::new(MAX_RPCS)),
+            framework_slots: Arc::new(Semaphore::new(4)),
+            rpc_bytes: Arc::new(Semaphore::new(QUEUED_BYTES)),
             reply_bytes: Arc::new(Semaphore::new(QUEUED_BYTES)),
             invoke,
             endpoints,
@@ -170,11 +192,14 @@ impl Worker {
         loop {
             let now = Instant::now();
             self.discard_unsent(now);
+            self.cancel_callbacks(now)?;
             let response_deadline = self
                 .pending
                 .values()
                 .filter_map(|entry| {
-                    let stage = if entry.heartbeat_timeout.is_some() {
+                    let stage = if entry.cancellation == Cancellation::Requested {
+                        "callback cancellation"
+                    } else if entry.heartbeat_timeout.is_some() {
                         "heartbeat"
                     } else {
                         "dispatch"
@@ -202,7 +227,8 @@ impl Worker {
             // read_until keeps its prefix and write reports each committed slice.
             // RPC/dispatch completions can interrupt either without losing bytes.
             tokio::select! {
-                message = output.read() => self.receive(message?)?,
+                _ = self.cancelled.notified() => {},
+                message = output.read() => self.receive(message?, output.last_size())?,
                 request = self.requests.recv() => match request {
                     Some(request) => self.accept(request),
                     None => return Ok(()),
@@ -229,6 +255,7 @@ impl Worker {
         }
         let (kind, deadline, heartbeat_timeout) = match request.timing {
             RequestTiming::Callback(deadline)
+            | RequestTiming::Observe(deadline)
             | RequestTiming::PluginUnload(deadline)
             | RequestTiming::PluginReconcile(deadline, _) => {
                 (WriteKind::Callback(request.id), deadline, None)
@@ -241,13 +268,6 @@ impl Worker {
             RequestTiming::Lifecycle => (WriteKind::Callback(request.id), None, None),
             RequestTiming::Heartbeat(timeout) => (WriteKind::Ping(request.id), None, Some(timeout)),
         };
-        if matches!(kind, WriteKind::Callback(_))
-            && !matches!(request.timing, RequestTiming::Generation { .. })
-            && self.regular_queue_full()
-        {
-            let _ = request.reply.send(Err(ClientError::Busy));
-            return;
-        }
         self.pending.insert(
             request.id,
             Pending {
@@ -260,6 +280,12 @@ impl Worker {
                 deadline,
                 heartbeat_timeout,
                 sent: false,
+                rpc_cancel: None,
+                cancellation: if request.cancellable {
+                    Cancellation::Available
+                } else {
+                    Cancellation::Unsupported
+                },
                 unload: matches!(request.timing, RequestTiming::PluginUnload(_)),
                 reconcile: match request.timing {
                     RequestTiming::PluginReconcile(_, commit) => Some(commit),
@@ -271,12 +297,34 @@ impl Worker {
         self.enqueue(request.frame, kind);
     }
 
-    fn regular_queue_full(&self) -> bool {
-        self.writes
-            .iter()
-            .filter(|write| !matches!(write.kind, WriteKind::Ping(_)))
-            .count()
-            >= MAX_WRITES
+    // The wire guarantees a single terminal result for every submitted
+    // callback. Keep its permit until that result, even after timeout/drop.
+    fn cancel_callbacks(&mut self, now: Instant) -> Result<(), ClientError> {
+        let mut cancels = Vec::new();
+        for (&id, pending) in &mut self.pending {
+            if pending.cancellation != Cancellation::Available
+                || !(pending.reply.is_closed() || pending.deadline.is_some_and(|end| end <= now))
+            {
+                continue;
+            }
+            // discard_unsent already removed untouched frames. Any partially
+            // written frame must finish before its cancellation can be sent.
+            let frame = Frame::encode(
+                &Outgoing::CancelCallback { id },
+                pending.generation,
+                &self.cancel_bytes,
+            )?;
+            pending.cancellation = Cancellation::Requested;
+            if let Some(cancel) = &pending.rpc_cancel {
+                cancel.send_replace(true);
+            }
+            pending.deadline = now.checked_add(self.timeouts.write);
+            cancels.push(frame);
+        }
+        for frame in cancels {
+            self.enqueue(frame, WriteKind::Cancel);
+        }
+        Ok(())
     }
 
     fn enqueue(&mut self, frame: Frame, kind: WriteKind) {
@@ -286,10 +334,18 @@ impl Worker {
             kind,
             deadline: Instant::now().checked_add(self.timeouts.write),
         };
-        if matches!(kind, WriteKind::Ping(_)) {
-            // A probe may pass queued frames. A partially written frame or a
-            // pending flush still owns the pipe until its bytes are committed.
-            let index = usize::from(self.writes.front().is_some_and(|front| front.offset > 0));
+        if !matches!(kind, WriteKind::Callback(_)) {
+            // Replies can unblock callbacks. Keep them ahead of queued work,
+            // without interrupting a partially written frame or its flush.
+            let mut index = usize::from(self.writes.front().is_some_and(|front| front.offset > 0));
+            if !matches!(kind, WriteKind::Ping(_)) {
+                index += self
+                    .writes
+                    .iter()
+                    .skip(index)
+                    .take_while(|w| !matches!(w.kind, WriteKind::Callback(_)))
+                    .count();
+            }
             self.writes.insert(index, write);
         } else {
             self.writes.push_back(write);
@@ -328,7 +384,7 @@ impl Worker {
         }
     }
 
-    fn receive(&mut self, message: Incoming) -> Result<(), ClientError> {
+    fn receive(&mut self, message: Incoming, size: usize) -> Result<(), ClientError> {
         match message {
             Incoming::GenerationExited { generation } => Err(ClientError::Transport(format!(
                 "plugin generation {generation} exited unexpectedly"
@@ -346,6 +402,7 @@ impl Worker {
             } => self.complete(id, generation, Err(ClientError::Remote(error))),
             Incoming::Rpc {
                 id,
+                callback_id,
                 generation,
                 action,
             } => {
@@ -357,11 +414,28 @@ impl Worker {
                 if self.rpc_ids.len() > RPC_ID_WINDOW {
                     self.retired_through = self.rpc_ids.pop_first();
                 }
-                if self.rpcs.len() >= MAX_RPCS {
-                    let result = Err("too many concurrent worker RPCs".into());
-                    let frame = Frame::rpc_reply(id, generation, result, &self.reply_bytes)?;
-                    return self.enqueue_rpc(frame);
+                let Ok(bytes) = self.rpc_bytes.clone().try_acquire_many_owned(size as u32) else {
+                    return self.reject_rpc(id, generation, "worker RPC byte budget exhausted");
+                };
+                if self.rpcs.len() >= MAX_PENDING_RPCS {
+                    return self.reject_rpc(id, generation, "worker RPC queue full");
                 }
+                let cancel = if let Some(entry) = callback_id
+                    .and_then(|id| self.pending.get_mut(&id))
+                    .filter(|entry| entry.generation == generation)
+                {
+                    if entry.cancellation == Cancellation::Requested {
+                        return self.reject_rpc(id, generation, "worker callback cancelled");
+                    }
+                    Some(
+                        entry
+                            .rpc_cancel
+                            .get_or_insert_with(|| watch::channel(false).0)
+                            .subscribe(),
+                    )
+                } else {
+                    None
+                };
                 let invoke = match (self.hosted, generation) {
                     (false, None) => self.invoke.clone(),
                     (true, Some(generation)) => self
@@ -375,17 +449,48 @@ impl Worker {
                         })?,
                     _ => return Err(ClientError::Protocol("unexpected RPC generation".into())),
                 };
-                let limit = self.timeouts.rpc;
+                // Wait outside the pipe reader. An SDK request must never stop
+                // us receiving the results that release other callbacks.
+                let slots = if action.op.starts_with("pagermaid.") {
+                    self.framework_slots.clone()
+                } else {
+                    self.rpc_slots.clone()
+                };
+                let deadline = Instant::now() + self.timeouts.rpc;
                 let budget = self.reply_bytes.clone();
                 self.rpcs.spawn(async move {
-                    let result = timeout(limit, invoke(action))
+                    let call = async {
+                        let _slot = tokio::select! {
+                            biased;
+                            _ = cancelled_rpc(cancel) => return Err("worker callback cancelled before RPC".into()),
+                            result = slots.acquire_owned() => result.map_err(|_| "worker RPC closed".to_owned())?,
+                        };
+                        if Instant::now() >= deadline {
+                            return Err("worker RPC timed out before execution".into());
+                        }
+                        // Once submitted, an operation can have side effects.
+                        // Finish it once, including if the Python caller leaves.
+                        invoke(action).await
+                    };
+                    let result = tokio::time::timeout_at(deadline, call)
                         .await
                         .unwrap_or_else(|_| Err("worker RPC timed out; outcome unknown".into()));
+                    drop(bytes);
                     Frame::rpc_reply(id, generation, result, &budget)
                 });
                 Ok(())
             }
         }
+    }
+
+    fn reject_rpc(
+        &mut self,
+        id: u64,
+        generation: Option<u64>,
+        reason: &str,
+    ) -> Result<(), ClientError> {
+        let frame = Frame::rpc_reply(id, generation, Err(reason.into()), &self.reply_bytes)?;
+        self.enqueue_rpc(frame)
     }
 
     fn complete(
@@ -455,12 +560,23 @@ impl Worker {
         let pending = self.pending.remove(&id).expect("matched request");
         // The next probe can be issued as soon as this reply wakes its caller.
         drop(pending.slot);
+        let result = if pending.cancellation == Cancellation::Requested {
+            Err(ClientError::Timeout("dispatch"))
+        } else {
+            result
+        };
         let _ = pending.reply.send(result);
         Ok(())
     }
 
     fn enqueue_rpc(&mut self, frame: Frame) -> Result<(), ClientError> {
-        if self.regular_queue_full() {
+        if self
+            .writes
+            .iter()
+            .filter(|w| matches!(w.kind, WriteKind::RpcReply))
+            .count()
+            >= MAX_RPC_WRITES
+        {
             return Err(ClientError::Transport(
                 "worker is not draining RPC replies".into(),
             ));
@@ -468,6 +584,16 @@ impl Worker {
         self.enqueue(frame, WriteKind::RpcReply);
         Ok(())
     }
+}
+
+async fn cancelled_rpc(cancel: Option<watch::Receiver<bool>>) {
+    if let Some(mut cancel) = cancel {
+        if cancel.wait_for(|cancelled| *cancelled).await.is_ok() {
+            return;
+        }
+    }
+    // A normal callback completion may leave intentional background work.
+    std::future::pending().await
 }
 
 enum WriteProgress {
@@ -489,7 +615,7 @@ async fn write_step(input: &mut ChildStdin, chunk: &[u8]) -> Result<WriteProgres
     }
 }
 
-async fn wait_until(deadline: Option<Instant>) {
+pub(crate) async fn wait_until(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => sleep_until(deadline).await,
         None => std::future::pending().await,

@@ -41,6 +41,8 @@ pub(crate) struct Startup {
     #[serde(default)]
     pub generation_host_v1: bool,
     #[serde(default)]
+    pub cancel_callback_v1: bool,
+    #[serde(default)]
     pub plugin_unload_v1: bool,
     #[serde(default)]
     pub plugin_reconcile_v1: bool,

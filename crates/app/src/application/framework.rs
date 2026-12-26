@@ -26,6 +26,7 @@ use crate::{
 type Packet = (Arc<Event>, Arc<Generation>);
 struct Entry {
     packet: Packet,
+    retired_observer: bool,
     system: Option<Arc<super::system::PacketState>>,
     package: Option<Arc<super::apt::PacketState>>,
     backup: Option<Arc<super::backup::Packet>>,
@@ -45,6 +46,15 @@ impl Deliveries {
         event: Arc<Event>,
         generation: Arc<Generation>,
     ) -> Result<Delivery<'_>> {
+        self.pin_delivery(event, generation, None)
+    }
+
+    pub(super) fn pin_delivery(
+        &self,
+        event: Arc<Event>,
+        generation: Arc<Generation>,
+        observed_id: Option<u64>,
+    ) -> Result<Delivery<'_>> {
         ensure!(
             generation.extensions.admitting()
                 || generation
@@ -53,7 +63,7 @@ impl Deliveries {
                     .all(|row| row["dialect"] == "pm"),
             "plugin generation retired"
         );
-        self.pin_inner(event, generation)
+        self.pin_inner(event, generation, observed_id, false)
     }
 
     pub(super) fn pin_retired_observer(
@@ -61,28 +71,50 @@ impl Deliveries {
         event: Arc<Event>,
         generation: Arc<Generation>,
     ) -> Result<Delivery<'_>> {
-        ensure!(
-            !generation.extensions.admitting() && *generation.active_packets.borrow() != 0,
-            "no retained callback waiting for observation"
-        );
-        self.pin_inner(event, generation)
+        self.pin_inner(event, generation, None, true)
     }
 
-    fn pin_inner(&self, event: Arc<Event>, generation: Arc<Generation>) -> Result<Delivery<'_>> {
-        let prev = self
-            .next
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-            .map_err(|_| anyhow!("packet identifier space exhausted"))?;
-        let id = prev + 1;
+    fn pin_inner(
+        &self,
+        event: Arc<Event>,
+        generation: Arc<Generation>,
+        observed_id: Option<u64>,
+        retired_observer: bool,
+    ) -> Result<Delivery<'_>> {
+        let id = match observed_id {
+            Some(id) => id,
+            None => {
+                self.next
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+                    .map_err(|_| anyhow!("packet identifier space exhausted"))?
+                    + 1
+            }
+        };
         let mut active = self
             .active
             .lock()
             .map_err(|_| anyhow!("packet registry poisoned"))?;
+        if retired_observer {
+            // Check under the same lock as Delivery::drop. Overlapping
+            // notifications alone must never keep a retired generation alive.
+            ensure!(
+                !generation.extensions.admitting()
+                    && active.values().any(|entry| {
+                        !entry.retired_observer
+                            && Arc::ptr_eq(
+                                &entry.packet.1.worker_updates,
+                                &generation.worker_updates,
+                            )
+                    }),
+                "no retained callback waiting for observation"
+            );
+        }
         generation.active_packets.send_modify(|count| *count += 1);
         active.insert(
             id,
             Entry {
                 packet: (event, generation),
+                retired_observer,
                 system: None,
                 package: None,
                 backup: None,
@@ -469,6 +501,7 @@ impl Transport for WorkerEndpoint {
             runtime: &runtime,
             generation: &generation,
             packet_id,
+            observed: false,
         };
         let mut bound = reg.clone();
         bound["matched_prefix"] = prefix.into();

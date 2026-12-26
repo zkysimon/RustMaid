@@ -137,7 +137,13 @@ impl Session {
         target: u64,
         staged: bool,
     ) -> PyResult<Self> {
-        let (tx, rx) = mpsc::sync_channel(64);
+        // Allow an entire dispatch and observation wave plus their cancels,
+        // RPC results and control traffic to reach the generation reader.
+        let (tx, rx) = mpsc::sync_channel(
+            4 * pagermaid_model::worker::MAX_CONCURRENCY
+                + pagermaid_model::worker::MAX_PENDING_RPCS
+                + 4,
+        );
         let ready = Arc::new(AtomicBool::new(false));
         let closing = Arc::new(AtomicBool::new(false));
         let stopping = closing.clone();
@@ -205,7 +211,7 @@ pub(crate) fn serve(root: PathBuf, input: File, output: &Output, serve: Py<PyAny
         let header: Header = serde_json::from_slice(&line).map_err(invalid)?;
         let id = header.id;
         if let Some(gen) = header.generation {
-            let reply = header.kind == "rpc_result";
+            let reply = matches!(header.kind, "rpc_result" | "cancel_callback");
             if live
                 .get(&gen)
                 .is_some_and(|session| session.input.send(line).is_ok())

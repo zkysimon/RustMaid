@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pagermaid_legacy_client::{
-    ClientError, LegacyClient, Propagation, ReloadPhase, StartupIssue, Timeouts,
+    ClientError, LegacyClient, Propagation, ReloadPhase, StartupIssue, Timeouts, WorkerStartup,
 };
 use pagermaid_model::{Action, Event};
 use serde_json::{json, Value};
@@ -91,9 +91,12 @@ fn main() {
             .await;
             case("long commands answer the watchdog", responsive_commands()).await;
             case("heartbeat behind a partial pipe write", queued_heartbeat()).await;
+            case("burst admission, observation and cancellation", burst()).await;
             case("heartbeat with all callback slots occupied", saturation()).await;
             case("missed heartbeat reaps the generation", frozen_worker()).await;
             case("RPC capacity", rpc_capacity()).await;
+            case("cancel only unstarted RPCs", cancel_queued_rpcs()).await;
+            case("callback cancellation receipts", cancellation_receipts()).await;
             case("deadlines and protocol failures", deadlines_and_failures()).await;
             case(
                 "shutdown and cancelled startup",
@@ -925,9 +928,83 @@ async fn frozen_worker() {
     }
 }
 
+async fn limited(root: &TempDir, concurrency: usize) -> LegacyClient {
+    LegacyClient::start_with_concurrency(
+        env::current_exe().unwrap(),
+        root.path(),
+        limits(),
+        WorkerStartup::Initial,
+        concurrency,
+        unused,
+    )
+    .await
+    .unwrap()
+}
+
+async fn waiting(client: &LegacyClient, count: usize) {
+    timeout(Duration::from_secs(3), async {
+        while client.load()["callbacks"]["waiting"] != count {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expected queued callbacks");
+}
+
+async fn burst() {
+    let root = root("burst");
+    let client = limited(&root, 32).await;
+    let held: Vec<_> = (1..=32).map(|id| command(&client, id, None)).collect();
+    marker(root.path(), "full").await;
+    // Start all 96 calls while the first wave is waiting on a conversation.
+    let mut calls = Vec::new();
+    for id in 33..=128 {
+        let copy = client.clone();
+        calls.push(tokio::spawn(async move {
+            let name = format!("plugin{}", id % 5);
+            copy.dispatch_packet(&name, "burst", &event(id), None, None, id as u64)
+                .await
+        }));
+    }
+    waiting(&client, 96).await;
+    assert_eq!(
+        calls.iter().filter(|call| call.is_finished()).count(),
+        0,
+        "callbacks rejected before a slot was available"
+    );
+    let queued = command(&client, 201, Some(Duration::from_millis(100)));
+    assert_eq!(
+        queued.await.unwrap(),
+        Err(ClientError::Timeout("dispatch queue"))
+    );
+    let abandoned = command(&client, 202, None);
+    waiting(&client, 97).await;
+    abandoned.abort();
+    assert!(abandoned.await.unwrap_err().is_cancelled());
+    // This observation is itself the signal to finish the first 32 tasks.
+    timeout(
+        Duration::from_secs(2),
+        client.observe_packet(&event(130), 130),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for call in held.into_iter().chain(calls) {
+        call.await.unwrap().unwrap();
+    }
+    assert_eq!(client.load()["callbacks"]["waiting"], 0);
+    assert_eq!(client.load()["callbacks"]["in_flight"], 0);
+    assert_eq!(client.load()["observations"]["in_flight"], 0);
+    client
+        .dispatch("plugin", "after", &event(131))
+        .await
+        .unwrap();
+    client.shutdown().await.unwrap();
+}
+
 async fn saturation() {
     let root = root("capacity");
-    let client = start(&root, limits(), unused).await.unwrap();
+    let client = limited(&root, 32).await;
     let mut huge = event(0);
     huge.text = "x".repeat(16 * 1024 * 1024);
     assert_eq!(
@@ -936,10 +1013,8 @@ async fn saturation() {
     );
     let calls: Vec<_> = (0..32).map(|id| command(&client, id, None)).collect();
     marker(root.path(), "full").await;
-    assert_eq!(
-        client.dispatch("plugin", "excess", &event(40)).await,
-        Err(ClientError::Busy)
-    );
+    let excess = dispatch(&client, "excess", 40);
+    waiting(&client, 1).await;
     let watchdog = tokio::spawn({
         let client = client.clone();
         async move { client.heartbeat(Duration::from_secs(5)).await }
@@ -951,6 +1026,7 @@ async fn saturation() {
     );
     std::fs::write(root.path().join("release"), []).unwrap();
     watchdog.await.unwrap().unwrap();
+    excess.await.unwrap().unwrap();
     for (id, call) in calls.into_iter().enumerate() {
         assert_eq!(
             call.await.unwrap().unwrap().actions,
@@ -970,26 +1046,82 @@ async fn rpc_capacity() {
     let root = root("rpc-capacity");
     let count = Arc::new(AtomicUsize::new(0));
     let full = Arc::new(Notify::new());
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let client = start(&root, limits(), {
         let count = count.clone();
         let full = full.clone();
-        move |_| {
+        let gate = gate.clone();
+        move |action| {
+            let gate = gate.clone();
             if count.fetch_add(1, Ordering::SeqCst) + 1 == 16 {
                 full.notify_one();
             }
-            pending()
+            async move {
+                if action.op == "hold" {
+                    gate.acquire().await.unwrap().forget();
+                }
+                Ok(Value::Null)
+            }
         }
     })
     .await
     .unwrap();
-    client
-        .dispatch("plugin", "rpc-batch", &event(1))
-        .await
-        .unwrap();
+    let request = dispatch(&client, "rpc-batch", 1);
     full.notified().await;
+    marker(root.path(), "framework").await;
+    assert_eq!(count.load(Ordering::SeqCst), 17);
+    gate.add_permits(32);
+    request.await.unwrap().unwrap();
     client.shutdown().await.unwrap();
-    assert_eq!(count.load(Ordering::SeqCst), 16);
+    assert_eq!(count.load(Ordering::SeqCst), 33);
     assert!(root.path().join("eof").is_file());
+}
+
+async fn cancel_queued_rpcs() {
+    let root = root("rpc-cancel");
+    let started = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let client = start(&root, limits(), {
+        let gate = gate.clone();
+        let started = started.clone();
+        move |_| {
+            let gate = gate.clone();
+            started.add_permits(1);
+            async move {
+                gate.acquire().await.unwrap().forget();
+                Ok(json!(true))
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let callback = dispatch(&client, "cancel-rpcs", 1);
+    started.acquire_many(16).await.unwrap().forget();
+    callback.abort();
+    assert!(callback.await.unwrap_err().is_cancelled());
+    marker(root.path(), "drained").await;
+    gate.add_permits(16);
+    marker(root.path(), "finished").await;
+    client.dispatch("plugin", "after", &event(2)).await.unwrap();
+    assert_eq!(started.available_permits(), 0);
+    client.shutdown().await.unwrap();
+}
+
+async fn cancellation_receipts() {
+    let root = root("cancellable");
+    let client = limited(&root, 1).await;
+    let first = command(&client, 1, None);
+    marker(root.path(), "started").await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    marker(root.path(), "cancel").await;
+    let next = command(&client, 2, Some(Duration::from_secs(1)));
+    waiting(&client, 1).await;
+    std::fs::write(root.path().join("release"), []).unwrap();
+    assert_eq!(next.await.unwrap(), Err(ClientError::Timeout("dispatch")));
+    assert_eq!(client.load()["callbacks"]["in_flight"], 0);
+    client.dispatch("plugin", "after", &event(3)).await.unwrap();
+    client.shutdown().await.unwrap();
 }
 
 async fn deadlines_and_failures() {

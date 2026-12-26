@@ -61,6 +61,9 @@ pub fn run(root: &Path) {
             if mode == "slow-pre" {
                 ready["reload_hooks"] = json!(true);
             }
+            if mode == "cancellable" || mode == "rpc-cancel" {
+                ready["cancel_callback_v1"] = json!(true);
+            }
             if mode == "startup-issue" {
                 ready["issues"] = json!([{
                     "family":"legacy","plugin":"broken","error":"ImportError: missing dependency\n  in broken.py"
@@ -327,6 +330,27 @@ pub fn run(root: &Path) {
                         json!({"type":"result","id":id,"actions":[{"op":"send","chat_id":-1}],"stop":false}),
                     );
                 }
+                "burst" => {
+                    let batch: Vec<_> = (0..32).map(|_| request(&mut input, "0")).collect();
+                    fs::write(root.join("full"), []).unwrap();
+                    let observation = line(&mut input);
+                    assert_eq!(observation["type"], "observe");
+                    complete(&observation, None);
+                    for req in &batch {
+                        complete(req, None);
+                    }
+                    let mut seen = BTreeSet::new();
+                    for _ in 0..96 {
+                        let req = line(&mut input);
+                        assert_eq!(req["handler"], "burst");
+                        let id = req["packet_id"].as_u64().unwrap();
+                        assert!(seen.insert(id));
+                        assert_eq!(req["plugin"], format!("plugin{}", id % 5));
+                        complete(&req, None);
+                    }
+                    assert_eq!(seen, (33..=128).collect());
+                    complete(&request(&mut input, "after"), None);
+                }
                 "capacity" => {
                     let batch: Vec<_> = (0..32).map(|_| request(&mut input, "0")).collect();
                     fs::write(root.join("full"), []).unwrap();
@@ -337,18 +361,77 @@ pub fn run(root: &Path) {
                     for req in batch.iter().rev() {
                         complete(req, Some("batch"));
                     }
+                    complete(&request(&mut input, "excess"), None);
+                    complete(&request(&mut input, "after"), None);
+                }
+                "cancellable" => {
+                    for i in 1..=2 {
+                        let req = request(&mut input, "0");
+                        if i == 1 {
+                            fs::write(root.join("started"), []).unwrap();
+                        }
+                        assert_eq!(
+                            line(&mut input),
+                            json!({"type":"cancel_callback","id":req["id"]})
+                        );
+                        if i == 1 {
+                            fs::write(root.join("cancel"), []).unwrap();
+                            wait_marker(root, "release");
+                        }
+                        send(json!({"type":"error","id":req["id"],"error":"callback cancelled"}));
+                    }
+                    complete(&request(&mut input, "after"), None);
+                }
+                "rpc-cancel" => {
+                    let req = request(&mut input, "cancel-rpcs");
+                    for id in 1..=32 {
+                        send(
+                            json!({"type":"rpc","id":id,"callback_id":req["id"],"action":{"op":"hold","chat_id":-42}}),
+                        );
+                    }
+                    assert_eq!(
+                        line(&mut input),
+                        json!({"type":"cancel_callback","id":req["id"]})
+                    );
+                    // The queue must drain without releasing any active RPC.
+                    let mut seen = BTreeSet::new();
+                    for _ in 0..16 {
+                        let reply = line(&mut input);
+                        assert!(reply["error"].as_str().unwrap().contains("cancelled"));
+                        assert!(seen.insert(reply["id"].as_u64().unwrap()));
+                    }
+                    send(json!({"type":"error","id":req["id"],"error":"callback cancelled"}));
+                    fs::write(root.join("drained"), []).unwrap();
+                    for _ in 0..16 {
+                        let reply = line(&mut input);
+                        assert_eq!(reply["value"], true);
+                        assert!(seen.insert(reply["id"].as_u64().unwrap()));
+                    }
+                    assert_eq!(seen, (1..=32).collect());
+                    fs::write(root.join("finished"), []).unwrap();
                     complete(&request(&mut input, "after"), None);
                 }
                 "rpc-capacity" => {
                     let req = request(&mut input, "rpc-batch");
-                    for id in 1..=17 {
+                    for id in 1..=32 {
                         rpc(id, "hold");
                     }
-                    let reply = line(&mut input);
-                    assert_eq!(reply["type"], "rpc_result");
-                    assert_eq!(reply["id"], 17);
-                    assert!(reply["error"].as_str().unwrap().contains("too many"));
-                    assert!(reply.get("value").is_none());
+                    rpc(33, "pagermaid.command");
+                    assert_eq!(
+                        line(&mut input),
+                        json!({"type":"rpc_result","id":33,"value":null})
+                    );
+                    fs::write(root.join("framework"), []).unwrap();
+                    let mut seen = BTreeSet::new();
+                    for _ in 0..32 {
+                        let reply = line(&mut input);
+                        assert_eq!(
+                            reply,
+                            json!({"type":"rpc_result","id":reply["id"],"value":null})
+                        );
+                        assert!(seen.insert(reply["id"].as_u64().unwrap()));
+                    }
+                    assert_eq!(seen, (1..=32).collect());
                     complete(&req, None);
                 }
                 "blocked-input" => thread::sleep(Duration::from_secs(30)),

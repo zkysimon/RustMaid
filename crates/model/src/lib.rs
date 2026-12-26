@@ -3,6 +3,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Limits shared by the two sides of the resident plugin protocol.
+pub mod worker {
+    pub const DEFAULT_CONCURRENCY: usize = 64;
+    pub const MAX_CONCURRENCY: usize = 256;
+    pub const MAX_PENDING_RPCS: usize = 2 * MAX_CONCURRENCY;
+}
+
 /// Version carried by Linux release artifacts, including numbered main prereleases.
 pub const VERSION: &str = match option_env!("RUSTMAID_RELEASE_VERSION") {
     Some(version) if !version.is_empty() => version,

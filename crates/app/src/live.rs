@@ -18,8 +18,6 @@ use crate::{
     transport::Transport,
 };
 
-const CALLBACKS: usize = 32;
-const COMMAND_RESERVE: usize = 4;
 const QUEUED: usize = 256;
 
 enum Exit {
@@ -251,16 +249,18 @@ fn print_startup_banner(
 }
 
 async fn consume(runtime: Arc<Runtime>, mut updates: mpsc::Receiver<Event>) -> Result<()> {
+    let callbacks = runtime.worker_concurrency;
+    let command_reserve = (callbacks / 8).max(1).min(callbacks - 1);
     let mut active = JoinSet::new();
-    let mut priority: VecDeque<Event> = VecDeque::new();
-    let mut ordinary: VecDeque<Event> = VecDeque::new();
+    let mut priority = VecDeque::new();
+    let mut ordinary = VecDeque::new();
     let mut monitor = time::interval(Duration::from_secs(10));
     monitor.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut recovery = JoinSet::new();
     loop {
-        while active.len() < CALLBACKS {
+        while active.len() < callbacks {
             let event = priority.pop_front().or_else(|| {
-                (active.len() < CALLBACKS - COMMAND_RESERVE)
+                (active.len() < callbacks - command_reserve)
                     .then(|| ordinary.pop_front())
                     .flatten()
             });
@@ -268,13 +268,22 @@ async fn consume(runtime: Arc<Runtime>, mut updates: mpsc::Receiver<Event>) -> R
                 break;
             };
             let app = runtime.clone();
-            active.spawn(async move { app.dispatch(event).await });
+            active.spawn(async move { app.dispatch_queued(event).await });
         }
         tokio::select! {
             update = updates.recv(), if ordinary.len() + priority.len() < QUEUED => {
                 let Some(event) = update else { bail!("Telegram update stream closed"); };
-                if event.outgoing || event.text.starts_with('/') { priority.push_back(event); }
-                else { ordinary.push_back(event); }
+                let urgent = event.outgoing || event.text.starts_with('/');
+                let limit = if urgent { callbacks } else { callbacks - command_reserve };
+                if active.len() < limit {
+                    let app = runtime.clone();
+                    active.spawn(async move { app.dispatch(event).await });
+                } else {
+                    // A conversation reply can release the very slot that its
+                    // handlers are waiting for. Only routing waits in the FIFO.
+                    let queue = if urgent { &mut priority } else { &mut ordinary };
+                    queue.push_back(runtime.queue_update(event));
+                }
             }
             Some(done) = active.join_next(), if !active.is_empty() => report(&runtime, "dispatch", done),
             Some(done) = recovery.join_next(), if !recovery.is_empty() => report(&runtime, "plugin recovery", done),
@@ -292,6 +301,88 @@ fn report(runtime: &Runtime, operation: &str, result: Result<Result<()>, JoinErr
         Ok(Err(error)) => runtime.record(format!("{operation}: {error:#}")),
         Err(error) => runtime.record(format!("{operation}: {error}")),
     }
+}
+
+#[tokio::test]
+#[ignore = "requires PAGERMAID_LEGACY_HOST and the pinned Python SDKs"]
+async fn queued_reply_releases_the_only_callback_slot() -> Result<()> {
+    use std::fs;
+    let worker = std::env::var_os("PAGERMAID_LEGACY_HOST").context("set PAGERMAID_LEGACY_HOST")?;
+    let root = tempfile::tempdir()?;
+    let path = root.path();
+    let instance = Instance::open(path)?;
+    fs::write(
+        path.join("data/config.yml"),
+        "health: {worker_concurrency: 1}\n",
+    )?;
+    fs::write(
+        path.join("plugins/waiter.py"),
+        r#"import asyncio, pyrogram
+from pathlib import Path
+from pagermaid import bot
+
+@bot.on_message()
+async def wait(client, message):
+    if message.text == "wait":
+        for answer in ("first", "second"):
+            pending = asyncio.create_task(client.listen(-123, timeout=20))
+            await asyncio.sleep(0)
+            Path(answer + ".ready").touch()
+            received = await pending
+            assert received.text == answer
+        Path("released").touch()
+    else:
+        with open("routed", "a") as out:
+            print(message.text, file=out)
+"#,
+    )?;
+    let runtime = Runtime::open(
+        instance,
+        Some(Path::new(&worker)),
+        Arc::new(crate::replay::Replay::new(None)?),
+    )?;
+    runtime.start_plugins().await?;
+    assert_eq!(runtime.worker_concurrency, 1);
+    let (tx, rx) = mpsc::channel(4);
+    let consumer = tokio::spawn(consume(runtime.clone(), rx));
+    let send = |id: i64, text: &str| {
+        let event: Event = serde_json::from_value(serde_json::json!({
+            "id":id,"chat_id":-123,"sender_id":42,"kind":"message","text":text
+        }))
+        .unwrap();
+        tx.send(event)
+    };
+    let wait = |file: &'static str| async move {
+        time::timeout(Duration::from_secs(10), async {
+            while !path.join(file).exists() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("waiting for {file}"))
+    };
+    send(1, "wait").await?;
+    wait("first.ready").await?;
+    send(2, "first").await?;
+    wait("second.ready").await?;
+    assert!(!path.join("routed").exists());
+    send(3, "second").await?;
+    wait("released").await?;
+    time::timeout(Duration::from_secs(10), async {
+        while runtime.health.snapshot()["updates_completed"] != 3 {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert_eq!(
+        fs::read_to_string(path.join("routed"))?
+            .lines()
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    consumer.abort();
+    assert!(consumer.await.unwrap_err().is_cancelled());
+    runtime.close_plugins().await
 }
 
 #[cfg(unix)]

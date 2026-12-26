@@ -37,8 +37,9 @@ git_source: "https://v2.xtaolabs.com/"
 #   modify: "https://v1.xtaolabs.com/"
 plugin_dialects: {}
 
-# Python worker timeouts in seconds
+# Python worker concurrency (1–256, restart to apply) and timeouts in seconds
 health:
+  worker_concurrency: 64
   watchdog_timeout: 60
   shutdown_timeout: 30
   callback_timeout: 120

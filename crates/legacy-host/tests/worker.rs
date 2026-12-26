@@ -195,6 +195,21 @@ fn multiplexes_native_callbacks_and_conversations() {
     assert_eq!(failed["id"], 4);
     assert!(failed["error"].as_str().unwrap().contains("truncated TL"));
 
+    // Cancel a live callback, then deliver a late RPC result. Neither it nor
+    // a redundant cancellation may produce a second terminal response.
+    assert_eq!(ready["cancel_callback_v1"], true);
+    worker.send(dispatch(8, "edited", edited.clone()));
+    let delayed = worker.receive();
+    assert_eq!(delayed["callback_id"], 8);
+    worker.send(json!({"type":"cancel_callback","id":8}));
+    let cancelled = worker.receive();
+    assert_eq!(cancelled["type"], "error", "{cancelled}");
+    assert_eq!(cancelled["id"], 8);
+    worker.send(json!({"type":"cancel_callback","id":8}));
+    worker.send(json!({"type":"rpc_result","id":delayed["id"],"value":{"tl":""}}));
+    worker.send(json!({"type":"ping","id":101}));
+    assert_eq!(worker.receive()["id"], 101);
+
     // EOF interrupts a callback with a request still outstanding.
     worker.send(dispatch(5, "edited", edited));
     assert_eq!(worker.receive()["type"], "rpc");
@@ -338,6 +353,70 @@ fn plugin_worker(name: &str, source: &[u8]) -> (tempfile::TempDir, Worker, Strin
     let rows = ready["registrations"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     (root, worker, rows[0]["handler"].as_str().unwrap().into())
+}
+
+#[test]
+#[ignore = "requires the pinned SDKs and legacy services"]
+fn cancelled_callback_drains_threads_and_children_before_receipt() {
+    for (name, handler) in [
+        ("sync_wait", "def handle(client, message):\n    block()"),
+        (
+            "async_wait",
+            r#"async def handle(client, message):
+    asyncio.create_task(child())
+    await asyncio.sleep(0)
+    await asyncio.to_thread(block)"#,
+        ),
+    ] {
+        let source = format!(
+            r#"import asyncio, time, pyrogram
+from pathlib import Path
+from pagermaid import bot
+
+def block():
+    Path("entered").touch()
+    limit = time.monotonic() + 10
+    while not Path("release").exists() and time.monotonic() < limit:
+        time.sleep(.01)
+    Path("finished").touch()
+
+async def child():
+    try:
+        await asyncio.Event().wait()
+    finally:
+        Path("child-stopped").touch()
+
+@bot.on_message()
+{handler}
+"#
+        );
+        let (root, mut worker, route) = plugin_worker(name, source.as_bytes());
+        worker.send(
+            json!({"type":"dispatch","id":1,"plugin":name,"handler":route,
+            "event":{"chat_id":-123,"sender_id":42,"id":1,"text":"go"}}),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !root.path().join("entered").exists() {
+            assert!(Instant::now() < deadline, "handler did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+        worker.send(json!({"type":"cancel_callback","id":1}));
+        assert!(matches!(
+            worker.frames.recv_timeout(Duration::from_millis(150)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        worker.send(json!({"type":"ping","id":2}));
+        assert_eq!(worker.receive()["id"], 2);
+        fs::write(root.path().join("release"), []).unwrap();
+        let receipt = worker.receive();
+        assert_eq!(receipt["id"], 1);
+        assert_eq!(receipt["error"], "callback cancelled");
+        assert!(root.path().join("finished").exists());
+        if name == "async_wait" {
+            assert!(root.path().join("child-stopped").exists());
+        }
+        worker.close();
+    }
 }
 
 fn expect_account(worker: &mut Worker, operation: &str, outcome: Value) {

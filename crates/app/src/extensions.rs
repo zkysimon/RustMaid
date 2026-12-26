@@ -27,6 +27,21 @@ use crate::{
 };
 use deadlines::WorkerDeadlines;
 
+pub(crate) fn worker_concurrency(config: &Value) -> Result<usize> {
+    use pagermaid_legacy_client::{DEFAULT_CONCURRENCY, MAX_CONCURRENCY};
+    let value = &config["health"]["worker_concurrency"];
+    if value.is_null() {
+        return Ok(DEFAULT_CONCURRENCY);
+    }
+    let limit = value
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .or_else(|| value.as_str()?.trim().parse().ok())
+        .filter(|n| (1..=MAX_CONCURRENCY).contains(n))
+        .with_context(|| format!("health.worker_concurrency must be 1..={MAX_CONCURRENCY}"))?;
+    Ok(limit)
+}
+
 struct Legacy {
     client: LegacyClient,
     deadlines: WorkerDeadlines,
@@ -152,6 +167,7 @@ impl Legacy {
         mode: LoadMode,
         startup: WorkerStartup,
         predecessor: Option<&LegacyClient>,
+        concurrency: usize,
     ) -> Result<(Self, LegacyReport)> {
         for name in &names {
             check_owner(name)?;
@@ -173,9 +189,16 @@ impl Legacy {
                 .context("the running Python worker cannot reload in place; use restart")?
         } else {
             let program = worker.context("enabled Python plugins require the legacy worker")?;
-            LegacyClient::start_generation(program, root, timeouts, startup, invoke)
-                .await
-                .with_context(|| format!("start legacy plugin worker {}", program.display()))?
+            LegacyClient::start_with_concurrency(
+                program,
+                root,
+                timeouts,
+                startup,
+                concurrency,
+                invoke,
+            )
+            .await
+            .with_context(|| format!("start legacy plugin worker {}", program.display()))?
         };
         let registrations = client.registrations().to_vec();
         let reported = client.issues().to_vec();
@@ -206,7 +229,16 @@ impl Extensions {
         transport: Arc<dyn Transport>,
         startup: WorkerStartup,
     ) -> Result<Self> {
-        Self::build(root, worker, transport, LoadMode::Strict, startup, None).await
+        Self::build(
+            root,
+            worker,
+            transport,
+            LoadMode::Strict,
+            startup,
+            None,
+            pagermaid_legacy_client::DEFAULT_CONCURRENCY,
+        )
+        .await
     }
 
     /// Build the first live generation with every available extension.
@@ -217,7 +249,16 @@ impl Extensions {
         transport: Arc<dyn Transport>,
         startup: WorkerStartup,
     ) -> Result<Self> {
-        Self::build(root, worker, transport, LoadMode::Initial, startup, None).await
+        Self::build(
+            root,
+            worker,
+            transport,
+            LoadMode::Initial,
+            startup,
+            None,
+            pagermaid_legacy_client::DEFAULT_CONCURRENCY,
+        )
+        .await
     }
 
     pub(super) async fn build(
@@ -227,6 +268,7 @@ impl Extensions {
         mode: LoadMode,
         startup: WorkerStartup,
         predecessor: Option<&LegacyClient>,
+        concurrency: usize,
     ) -> Result<Self> {
         let directory = root.to_owned();
         let legacy_names = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -261,6 +303,7 @@ impl Extensions {
                 mode,
                 startup,
                 predecessor,
+                concurrency,
             )
             .await;
             let accepted = if predecessor.is_some() {
@@ -389,7 +432,7 @@ impl Extensions {
         &self,
         reg: &Value,
         event: &Event,
-        _args: &str,
+        observed: bool,
         packet_id: u64,
     ) -> Result<CallbackResult> {
         ensure!(
@@ -416,7 +459,10 @@ impl Extensions {
                         event,
                         reg["matched_prefix"].as_str(),
                         reg["matched_command"].as_str(),
-                        packet_id,
+                        pagermaid_legacy_client::Packet {
+                            id: packet_id,
+                            observed,
+                        },
                         budget,
                     )
                     .await?;

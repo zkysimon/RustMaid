@@ -96,7 +96,7 @@ impl Replies {
         let (done, finished) = oneshot::channel();
         let id = {
             let mut pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            // Use the worker's existing bound of 16 outstanding RPCs. A missing
+            // Keep at most 16 Web replies awaiting acknowledgment. A missing
             // acknowledgment cannot grow the registry or retain a retired worker forever.
             ensure!(
                 pending.calls.len() < 16,

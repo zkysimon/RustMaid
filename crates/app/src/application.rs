@@ -116,6 +116,13 @@ struct Generation {
     routes: Routes,
 }
 
+// An early observation is only valid for the same SDK clients. A queued
+// update must not keep the old interpreter alive across a reload.
+pub(crate) struct QueuedUpdate {
+    event: Arc<Event>,
+    observation: tokio::task::JoinSet<Result<Option<(Weak<Extensions>, u64)>>>,
+}
+
 pub struct Runtime {
     identity: Weak<Self>,
     pub(super) web_console: web_lifecycle::WebConsole,
@@ -141,6 +148,7 @@ pub struct Runtime {
     retirements: std::sync::Mutex<tokio::task::JoinSet<Result<()>>>,
     retiring_observers: std::sync::Mutex<Vec<Weak<Generation>>>,
     pub health: Health,
+    pub(crate) worker_concurrency: usize,
 }
 
 impl Runtime {
@@ -159,6 +167,8 @@ impl Runtime {
         journal: Option<Arc<Journal>>,
     ) -> Result<Arc<Self>> {
         let builtins = Builtins::open(&instance.root)?;
+        let worker_concurrency =
+            crate::extensions::worker_concurrency(&builtins.services().config()?)?;
         Ok(Arc::new_cyclic(|identity| Self {
             identity: identity.clone(),
             web_console: Default::default(),
@@ -183,6 +193,7 @@ impl Runtime {
             retirements: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             retiring_observers: Default::default(),
             health: Health::new(),
+            worker_concurrency,
         }))
     }
 
@@ -403,6 +414,7 @@ impl Runtime {
                 load,
                 startup,
                 resident,
+                self.worker_concurrency,
             )
             .await?;
             let issues = extensions.issues();
@@ -555,30 +567,89 @@ impl Runtime {
     }
 
     pub async fn dispatch(&self, event: Event) -> Result<()> {
-        let work = self.health.begin();
+        self.route_update(Arc::new(event), None).await
+    }
+
+    pub(crate) fn queue_update(self: &Arc<Self>, event: Event) -> QueuedUpdate {
         let event = Arc::new(event);
-        let (generation, packet) = {
+        let mut observation = tokio::task::JoinSet::new();
+        let app = self.clone();
+        let incoming = event.clone();
+        observation.spawn(async move {
+            let (generation, packet) = {
+                let _handoff = app.handoff.read().await;
+                let generation = app.generation().await?;
+                if !generation.extensions.has_live_worker() {
+                    return Ok(None);
+                }
+                let packet = app.deliveries.pin(incoming.clone(), generation.clone())?;
+                (generation, packet)
+            };
+            if app
+                .builtins
+                .rules(&incoming, &generation.commands)
+                .await?
+                .ignored
+            {
+                return Ok(None);
+            }
+            let (result, _) = tokio::join!(
+                generation.extensions.observe_packet(&incoming, packet.id),
+                app.observe_retired(&incoming, &generation)
+            );
+            // A failed notification must not discard independent commands or
+            // replay a possibly delivered reply when the handlers run later.
+            if let Err(error) = result {
+                app.record(format!("Queued conversation observation: {error:#}"));
+            }
+            Ok(Some((Arc::downgrade(&generation.extensions), packet.id)))
+        });
+        QueuedUpdate { event, observation }
+    }
+
+    pub(crate) async fn dispatch_queued(&self, mut update: QueuedUpdate) -> Result<()> {
+        let observed = update
+            .observation
+            .join_next()
+            .await
+            .expect("queued observation")?;
+        self.route_update(update.event, observed?).await
+    }
+
+    async fn route_update(
+        &self,
+        event: Arc<Event>,
+        observed: Option<(Weak<Extensions>, u64)>,
+    ) -> Result<()> {
+        let work = self.health.begin();
+        let (generation, packet, observed) = {
             let _handoff = self.handoff.read().await;
             let current = self.current.read().await;
             let generation = current
                 .as_ref()
                 .context("no active plugin generation")?
                 .clone();
-            let packet = self.deliveries.pin(event.clone(), generation.clone())?;
-            (generation, packet)
+            let id = observed.and_then(|(worker, id)| {
+                Weak::ptr_eq(&worker, &Arc::downgrade(&generation.extensions)).then_some(id)
+            });
+            let packet = self
+                .deliveries
+                .pin_delivery(event.clone(), generation.clone(), id)?;
+            (generation, packet, id.is_some())
         };
-        let event = event.as_ref();
-        let rules = self.builtins.rules(event, &generation.commands).await?;
+        let rules = self.builtins.rules(&event, &generation.commands).await?;
         let invoker = ActiveCallbacks {
             runtime: self,
             generation: &generation,
             packet_id: packet.id,
+            observed,
         };
         // Conversation waiters also need packets without a routed Python callback.
         // Run notification alongside routing so a stalled interpreter cannot delay
         // an independent built-in reply.
         let observation = async {
-            if !rules.ignored
+            if !observed
+                && !rules.ignored
                 && (generation.extensions.admitting()
                     || generation
                         .registrations
@@ -587,46 +658,49 @@ impl Runtime {
             {
                 generation
                     .extensions
-                    .observe_packet(event, packet.id)
+                    .observe_packet(&event, packet.id)
                     .await?;
             }
             Ok::<(), anyhow::Error>(())
         };
         let old_observation = async {
-            if rules.ignored {
-                return;
-            }
-            let observers: Vec<_> = {
-                let mut list = self
-                    .retiring_observers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                list.retain(|entry| {
-                    entry
-                        .upgrade()
-                        .is_some_and(|old| *old.active_packets.borrow() != 0)
-                });
-                list.iter()
-                    .filter_map(Weak::upgrade)
-                    .filter(|old| !Arc::ptr_eq(&old.worker_updates, &generation.worker_updates))
-                    .collect()
-            };
-            for old in observers {
-                if let Ok(pin) = self
-                    .deliveries
-                    .pin_retired_observer(Arc::new(event.clone()), old.clone())
-                {
-                    if let Err(error) = old.extensions.observe_retired_packet(event, pin.id).await {
-                        self.record(format!("Retained conversation observation: {error:#}"));
-                    }
-                }
+            if !observed && !rules.ignored {
+                self.observe_retired(&event, &generation).await;
             }
         };
-        let (observed, routed, _) = tokio::join!(biased; observation, generation.routes.dispatch(event, &rules, &invoker), old_observation);
+        let (observed, routed, _) = tokio::join!(biased; observation, generation.routes.dispatch(&event, &rules, &invoker), old_observation);
         routed?;
         observed.context("notify legacy conversation waiters")?;
         work.complete();
         Ok(())
+    }
+
+    async fn observe_retired(&self, event: &Arc<Event>, generation: &Generation) {
+        let observers: Vec<_> = {
+            let mut list = self
+                .retiring_observers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            list.retain(|entry| {
+                entry
+                    .upgrade()
+                    .is_some_and(|old| *old.active_packets.borrow() != 0)
+            });
+            list.iter()
+                .filter_map(Weak::upgrade)
+                .filter(|old| !Arc::ptr_eq(&old.worker_updates, &generation.worker_updates))
+                .collect()
+        };
+        for old in observers {
+            if let Ok(pin) = self
+                .deliveries
+                .pin_retired_observer(event.clone(), old.clone())
+            {
+                if let Err(error) = old.extensions.observe_retired_packet(event, pin.id).await {
+                    self.record(format!("Retained conversation observation: {error:#}"));
+                }
+            }
+        }
     }
 
     pub async fn registered(&self) -> Vec<Value> {
@@ -667,6 +741,15 @@ impl Runtime {
 
     async fn health_details(&self) -> Value {
         let mut status = self.health.snapshot();
+        if let Some(client) = self
+            .current
+            .read()
+            .await
+            .as_ref()
+            .and_then(|g| g.extensions.python())
+        {
+            status["legacy_worker"] = client.load();
+        }
         let issues = self.issues().await;
         if !issues.is_empty() {
             status["plugin_load_errors"] = Value::Array(issues);
@@ -880,6 +963,7 @@ impl Runtime {
 
 struct ActiveCallbacks<'a> {
     packet_id: u64,
+    observed: bool,
     runtime: &'a Runtime,
     generation: &'a Generation,
 }
@@ -1038,7 +1122,7 @@ impl Invoke for ActiveCallbacks<'_> {
             _ => {
                 self.generation
                     .extensions
-                    .invoke_packet(registration, event, arguments, self.packet_id)
+                    .invoke_packet(registration, event, self.observed, self.packet_id)
                     .await?
             }
         };
@@ -1336,6 +1420,34 @@ mod tests {
         new.sort();
         println!("same custom locale 1003 rows n=31: three independent loads {:?}, one generation snapshot {:?}; custom YAML file loads/parses 3->1",old[15],new[15]);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_observations_cannot_extend_each_other() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = Runtime::open(
+            Instance::open(root.path())?,
+            None,
+            Arc::new(Replay::new(None)?),
+        )?;
+        runtime.reload().await?;
+        let old = runtime.generation().await?;
+        let event = Arc::new(serde_json::from_value::<Event>(
+            json!({"id":1,"chat_id":42}),
+        )?);
+        let callback = runtime.deliveries.pin(event.clone(), old.clone())?;
+        old.extensions.retire_admission();
+        let observer = runtime
+            .deliveries
+            .pin_retired_observer(event.clone(), old.clone())?;
+        drop(callback);
+        assert!(runtime
+            .deliveries
+            .pin_retired_observer(event, old.clone())
+            .is_err());
+        drop(observer);
+        assert_eq!(*old.active_packets.borrow(), 0);
+        runtime.close_plugins().await
     }
 
     #[tokio::test]

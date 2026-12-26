@@ -29,6 +29,7 @@ pub(crate) enum Incoming {
     },
     Rpc {
         id: u64,
+        callback_id: Option<u64>,
         generation: Option<u64>,
         action: Action,
     },
@@ -66,11 +67,16 @@ pub(crate) enum Outgoing<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         token: Option<u64>,
     },
+    CancelCallback {
+        id: u64,
+    },
     Ping {
         id: u64,
     },
     Dispatch {
         id: u64,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        observed: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         packet_id: Option<u64>,
         plugin: &'a str,
@@ -114,6 +120,7 @@ pub(crate) enum Reply<'a> {
 pub(crate) struct Reader<R> {
     input: BufReader<R>,
     line: Vec<u8>,
+    last_size: usize,
 }
 
 impl<R: AsyncRead + Unpin> Reader<R> {
@@ -121,7 +128,12 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         Self {
             input: BufReader::new(input),
             line: Vec::new(),
+            last_size: 0,
         }
+    }
+
+    pub fn last_size(&self) -> usize {
+        self.last_size
     }
 
     // read_until preserves partially read bytes in line across select! branches.
@@ -146,6 +158,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         }
         let message = serde_json::from_slice(&self.line)
             .map_err(|error| ClientError::Protocol(error.to_string()));
+        self.last_size = self.line.len();
         self.line.clear();
         message
     }
@@ -183,6 +196,40 @@ impl Frame {
         generation: Option<u64>,
         budget: &Arc<Semaphore>,
     ) -> Result<Self, ClientError> {
+        let bytes = Self::serialize(message, generation)?;
+        let permit = budget
+            .clone()
+            .try_acquire_many_owned(bytes.len() as u32)
+            .map_err(|_| ClientError::Busy)?;
+        Ok(Self {
+            bytes,
+            _budget: permit,
+        })
+    }
+
+    /// Reserve before allocating the buffer. Waiting large events cannot pile
+    /// up additional serialized copies outside the byte budget.
+    pub async fn queued(
+        message: &Outgoing<'_>,
+        generation: Option<u64>,
+        budget: &Arc<Semaphore>,
+    ) -> Result<Self, ClientError> {
+        let mut reserve = budget
+            .clone()
+            .acquire_many_owned(MAX_FRAME as u32)
+            .await
+            .map_err(|_| ClientError::Closed)?;
+        let bytes = Self::serialize(message, generation)?;
+        let permit = reserve
+            .split(bytes.len())
+            .expect("frame fits reserved space");
+        Ok(Self {
+            bytes,
+            _budget: permit,
+        })
+    }
+
+    fn serialize(message: &Outgoing<'_>, generation: Option<u64>) -> Result<Vec<u8>, ClientError> {
         #[derive(Serialize)]
         struct Envelope<'a, 'b> {
             #[serde(flatten)]
@@ -206,14 +253,7 @@ impl Frame {
             }
         })?;
         buffer.0.push(b'\n');
-        let permit = budget
-            .clone()
-            .try_acquire_many_owned(buffer.0.len() as u32)
-            .map_err(|_| ClientError::Busy)?;
-        Ok(Frame {
-            bytes: buffer.0,
-            _budget: permit,
-        })
+        Ok(buffer.0)
     }
 }
 
