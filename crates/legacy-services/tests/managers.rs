@@ -516,6 +516,17 @@ fn both_dialects_share_instance_records_and_operate_on_catalog_files() {
             .call_method1("remove_remote", (&extra,))?
             .is_truthy()?);
 
+        // A live worker follows the parent's preference without a plugin reload.
+        let services = Services::open(root.join("data")).unwrap();
+        let preferred = format!("{}mod/", feed.url);
+        services
+            .set_config("plugin_preferred_source", &serde_json::json!(preferred))
+            .unwrap();
+        for view in [&manager, &other_manager] {
+            let sources: Vec<(String, String)> = view.call_method0("catalog_sources")?.extract()?;
+            assert_eq!(sources[0], (preferred.clone(), "modify".to_owned()));
+        }
+        services.delete_config("plugin_preferred_source").unwrap();
         let raw = wait(
             &event_loop,
             manager.call_method1("fetch_remote_url", (format!("{}py/", feed.url),))?,

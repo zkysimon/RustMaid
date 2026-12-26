@@ -50,6 +50,10 @@ async fn settings_and_source_mutations_require_the_original_owner_command() -> R
         .await
         .is_err());
     assert!(rpc.0.lock().unwrap().is_empty());
+    assert!(endpoint
+        .invoke(command(unrelated.id, "apt_source", &["prefer", "2"], false))
+        .await
+        .is_err());
     let add = pin(&format!(",apt source add {extra}"))?;
     assert!(endpoint
         .invoke(command(add.id, "apt_source", &["del", &extra], false))
@@ -259,5 +263,71 @@ async fn manual_python_package_survives_ordinary_reinstall_and_its_own_source_is
     manager.change_local("manual", "apt.disable").await?;
     manager.change_local("manual", "apt.remove").await?;
     assert_eq!(fs::read(old.join("plugin.toml"))?, b"retired");
+    Ok(())
+}
+
+#[tokio::test]
+async fn owner_can_prefer_a_listed_feed_by_number_or_url_and_reset_it() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let instance = Instance::open(root.path())?;
+    let (base, server) = mock_feed().await?;
+    let primary = format!("{base}/pyro/");
+    let secondary = format!("{base}/modify/");
+    fs::write(root.path().join("data/config.yml"), format!(
+        "application_language: en\ngit_source: '{primary}'\nplugin_sources: {{pyro: '{primary}', modify: '{secondary}'}}\n"
+    ))?;
+    let rpc = Arc::new(Mock::default());
+    let runtime = Runtime::open(instance, None, rpc.clone())?;
+    runtime.start_plugins().await?;
+    let send = |args: &'static str| {
+        let runtime = runtime.clone();
+        let rpc = rpc.clone();
+        async move {
+            runtime.dispatch(event(&format!("-apt {args}"))).await?;
+            let reply = rpc.0.lock().unwrap().pop().context("missing edit")?;
+            Ok::<_, anyhow::Error>(reply)
+        }
+    };
+    let initial = send("source list").await?;
+    assert_eq!(
+        spans(&initial, "text_link"),
+        [primary.clone(), secondary.clone()]
+    );
+    assert!(initial.text.contains("-apt source prefer"));
+    assert!(send("show same").await?.text.contains(&primary));
+    assert!(send("source prefer 2").await?.text.contains(&secondary));
+    let reordered = send("source list").await?;
+    assert!(reordered.text.contains(&format!("1. ★ {secondary}")));
+    assert_eq!(
+        spans(&reordered, "text_link"),
+        [secondary.clone(), primary.clone()]
+    );
+    assert!(send("show same").await?.text.contains(&secondary));
+    for args in [
+        "source prefer 0",
+        "source prefer 3",
+        "source prefer https://unknown.invalid/",
+    ] {
+        assert!(send(args).await?.text.contains("listed source"));
+    }
+    assert_eq!(
+        Catalog::new(root.path())?.preferred_source(),
+        Some(secondary.as_str())
+    );
+    runtime
+        .dispatch(event(&format!("-apt source prefer {base}/pyro")))
+        .await?;
+    assert_eq!(
+        Catalog::new(root.path())?.preferred_source(),
+        Some(primary.as_str())
+    );
+    assert!(send("source prefer default")
+        .await?
+        .text
+        .contains("restored"));
+    assert!(Catalog::new(root.path())?.preferred_source().is_none());
+    assert!(!send("source list").await?.text.contains('★'));
+    runtime.close_plugins().await?;
+    server.abort();
     Ok(())
 }

@@ -264,6 +264,14 @@ async fn sources(root: &Path, catalog: &Catalog, operation: SourceCommand) -> Re
             );
             println!("Added {url}");
         }
+        SourceCommand::Prefer { selector } => {
+            let url = available::preferred_url(catalog, &selector)?;
+            available::set_preferred_source(root, url.as_deref()).await?;
+            match url {
+                Some(url) => println!("Preferred source: {url}"),
+                None => println!("Default source order restored."),
+            }
+        }
         SourceCommand::Del { url } => {
             ensure!(
                 available::remove_source(root, catalog, &url).await?,

@@ -409,6 +409,63 @@ async fn saved_commands_execute_from_the_original_route_once_even_after_a_lost_a
 }
 
 #[tokio::test]
+async fn saved_shell_urls_run_with_or_without_a_telegram_preview() -> Result<()> {
+    use grammers_tl_types::types as t;
+
+    let dir = tempfile::tempdir()?;
+    let account = Arc::new(Account::default());
+    let app = open(dir.path(), account.clone())?;
+    app.start_plugins().await?;
+    let url = "https://example.org/path";
+    let text = format!("-sh echo {url}");
+    for (id, page) in [
+        (20, None),
+        (21, Some(t::WebPageEmpty { id: 123, url: None }.into())),
+        (
+            22,
+            Some(
+                t::WebPagePending {
+                    id: 124,
+                    url: Some(url.into()),
+                    date: 1,
+                }
+                .into(),
+            ),
+        ),
+    ] {
+        let (event, mut message) = telegram_fixture::packet(id, &text, None);
+        message.out = false;
+        message.entities = Some(vec![t::MessageEntityUrl {
+            offset: 9,
+            length: url.len() as i32,
+        }
+        .into()]);
+        message.media = page.map(|webpage| {
+            t::MessageMediaWebPage {
+                force_large_media: false,
+                force_small_media: false,
+                manual: false,
+                safe: false,
+                webpage,
+            }
+            .into()
+        });
+        let event = with_telegram_message(&event, message);
+        // Other operations still require an attachment-free Saved Messages command.
+        assert_eq!(
+            pagermaid_user_commands::original_saved_text(&event, 42),
+            id == 20
+        );
+        app.dispatch(event).await?;
+        assert_eq!(account.edits.lock().unwrap()[&(42, i64::from(id))], url);
+    }
+    let calls = account.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls.iter().all(|edit| edit.extra["no_webpage"] == true));
+    Ok(())
+}
+
+#[tokio::test]
 async fn refused_commands_issue_no_outbound_actions() -> Result<()> {
     use grammers_tl_types::{types as t, Deserializable};
 
@@ -489,7 +546,9 @@ async fn refused_commands_issue_no_outbound_actions() -> Result<()> {
     foreign.from_id = Some(t::PeerUser { user_id: 77 }.into());
     let mut edited = original.clone();
     edited.edit_date = Some(1);
-    for mut msg in [forwarded, delegated, subdialog, foreign, edited] {
+    let mut caption = original.clone();
+    caption.media = Some(t::MessageMediaPhoto::from_bytes(&[0; 4])?.into());
+    for mut msg in [forwarded, delegated, subdialog, foreign, edited, caption] {
         rejected.push(with_telegram_message(&source, msg.clone()));
         msg.out = false;
         rejected.push(with_telegram_message(&source, msg));

@@ -11,6 +11,7 @@ use crate::{CatalogSource, Dialect, MODIFY_SOURCE, PYRO_SOURCE};
 #[serde(default)]
 pub(crate) struct Settings {
     git_source: Option<String>,
+    pub(crate) plugin_preferred_source: Option<String>,
     git_ssh: Option<String>,
     plugin_sources: Option<BTreeMap<String, Value>>,
     plugin_dialects: Option<BTreeMap<String, Value>>,

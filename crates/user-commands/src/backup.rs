@@ -39,7 +39,7 @@ pub(super) fn check_owner_text(m: &t::Message, owner: i64, text: &str) -> Result
     Ok(())
 }
 
-fn saved_text(event: &Event, owner: i64) -> Option<t::Message> {
+fn saved_message(event: &Event, owner: i64) -> Option<t::Message> {
     if event.kind != "message" || event.chat_id != owner || event.topic_id.is_some() {
         return None;
     }
@@ -52,14 +52,26 @@ fn saved_text(event: &Event, owner: i64) -> Option<t::Message> {
     };
     (i64::from(m.id) == event.id
         && matches!(&m.peer_id, e::Peer::User(user) if user.user_id == owner)
-        && m.edit_date.is_none()
-        && check_owner_text(&m, owner, &event.text).is_ok())
+        && m.edit_date.is_none())
     .then_some(m)
 }
 
 /// Verify the original owner text before selecting the account-bound transport.
 pub fn original_saved_text(event: &Event, owner: i64) -> bool {
-    saved_text(event, owner).is_some()
+    saved_message(event, owner).is_some_and(|m| check_owner_text(&m, owner, &event.text).is_ok())
+}
+
+/// Telegram can attach a pending or empty WebPage even without a visible preview.
+/// Only the original message text supplies code, never the preview URL or an attachment caption.
+pub fn original_saved_execution(event: &Event, owner: i64) -> bool {
+    saved_message(event, owner).is_some_and(|m| {
+        direct_saved_message(&m, owner)
+            && m.message == event.text
+            && matches!(
+                m.media,
+                None | Some(e::MessageMedia::Empty | e::MessageMedia::WebPage(_))
+            )
+    })
 }
 
 /// Check both the parent-held update and its current message. An old update

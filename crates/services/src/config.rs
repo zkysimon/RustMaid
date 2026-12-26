@@ -145,11 +145,16 @@ impl ConfigFile {
                 }
                 _ => serde_yaml_ng::to_string(&current)?.into_bytes(),
             };
-            files::publish_config(&self.path, &encoded, self.content.as_deref())?;
-            self.cache(Some(encoded), current);
-            self.stamp = stamp(&self.path)?;
+            self.publish(current, encoded)?;
         }
         Ok(changed)
+    }
+
+    fn publish(&mut self, current: Map<String, Value>, encoded: Vec<u8>) -> Result<()> {
+        files::publish_config(&self.path, &encoded, self.content.as_deref())?;
+        self.cache(Some(encoded), current);
+        self.stamp = stamp(&self.path)?;
+        Ok(())
     }
 }
 
@@ -393,7 +398,19 @@ impl Services {
                 if rows.len() == before {
                     return Ok(false);
                 }
-                config.update(KEY, Some(&serde_json::to_value(rows)?))
+                let mut current = config.values.clone();
+                current.insert(KEY.into(), serde_json::to_value(rows)?);
+                if add_dialect.is_none()
+                    && current
+                        .get("plugin_preferred_source")
+                        .and_then(Value::as_str)
+                        .is_some_and(same_url)
+                {
+                    current.remove("plugin_preferred_source");
+                }
+                let encoded = serde_yaml_ng::to_string(&current)?.into_bytes();
+                config.publish(current, encoded)?;
+                Ok(true)
             })
         })
     }

@@ -317,6 +317,41 @@ pub(crate) fn source_urls(catalog: &Catalog) -> Vec<String> {
         .collect()
 }
 
+/// Resolve against the same numbered list shown to the owner. Store a URL
+/// rather than a position so changing the list cannot silently retarget it.
+pub(crate) fn preferred_url(catalog: &Catalog, selector: &str) -> Result<Option<String>> {
+    if selector == "default" {
+        return Ok(None);
+    }
+    let urls = source_urls(catalog);
+    let selected = if let Ok(number) = selector.parse::<usize>() {
+        number
+            .checked_sub(1)
+            .and_then(|index| urls.get(index))
+            .cloned()
+    } else {
+        let url = CatalogSource::new(catalog.default_dialect(), selector)?;
+        urls.into_iter().find(|value| value == url.url())
+    };
+    Ok(Some(
+        selected.context("select a configured source by number or URL")?,
+    ))
+}
+
+pub(crate) async fn set_preferred_source(root: &Path, url: Option<&str>) -> Result<()> {
+    let data = root.join("data");
+    let preferred = url.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        let services = pagermaid_services::Services::open(data)?;
+        const KEY: &str = "plugin_preferred_source";
+        match preferred {
+            Some(url) => services.set_config(KEY, &url.into()),
+            None => services.delete_config(KEY).map(|_| ()),
+        }
+    })
+    .await?
+}
+
 /// A candidate must have at least one valid Python plugin.
 pub(crate) async fn add_source(
     root: &Path,

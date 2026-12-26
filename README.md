@@ -44,6 +44,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/zkysimon/RustMaid/main/utils
 
 `-apt install 插件甲 插件乙` 支持批量安装。某个插件加载失败时，只撤销该插件的安装或恢复其旧版本，回执会分别列出成功和失败的插件。安装、更新和移除后自动重载。需要重启主程序时用 `-restart`。
 
+用 `-apt source list` 查看插件源。`-apt source prefer 3` 优先使用当前列表中的第 3 个源，`-apt source prefer default` 恢复默认顺序。已安装插件保持原更新来源。[同名插件的选择规则](INSTALL.md#设置首选插件源)
+
 回复可信的 `.py` 附件发送 `-apt install` 可直接安装，插件将以 RustMaid 进程的权限运行。升级前请核对 `log_chatid`，启用日志后 `-log` 和 `-uslog` 会向该目标发送消息。[配置、日志和聊天备份](INSTALL.md#配置与日志)
 
 ### 在收藏夹执行命令

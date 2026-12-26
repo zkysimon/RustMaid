@@ -109,7 +109,8 @@ impl Owner<'_> {
             TextStyle::Code
         };
         formatted.styled(style, if text.is_empty() { "''" } else { text });
-        self.edit(event.formatted_response(formatted)).await
+        self.edit(event.formatted_response(formatted).no_link_preview())
+            .await
     }
 
     fn not_modified(error: &anyhow::Error) -> bool {
@@ -255,7 +256,7 @@ impl Runtime {
         let execution = is_execution(method);
         if execution {
             ensure!(
-                pagermaid_user_commands::original_saved_text(&event, owner.id),
+                pagermaid_user_commands::original_saved_execution(&event, owner.id),
                 "commands require the owner's original message in Saved Messages"
             );
         }

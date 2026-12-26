@@ -62,9 +62,10 @@ fn reply(path: &str, version: usize) -> Option<Vec<u8>> {
         "/original/list.json" => json!({"list": [historical("services-test")]})
             .to_string()
             .into_bytes(),
-        "/extra/list.json" => json!({"list": [historical("alpha")]})
+        "/extra/list.json" => json!({"list": [historical("alpha"), historical("services-test")]})
             .to_string()
             .into_bytes(),
+        "/extra/services-test/main.py" => format!("# preferred {version}\n").into_bytes(),
         "/extra/alpha/main.py" => format!("# release {version}\n").into_bytes(),
         "/empty/list.json" => br#"{"list":[]}"#.to_vec(),
         "/new/list.json" => json!({"list": [historical("from-mixed"), {
@@ -386,5 +387,64 @@ async fn local_files_and_directories_update_from_the_installed_source_and_round_
         fs::read(root.join("plugins/library.disabled/private.log"))?,
         b"session data"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn preferred_source_controls_fresh_installs_but_keeps_update_origins() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let version = Arc::new(AtomicUsize::new(1));
+    let server = tokio::spawn(serve(
+        listener,
+        version.clone(),
+        Arc::new(AtomicUsize::new(0)),
+    ));
+    let original = format!("{base}/original/");
+    let extra = format!("{base}/extra/");
+    fs::create_dir(root.join("data"))?;
+    fs::write(
+        root.join("data/config.yml"),
+        format!(
+        "git_source: '{original}'\nplugin_sources: {{pyro: '{original}', modify: '{original}'}}\n"
+    ),
+    )?;
+    success(root, &["source", "add", &extra]).await?;
+    let source = |s: String| -> Result<String> {
+        Ok(serde_json::from_str::<Value>(&s)?["source"]
+            .as_str()
+            .unwrap()
+            .to_owned())
+    };
+    assert_eq!(
+        source(success(root, &["show", "services-test"]).await?)?,
+        original
+    );
+    success(root, &["source", "prefer", "2"]).await?;
+    assert_eq!(
+        source(success(root, &["show", "services-test"]).await?)?,
+        extra
+    );
+    success(root, &["install", "services-test"]).await?;
+    let file = root.join("plugins/services-test.py");
+    assert_eq!(fs::read_to_string(&file)?, "# preferred 1\n");
+    success(root, &["source", "prefer", "default"]).await?;
+    assert_eq!(
+        source(success(root, &["show", "services-test"]).await?)?,
+        extra
+    );
+    assert_eq!(source(success(root, &["show", "alpha"]).await?)?, extra);
+    version.store(2, Ordering::Relaxed);
+    success(root, &["update", "services-test"]).await?;
+    assert_eq!(fs::read_to_string(&file)?, "# preferred 2\n");
+    success(root, &["remove", "services-test"]).await?;
+    success(root, &["source", "prefer", &extra]).await?;
+    success(root, &["source", "del", &extra]).await?;
+    success(root, &["source", "add", &extra]).await?;
+    let urls: Vec<String> = serde_json::from_str(&success(root, &["source", "list"]).await?)?;
+    assert_eq!(urls, [original, extra]);
+    server.abort();
     Ok(())
 }

@@ -79,6 +79,18 @@ RUSTUP_TOOLCHAIN=1.100.1 PYO3_PYTHON=/usr/bin/python3.11 bash utils/package.sh .
 
 解压和运行方式同上，将命令里的 `python3.10` 换为实际构建时的解释器。Linux 可能需在动态链接器路径中加入该 Python 的 lib 目录。工作进程若不与主程序同目录，可用 `PAGERMAID_LEGACY_HOST` 指定完整路径。[Docker 源码构建](utils/docker.md#显式从-debian-或-alpine-源码构建)
 
+### 设置首选插件源
+
+在 Telegram 里用 `-apt source list` 查看远程源，列表按查找顺序编号。默认先查 `git_source`，再查其余内置源，最后按添加顺序查自定义源。首次按名称安装时，实例 `packages/` 中的本地包优先于远程源。
+
+- `-apt source prefer 3` 将当前第 3 个源移到第一位，列表用 ★ 标记首选源。
+- `-apt source prefer https://example.org/plugins/` 按网址选择已添加的源。
+- `-apt source prefer default` 取消首选，恢复原来的查找顺序。
+
+选择结果以网址保存在 `data/config.yml` 的 `plugin_preferred_source`，立即生效。删除首选的自定义源也会清除选择。停机时可用 `rustmaid --root <实例目录> apt source prefer 3`。
+
+多个远程源有同名插件时，默认采用首个匹配项。首选源缺少该插件时会继续查找。单独配置的插件兼容层仍会优先匹配对应类型的源。安装前可用 `-apt show 插件名` 核对来源。已有来源记录的插件继续从原来源更新，选择首选源不会替换现有插件。
+
 ### 在 Telegram 里安装私有 Python 插件
 
 用自己的 Telegram 账号在收藏夹、私聊或群聊中**回复可信的 `.py` 文件**，发送 `-apt install`（使用你配置的命令前缀）。无需填写插件名、指定兼容层或提前复制文件到 `packages/`。请直接发送一条新回复，编辑旧消息或给文件加说明文字不能授权安装新的私有插件。

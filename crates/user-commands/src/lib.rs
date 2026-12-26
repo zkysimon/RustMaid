@@ -22,7 +22,8 @@ use serde_json::{json, Value};
 
 pub use avoid::{is_local_operation, local_operation};
 pub use backup::{
-    backup_file_reply, confirm_backup_command, confirm_update_command, original_saved_text,
+    backup_file_reply, confirm_backup_command, confirm_update_command, original_saved_execution,
+    original_saved_text,
 };
 pub use message::{complete_restart_receipt, complete_saved_restart, RestartBody, RestartDialog};
 pub use message::{complete_update_receipt, verify_update_notice, UpdateDisposition};

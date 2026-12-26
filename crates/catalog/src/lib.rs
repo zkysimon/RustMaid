@@ -215,6 +215,8 @@ struct Inner {
     // TLS/proxy/client initialization until an actual remote feed/download.
     client: OnceLock<Client>,
     sources: Vec<CatalogSource>,
+    default_dialect: Dialect,
+    preferred: bool,
     store: Store,
     files_lock: Arc<Mutex<()>>,
     index: AsyncMutex<Option<(Instant, Arc<Index>)>>,
@@ -286,18 +288,24 @@ impl Catalog {
                 .map_err(|_| anyhow!("catalog store lock poisoned"))?;
             Store::open(&root)?
         };
-        let sources = match sources {
-            Some(sources) => sources,
-            None => settings.sources()?,
+        let (mut sources, preference) = match sources {
+            Some(sources) => (sources, None),
+            None => (
+                settings.sources()?,
+                settings.plugin_preferred_source.as_deref(),
+            ),
         };
-        ensure!(
-            !sources.is_empty(),
-            "at least one catalog source is required"
-        );
+        let default_dialect = sources
+            .first()
+            .context("at least one catalog source is required")?
+            .dialect;
+        let preferred = CatalogSource::prioritize(&mut sources, preference);
         Ok(Self {
             inner: Arc::new(Inner {
                 client: OnceLock::new(),
                 sources,
+                default_dialect,
+                preferred,
                 store,
                 files_lock,
                 index: AsyncMutex::new(None),
@@ -535,9 +543,17 @@ impl Catalog {
             .await
     }
 
-    /// Infer a historical feed dialect from its known URL, otherwise use the primary catalog's dialect.
+    pub fn preferred_source(&self) -> Option<&str> {
+        self.inner.preferred.then(|| self.inner.sources[0].url())
+    }
+
+    /// Feed priority must not change the fallback SDK for local files or new sources.
+    pub fn default_dialect(&self) -> Dialect {
+        self.inner.default_dialect
+    }
+
     pub fn source_dialect(&self, url: &str) -> Dialect {
-        settings::known_dialect(url).unwrap_or(self.inner.sources[0].dialect)
+        settings::known_dialect(url).unwrap_or(self.default_dialect())
     }
 
     pub fn sources(&self) -> &[CatalogSource] {

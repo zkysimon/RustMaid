@@ -331,6 +331,7 @@ pub(super) fn sources(
     }
     let mut seen = std::collections::BTreeSet::new();
     list.retain(|s| seen.insert(s.url().to_owned()));
+    CatalogSource::prioritize(&mut list, config["plugin_preferred_source"].as_str());
     Ok(list)
 }
 

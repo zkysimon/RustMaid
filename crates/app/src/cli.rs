@@ -129,7 +129,7 @@ pub enum AptCommand {
         #[arg(long, conflicts_with = "value")]
         unset: bool,
     },
-    /// List, add or delete package sources.
+    /// List, add, delete or prioritize package sources.
     Source {
         #[command(subcommand)]
         operation: Option<SourceCommand>,
@@ -149,6 +149,8 @@ pub enum SourceCommand {
         #[arg(hide = true, value_parser = ["pyro", "modify"])]
         kind: Option<String>,
     },
+    /// Prefer a listed source by number or URL, or use "default" to reset.
+    Prefer { selector: String },
     /// Delete a custom source URL.
     Del { url: String },
 }

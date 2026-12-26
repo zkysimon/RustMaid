@@ -48,7 +48,7 @@ pub(super) fn registrations(language: &Language) -> Vec<Value> {
             "export" => "Generate an install command for plugins that can be reinstalled from their sources.",
             "move" => "Move a Python plugin file from the instance root or downloads directory into the plugin directory.",
             "setting" => "View or change a plugin setting, or clear it with --unset.",
-            "source" => "List plugin sources, or add or remove a custom source.",
+            "source" => "List, add, remove or prioritize plugin sources.",
             _ => unreachable!("unregistered apt subcommand"),
         };
         reg["description"] = language.text(&format!("apt_{name}_des"), fallback).into();
@@ -118,7 +118,7 @@ pub(super) fn sensitive(handler: &str, args: &[&str]) -> bool {
         "apt.install" | "reload" => true,
         "apt.update" => args.len() <= 1,
         "apt.enable" | "apt.disable" | "apt.remove" | "apt.upload" | "apt.move" => args.len() == 1,
-        "apt_source" => matches!(args.first(), Some(&"add" | &"del")),
+        "apt_source" => matches!(args.first(), Some(&"add" | &"del" | &"prefer")),
         "apt.setting" => true,
         _ => false,
     }
@@ -234,7 +234,7 @@ fn command_notice(
             "progress_apt_read",
             "Reading plugin information…",
         )),
-        ("apt_source", ["add", _] | ["add", _, "pyro" | "modify"] | ["del", _]) => Some(
+        ("apt_source", ["add", _] | ["add", _, "pyro" | "modify"] | ["del" | "prefer", _]) => Some(
             Notice::delayed("progress_apt_source", "Updating plugin sources…"),
         ),
         ("apt.enable" | "apt.disable" | "apt.remove", [_]) => Some(Notice::delayed(
@@ -352,10 +352,7 @@ impl Runtime {
             let staged = match handler {
                 "apt.move" => Staged::Moved(
                     catalog
-                        .move_attachment(
-                            std::path::Path::new(selection),
-                            catalog.sources()[0].dialect,
-                        )
+                        .move_attachment(std::path::Path::new(selection), catalog.default_dialect())
                         .await?,
                 ),
                 "apt.remove" => {
@@ -519,7 +516,8 @@ impl Runtime {
                 }
             };
             let action = event.formatted_response(text);
-            let action = if handler == "apt_source" && matches!(args, [] | ["list"]) {
+            let action = if handler == "apt_source" && matches!(args, [] | ["list"] | ["prefer", _])
+            {
                 action.no_link_preview()
             } else {
                 action
@@ -744,10 +742,7 @@ impl Apt<'_> {
             ("apt.move", [file]) => {
                 let name = self
                     .catalog
-                    .move_attachment(
-                        std::path::Path::new(file),
-                        self.catalog.sources()[0].dialect,
-                    )
+                    .move_attachment(std::path::Path::new(file), self.catalog.default_dialect())
                     .await?;
                 format!("{} {name}", self.text("apt_installed", "Installed")).into()
             }
@@ -1296,11 +1291,50 @@ impl Apt<'_> {
                 self.text("apt_source_header", "Plugin sources"),
             );
             text.push("\n");
-            for url in available::source_urls(&self.catalog) {
-                text.push("\n");
+            for (index, url) in available::source_urls(&self.catalog)
+                .into_iter()
+                .enumerate()
+            {
+                let marker = if self.catalog.preferred_source() == Some(url.as_str()) {
+                    "★ "
+                } else {
+                    ""
+                };
+                text.push(&format!("\n{}. {marker}", index + 1));
                 text.styled(TextStyle::TextLink(url.clone()), &url);
             }
+            text.push("\n\n");
+            text.styled(
+                TextStyle::Code,
+                &format!(
+                    "{} source prefer {}",
+                    self.example(),
+                    self.text("apt_source_prefer_usage", "<number | URL | default>")
+                ),
+            );
             return Ok(text);
+        }
+        if let ["prefer", selector] = args {
+            let Ok(url) = available::preferred_url(&self.catalog, selector) else {
+                return Ok(self
+                    .text(
+                        "apt_source_prefer_invalid",
+                        "Select a source number or URL from the list.",
+                    )
+                    .into());
+            };
+            available::set_preferred_source(self.runtime.root(), url.as_deref()).await?;
+            return Ok(match url {
+                Some(url) => format!(
+                    "{} {}",
+                    self.text("apt_source_preferred", "Preferred source:"),
+                    url
+                )
+                .into(),
+                None => self
+                    .text("apt_source_default", "Default source order restored.")
+                    .into(),
+            });
         }
         let (add, url, requested) = match args {
             ["add", url] => (true, *url, None),

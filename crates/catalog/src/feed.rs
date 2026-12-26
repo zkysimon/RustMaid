@@ -30,6 +30,19 @@ impl CatalogSource {
         self.base.as_str()
     }
 
+    /// Promote an existing feed by URL, preserving the order of every other feed.
+    /// A stale preference never adds a new source to the list.
+    pub fn prioritize(sources: &mut [Self], preferred: Option<&str>) -> bool {
+        let Some(url) = preferred.and_then(|value| parse_directory(value).ok()) else {
+            return false;
+        };
+        let Some(index) = sources.iter().position(|s| s.base == url) else {
+            return false;
+        };
+        sources[..=index].rotate_right(1);
+        true
+    }
+
     async fn entries(&self, client: &Client) -> Result<Vec<Entry>> {
         let response = historical_get(client, child_url(&self.base, &["list.json"])).await?;
         let mut names = BTreeSet::new();
