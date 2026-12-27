@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use pagermaid_services::i18n::Catalog;
 use pagermaid_web::{
     validate_bind_host, Alias, Change, LoginState, LoginStep, Management, ManagementError, Query,
-    WebConfig, WebResult,
+    Relogin, WebConfig, WebResult,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -304,15 +304,40 @@ impl Management for Console {
             .map_err(|_| ManagementError::Unavailable)
     }
 
+    async fn relogin(&self, request: Relogin) -> WebResult<LoginState> {
+        let runtime = self.runtime.clone();
+        let account = self.account.clone();
+        // A disconnected browser must not interrupt an accepted switch between
+        // stopping the old pump and restarting the instance.
+        tokio::spawn(async move {
+            let passkey = matches!(
+                &request,
+                Relogin::Start {
+                    step: LoginStep::PasskeyOptions,
+                    ..
+                } | Relogin::Step {
+                    step: LoginStep::Passkey(_),
+                    ..
+                }
+            );
+            let state = account
+                .relogin(request)
+                .await
+                .map_err(|e| login_error(e, passkey))?;
+            if matches!(state, LoginState::Restarting { .. }) {
+                runtime
+                    .admin("restart", json!({}))
+                    .await
+                    .map_err(|_| ManagementError::Unavailable)?;
+            }
+            Ok(state)
+        })
+        .await
+        .map_err(|_| ManagementError::Unavailable)?
+    }
+
     async fn login(&self, step: LoginStep) -> WebResult<LoginState> {
-        let (operation, params) = match step {
-            LoginStep::Phone(phone) => ("phone", json!({"phone": phone})),
-            LoginStep::Code(code) => ("code", json!({"code": code})),
-            LoginStep::Password(password) => ("password", json!({"password": password})),
-            LoginStep::Qr => ("qr", json!({})),
-            LoginStep::PasskeyOptions => ("passkey_options", Value::Null),
-            LoginStep::Passkey(credential) => ("passkey", json!(credential)),
-        };
+        let (operation, params) = login_params(step);
         // The same account is used by interactive login and the update loop.
         // SDK errors can contain request data; never format them for HTTP or logs.
         let mut result = self
@@ -320,16 +345,7 @@ impl Management for Console {
             .login(operation, params)
             .await
             .map_err(|error| {
-                if matches!(operation, "passkey_options" | "passkey") {
-                    if let Some(pagermaid_telegram::TransportError::Invalid(message)) =
-                        error.downcast_ref()
-                    {
-                        return ManagementError::Rejected(message);
-                    }
-                }
-                ManagementError::Rejected(
-                    "Telegram sign-in failed. Check the current login step and try again.",
-                )
+                login_error(error, matches!(operation, "passkey_options" | "passkey"))
             })?;
         match result["state"].as_str() {
             Some("authorized") if operation == "qr" || result["already_authorized"] == true => {
@@ -353,6 +369,28 @@ impl Management for Console {
             _ => Err(ManagementError::Unavailable),
         }
     }
+}
+
+pub(crate) fn login_params(step: LoginStep) -> (&'static str, Value) {
+    match step {
+        LoginStep::Phone(phone) => ("phone", json!({"phone": phone})),
+        LoginStep::Code(code) => ("code", json!({"code": code})),
+        LoginStep::Password(password) => ("password", json!({"password": password})),
+        LoginStep::Qr => ("qr", json!({})),
+        LoginStep::PasskeyOptions => ("passkey_options", Value::Null),
+        LoginStep::Passkey(credential) => ("passkey", json!(credential)),
+    }
+}
+
+fn login_error(error: anyhow::Error, passkey: bool) -> ManagementError {
+    if passkey {
+        if let Some(pagermaid_telegram::TransportError::Invalid(message)) = error.downcast_ref() {
+            return ManagementError::Rejected(message);
+        }
+    }
+    ManagementError::Rejected(
+        "Telegram sign-in failed. Check the current login step and try again.",
+    )
 }
 
 #[derive(Default, Deserialize)]

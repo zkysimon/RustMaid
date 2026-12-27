@@ -10,8 +10,8 @@ use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 
 use crate::{
-    Alias, Change, LoginState, LoginStep, ManagementError, PasskeyCredential, Query, Shared,
-    WebResult,
+    Alias, Change, LoginState, LoginStep, ManagementError, PasskeyCredential, Query, Relogin,
+    Shared, WebResult,
 };
 
 pub(crate) fn routes() -> Router<Shared> {
@@ -49,6 +49,7 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/bot_restart", post(restart))
         .route("/log", get(log))
         .route("/web_login", get(qr).post(password))
+        .route("/web_relogin", post(relogin))
         .route("/web_login_phone", post(phone))
         .route("/web_login_code", post(code))
         .route("/web_login_passkey", get(passkey_options).post(passkey))
@@ -435,7 +436,39 @@ async fn password(State(s): State<Shared>, Input(f): Input<Password>) -> Respons
 async fn account(s: Shared, step: LoginStep, image: bool) -> Response {
     let retry = matches!(step, LoginStep::Password(_));
     let passkey = matches!(step, LoginStep::PasskeyOptions | LoginStep::Passkey(_));
-    let body = match s.backend.login(step).await {
+    login_response(s.backend.login(step).await, image, retry, passkey)
+}
+
+async fn relogin(State(s): State<Shared>, Input(request): Input<Relogin>) -> Response {
+    let retry = matches!(
+        request,
+        Relogin::Step {
+            step: LoginStep::Password(_),
+            ..
+        }
+    );
+    match s.backend.relogin(request).await {
+        Ok(LoginState::Expired) => Json(json!({
+            "status": 3, "expired": true, "msg": "This sign-in expired. Choose a login method to start again."
+        })).into_response(),
+        result => login_response(result, true, retry, false),
+    }
+}
+
+fn login_response(
+    result: WebResult<LoginState>,
+    image: bool,
+    retry: bool,
+    passkey: bool,
+) -> Response {
+    let body = match result {
+        Ok(LoginState::Current {
+            owner,
+            string_session,
+        }) => json!({"status":0, "owner":owner, "string_session":string_session}),
+        Ok(LoginState::Review { owner }) => json!({"status":5,"owner":owner}),
+        Ok(LoginState::Restarting { installed }) => json!({"status":6,"installed":installed}),
+        Ok(LoginState::Cancelled) => json!({"status":0,"cancelled":true}),
         Ok(LoginState::AlreadyAuthorized) => json!({"status": 0, "msg": "已登录"}),
         Ok(LoginState::Authorized) => json!({"status": 0, "msg": "登录成功"}),
         Ok(LoginState::Qr(url)) => {

@@ -4,6 +4,7 @@ use super::*;
 use pagermaid_telegram::RpcError;
 
 mod qr_sdk;
+mod relogin;
 
 fn rpc(code: i32, name: &str) -> TransportError {
     TransportError::Rpc(RpcError {

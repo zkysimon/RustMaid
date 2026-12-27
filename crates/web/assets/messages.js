@@ -30,6 +30,8 @@ add("Could not issue session",
 // Telegram sign-in
 add("Signed in", "登录成功", "登入成功", "ログインしました", "登录成功");
 add("Already signed in", "已登录", "已登入", "ログイン済みです", "已登录");
+add("This sign-in expired. Choose a login method to start again.",
+  "本次登录已失效，请重新选择登录方式。", "本次登入已失效，請重新選擇登入方式。", "ログインの有効期限が切れました。ログイン方法を選び直してください。");
 add("Scan the QR code with Telegram.",
   "请用 Telegram 扫描二维码。", "請用 Telegram 掃描 QR 碼。", "Telegram で QR コードをスキャンしてください。", "未扫码");
 add("Code sent", "验证码已发送。", "驗證碼已傳送。", "認証コードを送信しました。");

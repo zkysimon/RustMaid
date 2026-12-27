@@ -64,6 +64,8 @@ pub enum Change {
 
 /// No Debug implementation on account request/response types: they may contain
 /// a one-time code, a Telegram login token, an assertion or a 2FA password.
+#[derive(Deserialize)]
+#[serde(tag = "method", content = "value", rename_all = "snake_case")]
 pub enum LoginStep {
     Qr,
     PasskeyOptions,
@@ -71,6 +73,30 @@ pub enum LoginStep {
     Phone(String),
     Code(String),
     Password(String),
+}
+
+/// Only used by the authenticated console. An attempt belongs to one tab and
+/// must never fall back to the runner's normal login if it has expired.
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Relogin {
+    Status,
+    Start {
+        id: String,
+        owner: i64,
+        step: LoginStep,
+    },
+    Step {
+        id: String,
+        step: LoginStep,
+    },
+    Confirm {
+        id: String,
+        owner: i64,
+    },
+    Cancel {
+        id: String,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -94,6 +120,17 @@ pub struct PasskeyResponse {
 }
 
 pub enum LoginState {
+    Current {
+        owner: Option<i64>,
+        string_session: bool,
+    },
+    Review {
+        owner: i64,
+    },
+    Restarting {
+        installed: bool,
+    },
+    Cancelled,
     Authorized,
     AlreadyAuthorized,
     /// URL returned by the Telegram account adapter.
@@ -153,4 +190,8 @@ pub trait Management: Send + Sync + 'static {
     }
 
     async fn login(&self, step: LoginStep) -> WebResult<LoginState>;
+
+    async fn relogin(&self, _request: Relogin) -> WebResult<LoginState> {
+        Err(ManagementError::Unsupported)
+    }
 }

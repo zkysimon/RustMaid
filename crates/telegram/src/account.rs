@@ -51,6 +51,7 @@ pub(crate) async fn join_driver(driver: &Driver) -> Result<()> {
 }
 
 /// A grammers SQLite session path and the application's Telegram API credentials.
+#[derive(Clone)]
 pub struct AccountConfig {
     pub session_path: PathBuf,
     pub api_id: i32,

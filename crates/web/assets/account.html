@@ -16,13 +16,14 @@
     <div class="scene" aria-hidden="true"></div>
     <div class="entry">
       <h1 data-i18n="accountTitle"></h1>
-      <div class="actions">
+      <p id="current" hidden></p>
+      <div class="actions" hidden>
         <button type="button" id="qr" data-icon="qr" data-i18n="qr"></button>
         <button type="button" id="passkey" data-icon="key" data-i18n="passkey"></button>
       </div>
       <img id="qr-image" width="224" height="224" data-alt="scan" hidden>
       <p role="status" id="notice"></p>
-      <form id="phone" method="post">
+      <form id="phone" method="post" hidden>
         <label><span data-i18n="phone"></span><input name="phone" type="tel" placeholder="+1 555 012 3456" autocomplete="tel" required></label>
         <button type="submit" class="primary" data-i18n="sendCode"></button>
       </form>
@@ -35,6 +36,11 @@
         <p id="hint"></p>
         <button type="submit" class="primary" data-i18n="verifyPassword"></button>
       </form>
+      <div id="review" hidden>
+        <p id="verified"></p>
+        <p data-i18n="replaceNote"></p>
+        <button id="replace" type="button" class="primary" data-i18n="replaceSession"></button>
+      </div>
       <button id="retry" type="button" data-i18n="retry" hidden></button>
       <a href="/admin" data-icon="back" data-i18n="back"></a>
     </div>

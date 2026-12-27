@@ -8,8 +8,8 @@ export function notice(message, error = false) {
   el("notice").classList.toggle("error", error);
 }
 
-export async function api(path, data, {text = false} = {}) {
-  const options = {credentials: "same-origin", cache: "no-store"};
+export async function api(path, data, {text = false, keepalive = false} = {}) {
+  const options = {credentials: "same-origin", cache: "no-store", keepalive};
   if (data !== undefined) {
     options.method = "POST";
     options.headers = {"Content-Type": "application/json"};

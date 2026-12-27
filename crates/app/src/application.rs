@@ -51,6 +51,10 @@ pub trait Login: Send + Sync {
     }
 
     async fn login(&self, operation: &str, params: Value) -> Result<Value>;
+
+    async fn relogin(&self, _request: pagermaid_web::Relogin) -> Result<pagermaid_web::LoginState> {
+        bail!("this account does not support session replacement")
+    }
 }
 
 enum Loading<'batch> {

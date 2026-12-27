@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use pagermaid_web::{
     serve, validate_bind_host, Alias, Change, LoginState, LoginStep, Management, ManagementError,
-    Query, WebConfig, WebResult,
+    Query, Relogin, WebConfig, WebResult,
 };
 use reqwest::{header, Client, Method, RequestBuilder, StatusCode};
 use serde_json::{json, Value};
@@ -131,6 +131,28 @@ impl Management for Mock {
         } else {
             Ok(json!(*setting))
         }
+    }
+
+    async fn relogin(&self, request: Relogin) -> WebResult<LoginState> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(match request {
+            Relogin::Status => LoginState::Current {
+                owner: Some(42),
+                string_session: false,
+            },
+            Relogin::Start {
+                owner: 42,
+                step: LoginStep::Qr,
+                ..
+            } => LoginState::Qr("tg://login?token=new".into()),
+            Relogin::Step {
+                id,
+                step: LoginStep::Qr,
+            } if id == "this-tab" => LoginState::Review { owner: 77 },
+            Relogin::Confirm { owner: 77, .. } => LoginState::Restarting { installed: true },
+            Relogin::Cancel { .. } => LoginState::Cancelled,
+            _ => LoginState::Expired,
+        })
     }
 
     async fn login(&self, step: LoginStep) -> WebResult<LoginState> {
@@ -302,6 +324,7 @@ async fn routes_authenticate_before_extraction_and_never_dispatch_shell_or_eval(
         "web_login",
         "web_login_code",
         "web_login_phone",
+        "web_relogin",
         "web_login_passkey",
         "web_login_passkey_2fa",
     ] {
@@ -702,6 +725,46 @@ async fn management_queries_and_mutations_use_the_application_state() {
     );
     assert_eq!(json_body(post("reload", json!({}))).await["status"], 0);
     assert_eq!(json_body(post("bot_restart", json!({}))).await, json!({}));
+    site.end().await;
+}
+
+#[tokio::test]
+async fn active_session_relogin_has_a_separate_challenge_and_explicit_confirmation() {
+    let site = Site::start(WebConfig::new(KEY, 1514)).await;
+    *site.app.stage.lock().unwrap() = Stage::Authorized;
+    let post = |body: Value| site.api(Method::POST, "web_relogin").json(&body);
+    assert_eq!(
+        json_body(post(json!({"action":"status"}))).await,
+        json!({"status":0,"owner":42,"string_session":false})
+    );
+    let qr = json_body(post(
+        json!({"action":"start","owner":42,"id":"this-tab","step":{"method":"qr"}}),
+    ))
+    .await;
+    assert_eq!(qr["status"], 1);
+    assert!(qr["qr_svg"].as_str().unwrap().contains("<svg"));
+    assert_eq!(
+        json_body(site.api(Method::GET, "web_login")).await,
+        json!({"status":0,"msg":"已登录"})
+    );
+    assert_eq!(
+        json_body(post(
+            json!({"action":"step","id":"this-tab","step":{"method":"qr"}})
+        ))
+        .await,
+        json!({"status":5,"owner":77})
+    );
+    assert_eq!(
+        json_body(post(json!({"action":"confirm","id":"this-tab","owner":77}))).await,
+        json!({"status":6,"installed":true})
+    );
+    let malformed =
+        post(json!({"action":"step","step":{"method":"password","value":"private-marker"}}))
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(malformed.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!malformed.text().await.unwrap().contains("private-marker"));
     site.end().await;
 }
 

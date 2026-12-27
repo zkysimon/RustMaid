@@ -147,6 +147,8 @@ exec chpst -u rustmaid /opt/rustmaid/bin/rustmaid --root /srv/rustmaid/account r
 
 连接时，非空的环境变量 `STRING_SESSION` 优先，字符串会话仅在内存中使用。未设置或留空时，RustMaid 优先使用已有的 `data/pagermaid-rust.session`。只有该文件也不存在时，程序才会在实例的 `data/` 目录查找 `pagermaid_unified.session`、`pagermaid_pyrogram.session`、`pagermaid.session` 和 `pagermaid_telethon.session`，以只读方式打开旧 SQLite 会话并导入。保留旧会话文件及其附属文件。若存在多账号冲突，先在备份副本上确认选用的账号。
 
+**在控制台重新登录**时，选择「Telegram 登录」或「通行密钥登录」，完成验证并核对新旧账号 ID。确认「替换会话并重启」后，RustMaid 才会替换本地的 `data/pagermaid-rust.session`，并重启账号服务和插件。取消或超时会保留原会话。换号会沿用本实例的插件、数据和 sudo 权限，请事先检查。替换文件不会撤销 Telegram 端的旧授权，可在 Telegram 的「设置 → 设备」中管理。使用 `STRING_SESSION` 时，请先移除该变量并重启实例，再使用文件会话。
+
 旧 Telethon 文件或字符串声明 DC1 且端点为 `149.154.175.50:443` 或 `149.154.175.60:443` 时，RustMaid 使用 Grammers 内置的生产 DC1 地址 `149.154.175.53:443`。测试数据中心的会话会被拒绝。
 
 使用新格式的官方发行包后，账号本人发送 `-update`（CLI 为 `rustmaid update`），更新器会选取当前架构的**单个完整包**，校验主程序、Python worker 和配套依赖后才切换版。对已有的新格式版本，可以用 `rustmaid update --rollback` 选回之前已验证的应用。部署账号需要能写入程序目录下的 `.rustmaid-updates`；Docker 中使用独立实例缓存，不修改镜像。源码镜像由宿主机重建。

@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod lifecycle_tests;
+mod relogin;
 mod session;
 mod terminal_qr;
 
@@ -195,6 +196,7 @@ struct Flow {
 #[derive(Clone)]
 pub struct Account {
     flow: Arc<RwLock<Flow>>,
+    replacement: Arc<relogin::Replacement>,
     phase: watch::Sender<Phase>,
     catalog: pagermaid_services::i18n::Catalog,
     web_login: bool,
@@ -249,6 +251,7 @@ impl Account {
                 .await
                 .context("import the existing PagerMaid Telegram session")?;
         }
+        let replacement = relogin::Replacement::new(&settings.telegram);
         let source = AccountSession::new(settings.telegram)?;
         let session = LiveSession::open(source).await?;
         let catalog = pagermaid_services::i18n::Catalog::load(
@@ -257,6 +260,7 @@ impl Account {
         );
         let (output, events) = mpsc::channel(128);
         let account = Self {
+            replacement: Arc::new(replacement),
             flow: Arc::new(RwLock::new(Flow {
                 session: Box::new(session),
                 stream: output.downgrade(),
@@ -717,6 +721,7 @@ impl Account {
     }
 
     async fn close_checked(&self, owner: Option<i64>) -> Result<Option<File>> {
+        self.replacement.cancel_pending().await;
         let mut flow = self.flow.write().await;
         if let Some(owner) = owner {
             ensure!(
@@ -804,6 +809,10 @@ fn required<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
 impl Login for Account {
     fn active_owner(&self) -> Result<i64> {
         Account::active_owner(self)
+    }
+
+    async fn relogin(&self, request: pagermaid_web::Relogin) -> Result<pagermaid_web::LoginState> {
+        self.replacement.handle(self, request).await
     }
 
     async fn login(&self, operation: &str, params: Value) -> Result<Value> {

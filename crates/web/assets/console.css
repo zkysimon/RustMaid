@@ -323,6 +323,9 @@ fieldset > * + *, dialog p, #setting-result, #preview-result { margin-top: .85re
 .entry h1 { font-size: 1.56rem; margin-bottom: 1.5rem; }
 .entry button { width: 100%; min-height: 2.85rem; }
 .entry .actions button { flex: 1; }
+#current { margin-bottom: 1.3rem; overflow-wrap: anywhere; }
+#review > * + * { margin-top: 1rem; }
+#review p + p { color: var(--soft); font-size: .9rem; }
 .entry form + form, .entry label + button, .entry #notice, #phone, #qr-image, #password, #code, #retry { margin-top: 1.3rem; }
 .entry a { justify-content: center; margin-top: 1.5rem; }
 #qr-image { display: block; margin-inline: auto; max-width: 100%; height: auto; background: white; }
